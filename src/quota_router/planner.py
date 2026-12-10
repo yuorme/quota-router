@@ -90,6 +90,10 @@ def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
         reasons.append("vendor reports ordinary usage not allowed (credits only)")
     if report.details.get("is_using_overage") is True:
         reasons.append("vendor reports usage is drawing on overage credits")
+    for key, value in sorted(report.details.items()):
+        # Codex reports this for its selected bucket, and as `<limit id>.spend_control_reached` for the others.
+        if (key == "spend_control_reached" or key.endswith(".spend_control_reached")) and value is True:
+            reasons.append(f"vendor reports {key} (credit spend control reached)")
     return reasons
 
 

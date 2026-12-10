@@ -10,16 +10,14 @@ max_age_seconds = 900
 # The orchestrator runs on Claude: jobs may not start once five_hour reaches 100 - 20 = 80%.
 orchestrator = true
 orchestrator_floor = { window = "five_hour", reserve = 20 }
-# Default stop_at is 95 for five_hour and 100 for every other window. A job started with under 1% of the
-# week left would run into the limit mid-job, so stop the weekly windows at 99.
-stop_at = { five_hour = 95, seven_day = 99 }
+# stop_at defaults: 95 for five_hour, 99 for weekly and seven_day, 100 for any other window. Set a window here
+# only to change it; a window you set must be in the reading, or jobs hold.
 max_concurrent = 2
 
 [providers.codex]
-stop_at = { weekly = 99 }
 max_concurrent = 5
-# allow_credits = false is the default: a window at 100% or "ordinary usage not allowed" vetoes Codex.
+# allow_credits = false is the default: a window at 100%, "ordinary usage not allowed" or a reached spend
+# control vetoes Codex.
 
 [providers.gemini]
-stop_at = { weekly = 99 }
 max_concurrent = 1

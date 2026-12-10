@@ -18,8 +18,8 @@ def test_policy_defaults():
     p = ProviderPolicy()
     assert (p.stop_for("five_hour"), p.stop_for("weekly"), p.stop_for("seven_day"), p.stop_for("60m")) == (
         95,
-        100,
-        100,
+        99,
+        99,
         100,
     )
     assert (p.allow_credits, p.orchestrator, p.orchestrator_floor, p.max_concurrent) == (False, False, None, None)

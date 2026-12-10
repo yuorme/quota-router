@@ -1,7 +1,7 @@
 """Per-provider planning limits: the `[providers.<name>]` tables of the user config.
 
 [providers.claude]
-stop_at = { five_hour = 95, seven_day = 100 }      # new jobs blocked at or above these (window names as `status`)
+stop_at = { five_hour = 95, seven_day = 99 }       # new jobs blocked at or above these (window names as `status`)
 orchestrator = true                                # the orchestrator runs on this provider
 orchestrator_floor = { window = "five_hour", reserve = 20 }
 allow_credits = false                              # true lets jobs draw on purchased credits
@@ -15,8 +15,9 @@ from dataclasses import dataclass, field
 # Kept in step with sensors.PROVIDERS (a test checks it); config can't import the sensors package.
 PROVIDER_NAMES = ("claude", "codex", "gemini")
 
-DEFAULT_STOP_AT = {"five_hour": 95.0}
-DEFAULT_STOP_AT_OTHER = 100.0  # weekly, seven_day and any window the vendor names differently
+# A job started with under 1% of the week left would run into the limit mid-job, so weekly windows stop at 99.
+DEFAULT_STOP_AT = {"five_hour": 95.0, "weekly": 99.0, "seven_day": 99.0}
+DEFAULT_STOP_AT_OTHER = 100.0  # any window the vendor names differently
 
 
 class PolicyError(ValueError):

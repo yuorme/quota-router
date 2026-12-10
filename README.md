@@ -260,7 +260,7 @@ Add a `[providers.<name>]` table to `~/.config/quota-router/config.toml` for eac
 
 ```toml
 [providers.claude]
-stop_at = { five_hour = 95, seven_day = 99 }   # new jobs blocked at or above these
+stop_at = { five_hour = 90 }                   # new jobs blocked at or above these
 orchestrator = true                            # the orchestrator runs on this provider
 orchestrator_floor = { window = "five_hour", reserve = 20 }   # jobs stop at 100 - 20 = 80%
 allow_credits = false                          # the default
@@ -269,7 +269,7 @@ max_concurrent = 2                             # running jobs, from the job log
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `stop_at` | 95 for `five_hour`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`) |
+| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`) |
 | `orchestrator` | `false` | marks the provider the orchestrator runs on; at most one provider |
 | `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve` |
 | `allow_credits` | `false` | `true` lifts the credit veto |
@@ -317,7 +317,8 @@ Inputs: the sensor reports, the provider limits, the free-reset inventory, the r
      candidate's `group`), or if any window's reset time has already passed (the reading predates the reset).
      Nothing is guessed.
    - **veto** unless `allow_credits`: a window at 100%, or the vendor reports drawing on credits (Codex
-     `ordinary_usage_allowed = false`, or a `details.is_using_overage = true` flag).
+     `ordinary_usage_allowed = false`, or `spend_control_reached = true` on any bucket, or Claude's
+     `is_using_overage = true`).
    - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
      or above `100 - reserve`. With several blocking windows, the latest of their resets. A blocking window with
      no reset time is a **hold**; a configured floor window the vendor doesn't report is a **hold**.

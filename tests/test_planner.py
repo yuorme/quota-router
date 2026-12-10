@@ -89,9 +89,26 @@ def test_window_at_exactly_100_vetoes():
     assert p.decision is Decision.VETO and "draws on credits" in p.reasons[0]
 
 
-def test_window_just_below_100_with_default_stop_runs():
-    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 99.99, 45))})
+def test_weekly_default_stop_is_99():
+    assert run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 98.99, 45))}).decision is Decision.RUN
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 99, 45))})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(45))
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("seven_day", 99.92, 45))})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(45))
+
+
+def test_window_just_below_100_with_stop_disabled_runs():
+    policies = {"codex": ProviderPolicy(stop_at={"weekly": 100})}
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 99.99, 45))}, policies)
     assert p.decision is Decision.RUN
+
+
+@pytest.mark.parametrize("key", ["spend_control_reached", "codex_other.spend_control_reached"])
+def test_spend_control_reached_on_any_bucket_vetoes(key):
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 10, 45), details={key: True})})
+    assert p.decision is Decision.VETO and f"vendor reports {key}" in p.reasons[0]
+    ok = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 10, 45), details={key: False})})
+    assert ok.decision is Decision.RUN
 
 
 def test_vendor_credit_flag_vetoes_below_100():
@@ -275,7 +292,7 @@ def test_fullest_weekly_window_binds():
 
 
 def test_no_weekly_window_ranks_after_providers_with_one():
-    reports = {"claude": rep("claude", win("five_hour", 10, 2)), "codex": rep("codex", win("weekly", 99, 100))}
+    reports = {"claude": rep("claude", win("five_hour", 10, 2)), "codex": rep("codex", win("weekly", 98, 100))}
     p = run_plan(role(CLAUDE, CODEX), reports)
     assert p.candidate == CODEX
     assert "has no weekly window" in p.considered[0].reasons[0]
