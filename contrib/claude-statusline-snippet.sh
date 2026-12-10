@@ -12,12 +12,13 @@
 #   2. Inside your own status line script, right after you read stdin into $input:
 #        printf '%s' "$input" | bash /path/to/claude-statusline-snippet.sh >/dev/null
 #
-# What it writes: each window from `rate_limits`, merged with the windows already in the file (some refreshes
-# carry only one window), minus windows whose reset time has passed; plus `updated` (now) and `source_at` (the
-# time of this session's last API reply, read from its transcript; 0 if unknown). Every open session runs the
-# status line, and an idle one keeps repeating the limits from its last reply, so a write whose `source_at` is
-# older than the file's is skipped (so is one with an unknown `source_at`, once the file has a known one).
-# Set QUOTA_ROUTER_CLAUDE_FILE to write somewhere else.
+# What it writes: each window from `rate_limits` with its own `source_at` (the time of this session's last API
+# reply, read from its transcript), merged with the windows already in the file. Some refreshes carry only one
+# window; a retained window keeps its own older `source_at`, so quota-router can tell it is old. Windows whose
+# reset has passed are dropped. Every open session runs the status line, and an idle one keeps repeating the
+# limits from its last reply, so a window is only replaced by one with an equal or newer `source_at`. When the
+# transcript time can't be read, nothing is written (an unverified time would make old numbers look fresh).
+# `updated` records the last write and is informational only. Set QUOTA_ROUTER_CLAUDE_FILE to write elsewhere.
 
 input=$(cat)
 file="${QUOTA_ROUTER_CLAUDE_FILE:-$HOME/.claude/rate-limits.json}"
@@ -33,11 +34,12 @@ fi
 
 merged=$(printf '%s' "$input" | jq -c --argjson src "$src" \
   --slurpfile old <(cat "$file" 2>/dev/null || echo '{}') '
-  select(.rate_limits) | (now | floor) as $now | ($old[0] // {}) as $o
-  | select($src >= ($o.source_at // 0))
-  | ($o | with_entries(select((.value | type) == "object" and ((.value.resets_at // 0) > $now))))
-    + (.rate_limits | with_entries(select(.value != null)))
-    + {updated: $now, source_at: $src}' 2>/dev/null)
+  select(.rate_limits and $src > 0) | (now | floor) as $now
+  | (($old[0] // {}) | if type == "object" then . else {} end
+     | with_entries(select((.value | type) == "object" and ((.value.resets_at // 0) > $now)))) as $kept
+  | reduce (.rate_limits | to_entries[] | select(.value | type == "object")) as $w ($kept;
+      if (.[$w.key].source_at // 0) <= $src then .[$w.key] = ($w.value + {source_at: $src}) else . end)
+  | . + {updated: $now}' 2>/dev/null)
 
 if [ -n "$merged" ]; then
   mkdir -p "$(dirname "$file")"

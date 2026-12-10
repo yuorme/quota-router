@@ -9,7 +9,7 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import Config
@@ -113,22 +113,26 @@ def _plan_role(
     role_name: str,
     exclude: list[str],
     cfg: Config,
-    now: datetime,
+    now: datetime | None,
     sensors: dict[str, Sensor] | None,
     paths: Paths,
     reports: dict[str, ProviderReport] | None = None,
-) -> Plan:
+) -> tuple[Plan, datetime]:
+    """Plan one role. Files are read before the sensors run, so a broken file fails before any probe."""
     role = project.roles.get(role_name)
     if role is None:
         known = ", ".join(sorted(project.roles)) or "none"
         raise UsageError(f"no role {role_name!r} in {project.path} (roles: {known})")
     free = load_free_resets(paths.free_resets)
-    running = running_counts(read_jobs(paths.jobs), now)
+    jobs = read_jobs(paths.jobs)
     if reports is None:
         skip = {m.casefold() for m in exclude} if role.exclude_authors else set()
         wanted = sorted({c.provider for c in role.candidates if c.model.casefold() not in skip})
+        # An unpinned `now` lets collect read the real clock around each sensor, as `status` does.
         reports = {r.provider: r for r in collect(cfg, now, wanted, sensors)} if wanted else {}
-    return plan(role, reports, cfg.providers, free, running, now, exclude)
+    now = now or datetime.now(UTC)
+    running = running_counts(jobs, now)
+    return plan(role, reports, cfg.providers, free, running, now, exclude), now
 
 
 def format_plan(p: Plan, now: datetime) -> str:
@@ -152,8 +156,8 @@ def format_plan(p: Plan, now: datetime) -> str:
     return "\n".join(lines + _table(rows))
 
 
-def cmd_plan(args, cfg: Config, now: datetime, sensors, paths: Paths) -> int:
-    p = _plan_role(_project(args.project), args.role, args.exclude, cfg, now, sensors, paths)
+def cmd_plan(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> int:
+    p, now = _plan_role(_project(args.project), args.role, args.exclude, cfg, now, sensors, paths)
     if args.json:
         doc = {"schema_version": SCHEMA_VERSION, "generated_at": iso(now), **plan_to_dict(p)}
         print(json.dumps(doc, indent=2))
@@ -162,9 +166,11 @@ def cmd_plan(args, cfg: Config, now: datetime, sensors, paths: Paths) -> int:
     return PLAN_EXIT[p.decision]
 
 
-def cmd_log_job(args, cfg: Config, now: datetime, sensors, paths: Paths) -> int:
+def cmd_log_job(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> int:
     if args.log_command == "start":
+        read_jobs(paths.jobs)  # fail on a broken log before running a sensor
         (report,) = collect(cfg, now, [args.provider], sensors)
+        now = now or datetime.now(UTC)
         rec = log_start(paths.jobs, report=report, model=args.model, role=args.role, now=now, job_id=args.job_id)
         if report.status is not Status.OK:
             print(f"quota-router: warning: {report.provider} is {report.status}: {report.reason}", file=sys.stderr)
@@ -176,6 +182,7 @@ def cmd_log_job(args, cfg: Config, now: datetime, sensors, paths: Paths) -> int:
     if job is None:
         raise UsageError(f"no job {args.job_id} in {paths.jobs}")
     (report,) = collect(cfg, now, [job.provider], sensors)
+    now = now or datetime.now(UTC)
     rec = log_end(paths.jobs, args.job_id, report=report, now=now, tokens=args.tokens)
     deltas = [
         f"{d['group'] + '/' if d['group'] else ''}{d['name']} "
@@ -275,7 +282,7 @@ def status_extras(
     by_provider = {r.provider: r for r in reports}
     rows = [("ROLE", "PLAN", "CANDIDATE", "EFFORT", "DECISION", "UNTIL (UTC)")]
     for name in project.roles:
-        p = _plan_role(project, name, [], cfg, now, None, paths, reports=by_provider)
+        p, _ = _plan_role(project, name, [], cfg, now, None, paths, reports=by_provider)
         verdict = str(p.decision) + (f" {p.candidate.label}" if p.candidate else "")
         for i, item in enumerate(p.considered):
             rows.append(

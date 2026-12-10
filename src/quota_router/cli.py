@@ -40,6 +40,9 @@ def _build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="print each provider's usage windows")
     status.add_argument("--json", action="store_true", help="emit the JSON document (schema_version 1)")
     status.add_argument("--provider", action="append", choices=PROVIDERS, help="only this provider (repeatable)")
+    status.add_argument(
+        "--refresh", action="store_true", help="run a fresh Claude probe (when [claude] probe is enabled)"
+    )
     status.add_argument("--project", type=Path, help="project config for the role table (default: nearest)")
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
@@ -108,7 +111,6 @@ def main(
     except ConfigError as e:
         print(f"quota-router: config error: {e}", file=sys.stderr)
         return EXIT_USAGE
-    now = now or datetime.now(UTC)
     paths = paths or commands.Paths.default()
     try:
         return _dispatch(args, cfg, now, sensors, resolve, paths)
@@ -117,18 +119,21 @@ def main(
         return EXIT_USAGE
 
 
-def _dispatch(args, cfg, now, sensors, resolve, paths) -> int:
+def _dispatch(args, cfg, now: datetime | None, sensors, resolve, paths) -> int:
+    """`now` stays None unless a test pins it, so sensors read the real clock around each reading."""
     if args.command == "plan":
         return commands.cmd_plan(args, cfg, now, sensors, paths)
     if args.command == "log-job":
         return commands.cmd_log_job(args, cfg, now, sensors, paths)
     if args.command == "jobs":
-        return commands.cmd_jobs(args, now, paths)
+        return commands.cmd_jobs(args, now or datetime.now(UTC), paths)
     if args.command == "free-resets":
-        return commands.cmd_free_resets(args, now, paths)
+        return commands.cmd_free_resets(args, now or datetime.now(UTC), paths)
 
     if args.command == "status":
-        reports = collect(cfg, now, args.provider, sensors)
+        # With no pinned `now`, collect reads the real clock before and after each sensor.
+        reports = collect(cfg, now, args.provider, sensors, refresh=args.refresh)
+        now = now or datetime.now(UTC)
         if args.json:
             print(json.dumps(status_document(reports, now), indent=2))
         else:
@@ -136,6 +141,7 @@ def _dispatch(args, cfg, now, sensors, resolve, paths) -> int:
             print("\n".join([format_table(reports, now), *(["", *extras] if extras else [])]))
         return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
 
+    now = now or datetime.now(UTC)
     kwargs = {"resolve": resolve} if resolve else {}
     checks = run_doctor(cfg, now, args.provider, sensors, **kwargs)
     print(format_checks(checks))

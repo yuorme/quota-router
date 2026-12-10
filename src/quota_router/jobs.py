@@ -10,12 +10,12 @@ within the last 24 hours) against `max_concurrent`. Nothing here estimates usage
 from __future__ import annotations
 
 import json
-import os
 import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from .config import default_state_dir
 from .model import ProviderReport, iso
 
 RUNNING_MAX_AGE = timedelta(hours=24)
@@ -26,8 +26,7 @@ class JobLogError(ValueError):
 
 
 def default_jobs_path() -> Path:
-    state = os.environ.get("XDG_STATE_HOME") or "~/.local/state"
-    return Path(state).expanduser() / "quota-router" / "jobs.jsonl"
+    return default_state_dir() / "jobs.jsonl"
 
 
 @dataclass(frozen=True)

@@ -38,6 +38,9 @@ def test_full_config(tmp_path):
         ({"codex": "x"}, "must be a table"),
         ({"gemini": {"timeout_seconds": 0}}, "positive"),
         ({"max_age_seconds": True}, "positive"),
+        ({"max_age_seconds": float("nan")}, "finite positive"),  # B7
+        ({"codex": {"timeout_seconds": float("inf")}}, "finite positive"),  # B7
+        ({"max_age_seconds": 10**400}, "finite positive"),
         ({"claude": {"rate_limits_file": ""}}, "non-empty"),
     ],
 )
@@ -60,3 +63,38 @@ def test_resolve_binary_paths(tmp_path):
     assert resolve_binary(str(exe)) == str(exe)
     assert resolve_binary(str(tmp_path / "missing")) is None
     assert resolve_binary("definitely-not-a-real-binary-xyz") is None
+
+
+def test_claude_probe_keys(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert Config().claude_probe is False
+    assert Config().claude_probe_state_file == tmp_path / "xdg" / "quota-router" / "claude-probe.json"
+    cfg = parse_config(
+        {
+            "claude": {
+                "probe": True,
+                "probe_model": "sonnet",
+                "probe_min_interval_seconds": 300,
+                "binary": "/x/claude",
+                "timeout_seconds": 30,
+                "probe_state_file": "~/p.json",
+            }
+        }
+    )
+    assert cfg.claude_probe is True and cfg.claude_probe_model == "sonnet"
+    assert (cfg.claude_probe_min_interval_seconds, cfg.claude_timeout_seconds) == (300, 30)
+    assert cfg.claude_binary == "/x/claude" and cfg.claude_probe_state_file == Path("~/p.json").expanduser()
+    assert cfg.claude_probe_force is False
+
+
+@pytest.mark.parametrize(
+    ("data", "needle"),
+    [
+        ({"claude": {"probe": "yes"}}, "true or false"),
+        ({"claude": {"probe_force": True}}, "unknown key claude.probe_force"),
+        ({"claude": {"probe_min_interval_seconds": 0}}, "positive"),
+    ],
+)
+def test_invalid_claude_probe_config(data, needle):
+    with pytest.raises(ConfigError, match=needle):
+        parse_config(data)

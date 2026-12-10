@@ -38,7 +38,11 @@ def test_expired_reset_is_stale():
         ("wrong_type.json", "expected a number"),
         ("out_of_range.json", "outside 0-1"),
         ("empty_windows.json", "no buckets"),
-        ("status_error.json", "status 'ERROR'"),
+        ("status_error.json", "status other than SUCCESS"),
+        ("duplicate_bucket.json", "duplicate bucket id"),  # B8
+        ("used_without_reset.json", "5% used but has no reset time"),  # B8
+        ("year_one.json", "time out of range"),  # B8
+        ("huge_number.json", "number out of range"),  # B8
         ("missing_command.json", "command: missing"),
         ("garbage.txt", "not valid JSON"),
     ],
@@ -50,11 +54,11 @@ def test_bad_output_is_unknown(name, needle):
     assert r.windows == ()
 
 
-def test_nonzero_exit_is_unknown():
-    run = RunResult(1, b"", b"some detail\nnot signed in\n")
+def test_nonzero_exit_is_unknown_without_vendor_text():  # B10
+    run = RunResult(9, b"", b"token=sk-SECRET-123 rejected\n")
     r = gemini.parse_run(run, now=NOW, max_age_seconds=MAX_AGE)
     assert r.status is Status.UNKNOWN
-    assert r.reason == "agy usage exited 1: not signed in"
+    assert r.reason == "agy usage exited 9; run `agy usage` to see details"
 
 
 def test_timeout_is_unknown():

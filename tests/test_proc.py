@@ -40,3 +40,55 @@ def test_run_until_reports_early_exit():
     r = run_until([PY, "-c", "print('bye')"], [b"x"], lambda line: False, timeout=10)
     assert r.error == "server closed stdout before replying"
     assert r.stdout == b"bye\n"
+
+
+def _alive(pid: int) -> bool:
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+SPAWN = (
+    "import subprocess, sys, time\n"
+    "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+    "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+    "open(sys.argv[1], 'w').write(str(child.pid))\n"
+    "{tail}\n"
+)
+
+
+def _child_pid(path) -> int:
+    import time
+
+    for _ in range(50):
+        if path.exists() and path.read_text():
+            return int(path.read_text())
+        time.sleep(0.05)
+    raise AssertionError("child pid not written")
+
+
+def test_run_until_kills_descendants_on_timeout(tmp_path):  # B9
+    pidfile = tmp_path / "pid"
+    argv = [PY, "-c", SPAWN.format(tail="time.sleep(30)"), str(pidfile)]
+    r = run_until(argv, [b"x"], lambda line: False, timeout=1)
+    assert r.error and "timed out" in r.error
+    pid = _child_pid(pidfile)
+    import time
+
+    time.sleep(0.2)
+    assert not _alive(pid)
+
+
+def test_run_command_kills_descendants_after_exit(tmp_path):  # B9
+    pidfile = tmp_path / "pid"
+    r = run_command([PY, "-c", SPAWN.format(tail=""), str(pidfile)], timeout=10)
+    assert r.error is None
+    pid = _child_pid(pidfile)
+    import time
+
+    time.sleep(0.2)
+    assert not _alive(pid)

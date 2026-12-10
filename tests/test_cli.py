@@ -112,7 +112,7 @@ def test_config_error_exits_2(capsys, tmp_path):
     bad.write_text("max_age_seconds = -1\n")
     code, out = run(capsys, ["--config", str(bad), "status"], ALL_OK)
     assert code == 2
-    assert "max_age_seconds must be a positive number" in out.err
+    assert "max_age_seconds must be a finite positive number" in out.err
 
 
 def test_doctor_passes_when_everything_is_ok(capsys, tmp_path):
@@ -148,3 +148,69 @@ def test_doctor_stale_claude_gets_refresh_advice(capsys, tmp_path):
     code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "claude"], {"claude": claude_stale})
     assert code == 1
     assert "stale: old" in out.out and "only updates after an API reply" in out.out
+
+
+def test_refresh_sets_probe_force(capsys):
+    seen = []
+
+    def spy(cfg, now):
+        seen.append(cfg.claude_probe_force)
+        return gemini_ok(cfg, now)
+
+    run(capsys, ["status", "--provider", "claude"], {**ALL_OK, "claude": spy})
+    run(capsys, ["status", "--refresh", "--provider", "claude"], {**ALL_OK, "claude": spy})
+    assert seen == [False, True]
+
+
+def test_doctor_stale_file_suggests_probe(capsys, tmp_path):
+    rl = tmp_path / "rl.json"
+    rl.write_text("{}")
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'[claude]\nrate_limits_file = "{rl}"\n')
+    code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "claude"], {"claude": claude_stale})
+    assert code == 1
+    assert "probe = true" in out.out
+
+
+def test_doctor_with_probe_enabled(capsys, tmp_path):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'[claude]\nrate_limits_file = "{tmp_path / "absent.json"}"\nprobe = true\n')
+    code, out = run(
+        capsys,
+        ["--config", str(cfg), "doctor", "--provider", "claude"],
+        {"claude": gemini_ok},
+        resolve=lambda name: f"/bin/{name}",
+    )
+    assert code == 0, out.out
+    assert "[PASS] claude: binary: /bin/claude" in out.out
+    assert "absent (optional with the probe)" in out.out
+    assert "[PASS] claude: rate limits (file or probe)" in out.out
+    code, out = run(
+        capsys,
+        ["--config", str(cfg), "doctor", "--provider", "claude"],
+        {"claude": claude_unknown},
+        resolve=lambda n: None,
+    )
+    assert code == 1
+    assert "[FAIL] claude: binary: 'claude' not found" in out.out
+    assert "status --refresh" in out.out
+
+
+def test_freshness_is_rechecked_after_the_sensor_returns():  # B7
+    from datetime import timedelta
+
+    from quota_router.config import Config
+    from quota_router.sensors import collect
+
+    times = iter([NOW, NOW + timedelta(days=3)])  # before and after a slow subprocess
+    (report,) = collect(Config(), providers=["codex"], sensors={"codex": codex_ok}, clock=lambda: next(times))
+    assert report.status is Status.STALE and "codex/weekly reset at" in report.reason
+
+
+def test_a_crashing_sensor_becomes_unknown(capsys):  # B8
+    def boom(cfg, now):
+        raise OverflowError("huge")
+
+    code, out = run(capsys, ["status", "--json", "--provider", "gemini"], {**ALL_OK, "gemini": boom})
+    assert code == 3
+    assert json.loads(out.out)["providers"][0]["reason"] == "sensor failed (OverflowError)"

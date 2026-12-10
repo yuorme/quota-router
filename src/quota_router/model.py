@@ -6,7 +6,7 @@ planner) only reads them. Numbers are always the vendor's own: nothing in this p
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 
@@ -64,37 +64,57 @@ def iso(dt: datetime | None) -> str | None:
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def apply_freshness(report: ProviderReport, now: datetime, max_age_seconds: float) -> ProviderReport:
-    """Downgrade an ok report to stale when it is too old or a window has reset since it was observed.
+CLOCK_SKEW_SECONDS = 60  # an observation further in the future than this is not trusted
 
-    A window whose reset time has passed no longer describes current usage, so the whole report is stale
-    rather than silently showing an old percentage as current.
+
+def _label(w: Window) -> str:
+    return f"{w.group}/{w.name}" if w.group else w.name
+
+
+def _merge_reasons(*parts: str | None) -> str | None:
+    seen: list[str] = []
+    for part in parts:
+        for item in (part or "").split("; "):
+            if item and not any(item in kept for kept in seen):  # also skips "[source] item" repeats
+                seen.append(item)
+    return "; ".join(seen) or None
+
+
+def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> ProviderReport:
+    """Apply the shared fail-closed rules to a report, checking EVERY window against `now`.
+
+    unknown (numbers dropped): duplicate window identities; a non-zero window with no reset time; an
+    observation more than CLOCK_SKEW_SECONDS in the future.
+    stale (numbers kept): an observation older than max_age_seconds; a reset time that has passed.
+    Idempotent, so it can run again with a later `now` (after a subprocess returns).
     """
-    if report.status is not Status.OK:
+    if report.status is Status.UNKNOWN:
         return report
-    reasons = []
-    if report.observed_at is not None:
-        age = (now - report.observed_at).total_seconds()
-        if age > max_age_seconds:
-            reasons.append(f"data is {int(age)}s old (max {int(max_age_seconds)}s)")
-        elif age < -300:
-            reasons.append(f"observed_at {iso(report.observed_at)} is in the future")
+    fatal: list[str] = []
+    stale: list[str] = []
+    seen: set[tuple[str | None, str]] = set()
     for w in report.windows:
+        key = (w.group, w.name)
+        if key in seen:
+            fatal.append(f"duplicate window {_label(w)}")
+        seen.add(key)
+        if w.used_percent > 0 and w.resets_at is None:
+            fatal.append(f"{_label(w)} is {w.used_percent:g}% used but has no reset time")
+        age = (now - w.observed_at).total_seconds()
+        if age < -CLOCK_SKEW_SECONDS:
+            fatal.append(f"{_label(w)} observation is in the future")
+        elif age > max_age_seconds:
+            stale.append(f"{_label(w)} observed at {iso(w.observed_at)}, over {int(max_age_seconds)}s ago")
         if w.resets_at is not None and w.resets_at <= now:
-            label = f"{w.group}/{w.name}" if w.group else w.name
-            reasons.append(f"{label} reset at {iso(w.resets_at)}, after it was observed")
-    if not reasons:
+            stale.append(f"{_label(w)} reset at {iso(w.resets_at)}, after it was observed")
+    if report.observed_at is not None and (now - report.observed_at).total_seconds() < -CLOCK_SKEW_SECONDS:
+        fatal.append("observation is in the future")
+    if fatal:
+        return unknown(report.provider, report.source, "; ".join(fatal))
+    prior = report.reason if report.status is Status.STALE else None
+    if not stale and prior is None:
         return report
-    return ProviderReport(
-        provider=report.provider,
-        status=Status.STALE,
-        source=report.source,
-        reason="; ".join(reasons),
-        observed_at=report.observed_at,
-        windows=report.windows,
-        credits=report.credits,
-        details=report.details,
-    )
+    return replace(report, status=Status.STALE, reason=_merge_reasons(prior, *stale))
 
 
 def report_to_dict(report: ProviderReport) -> dict:
