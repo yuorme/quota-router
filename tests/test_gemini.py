@@ -45,6 +45,8 @@ def test_expired_reset_is_stale():
         ("huge_number.json", "number out of range"),  # B8
         ("tiny_usage_without_reset.json", "used but has no reset time"),  # F7: no rounding to 0%
         ("duplicate_key.json", "duplicate key"),  # F5
+        ("pool_missing_five_hour.json", "groups[0]: missing its five_hour bucket"),  # R3-1
+        ("pool_empty.json", "groups[0]: missing its weekly, five_hour bucket"),  # R3-1
         ("missing_command.json", "command: missing"),
         ("garbage.txt", "not valid JSON"),
     ],

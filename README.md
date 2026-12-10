@@ -46,8 +46,15 @@ Out of scope, given that model:
   later, heals it.
 - Codex output after a complete reply is not drained or checked.
 - A FIFO at the config path or at the snippet's output path can block that command.
-- `plan` decides at the time `collect_at()` read the clock, even if it then waits for the job-log lock. A reset
-  that passes during that wait can only lower real usage, so the decision stays safe.
+- A reset that passed moments before a reading is used is not a wrong reading: a reset can only lower real
+  usage. This covers a window that expires during collection or planning, and an extra Claude window that
+  just reset. In particular, `plan` decides at the time `collect_at()` read the clock, even if it then waits
+  for the job-log lock.
+- Malformed or duplicate-key status line input from Claude Code itself is out of scope. So is a null
+  `rate_limits`, which leaves the previous reading to age out normally.
+- Precision beyond the range of a float (for example a remaining fraction like 0.99999999999999999) is out
+  of scope.
+- A Codex server that is killed after both complete replies counts as our own deliberate stop.
 
 ## Install
 
@@ -142,14 +149,11 @@ windows and billing flags (no session or event ids), with mode 0600.
 
 **Credentials.** quota-router never reads, stores or sends any credential, and never calls an Anthropic
 endpoint. The status line route only uses what Claude Code shows the status line. The probe runs the official
-`claude` CLI, which authenticates itself, with an environment built from an allowlist:
+`claude` CLI, which signs in with its own stored login. Its environment is built from an allowlist: `PATH`,
+`HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*` and `CLAUDE_CONFIG_DIR`.
 
-- `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*` and
-  `CLAUDE_CONFIG_DIR`;
-- `CLAUDE_CODE_OAUTH_TOKEN`, because that is the subscription login (`claude setup-token`) and dropping it
-  would break headless sign-in. It is passed through without being read.
-
-Everything else is dropped: API keys, auth tokens, base URLs, and Bedrock, Vertex and Foundry settings. So the
+Everything else is dropped: `CLAUDE_CODE_OAUTH_TOKEN`, API keys, auth tokens, base URLs, and Bedrock, Vertex and
+Foundry settings. So the
 probe can't bill an API key or a cloud account. Anthropic's terms forbid third-party tools from using or
 intermediating Claude.ai credentials, which is why quota-router never handles them itself.
 
@@ -174,7 +178,8 @@ ends.
 The sensor runs `agy usage --json`, which spends no model quota. Its JSON is undocumented; the assumptions are
 listed in [`sensors/gemini.py`](src/quota_router/sensors/gemini.py) and enforced, so a format change shows up as
 `unknown`. Each model pool (`Gemini Models`, `Claude and GPT models`) has a weekly and a five-hour bucket with a
-`remaining_fraction`; `used_percent` is `(1 - remaining_fraction) * 100`.
+`remaining_fraction`; `used_percent` is `(1 - remaining_fraction) * 100`. A pool missing either bucket makes
+the whole reading `unknown`, because the missing bucket could be the exhausted one.
 
 The sensor does not use `agy -p /credits`: it starts a model session, and an unconfirmed Google forum reply says
 scripting `agy -p` is unsupported on consumer plans.

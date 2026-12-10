@@ -11,6 +11,7 @@ assumption is enforced so a format change shows up as `unknown`, not as a wrong 
 - `reset_time` is an ISO 8601 UTC time and may be absent. Absence was only seen on untouched pools at 100%
   remaining, so a bucket with usage and no reset time is unknown (the shared rule in model.finalize).
 - bucket ids are unique; a repeated id (or a repeated group/window pair) is unknown.
+- every pool has both a weekly and a 5h bucket; a pool missing either makes the whole reading unknown.
 - Running `agy usage` spends no model quota (it reports zero tokens and zero turns).
 
 `agy -p /credits` is not used: it starts a model session, and wrapping `agy -p` is reportedly unsupported on
@@ -51,6 +52,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
             gpath = f"groups[{i}]"
             group = obj(g, gpath)
             group_name = string(req(group, "name", gpath), f"{gpath}.name")
+            pool_windows: set[str] = set()
             buckets = req(group, "buckets", gpath)
             if not isinstance(buckets, list):
                 raise ParseError(f"{gpath}.buckets: expected a list")
@@ -66,6 +68,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                 if not 0 <= remaining <= 1:
                     raise ParseError(f"{bpath}.remaining_fraction: outside 0-1")
                 wname, minutes = NAMES.get(window, (window, None))
+                pool_windows.add(wname)
                 windows.append(
                     Window(
                         name=wname,
@@ -77,6 +80,10 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                         window_minutes=minutes,
                     )
                 )
+            missing = [name for name in ("weekly", "five_hour") if name not in pool_windows]
+            if missing:
+                # A pool missing a bucket could hide an exhausted limit; the whole reading is incomplete.
+                raise ParseError(f"{gpath}: missing its {', '.join(missing)} bucket")
     except ParseError as e:
         return unknown(PROVIDER, SOURCE, str(e))
     if not windows:

@@ -108,7 +108,8 @@ def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
         "CLAUDECODE",
     ):
         monkeypatch.setenv(key, "secret")
-    for key in ("CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "secret")  # R3-5: the CLI uses its own stored sign-in
+    for key in ("LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.setenv(key, "kept")
     run = FakeRunner(OK_RUN)
     assert probe(tmp_path, run).status is Status.OK
@@ -116,8 +117,8 @@ def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
     assert argv[:2] == ["/bin/claude", "-p"] and "--max-turns" in argv and argv[argv.index("--tools") + 1] == ""
     assert timeout == 60
     assert "secret" not in env.values()
-    assert {k: env[k] for k in ("CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")} == {
-        k: "kept" for k in ("CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")
+    assert {k: env[k] for k in ("LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")} == {
+        k: "kept" for k in ("LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")
     }
     assert "PATH" in env
 
@@ -443,3 +444,9 @@ def test_select_keeps_overage_veto_while_its_limit_is_live():  # F3
         details={"is_using_overage": False},
     )
     assert claude.select([newer_false, cache_r], NOW, MAX_AGE).details["is_using_overage"] is False
+
+
+def test_overage_from_any_event_in_the_stream_is_kept():  # R3-3
+    report, _ = stream("probe_overage_then_partial.jsonl")
+    assert report.status is Status.OK
+    assert report.details["is_using_overage"] is True

@@ -133,7 +133,7 @@ def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: 
             windows.extend(ws)
             if limit_id == selected:
                 # Compare only after both copies passed typed validation (0 is not false).
-                if (ws, c, f) != mirror_parsed:
+                if (ws, c, f) != mirror_parsed or snap != mirror:  # typed AND raw: fields we don't read count too
                     raise ParseError("result.rateLimits: does not match its rateLimitsByLimitId bucket")
             else:
                 for key in ("rate_limit_reached_type", "spend_control_reached"):
@@ -188,9 +188,17 @@ def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> Provi
             return unknown(PROVIDER, SOURCE, "codex app-server printed a line that is not JSON or repeats a key")
         if not isinstance(msg, dict):
             return unknown(PROVIDER, SOURCE, "codex app-server printed a JSON value that is not an object")
+        if "error" in msg and (type(msg.get("id")) is not int or msg["id"] not in (INIT_ID, READ_ID)):
+            code = msg["error"].get("code") if isinstance(msg["error"], dict) else None
+            code_text = str(code) if type(code) is int else "unknown"
+            return unknown(
+                PROVIDER, SOURCE, f"codex app-server sent an error reply (JSON-RPC code {code_text}); {HINT}"
+            )
         if "id" in msg:
             if type(msg["id"]) is not int:
                 return unknown(PROVIDER, SOURCE, "codex app-server sent a reply whose id is not an integer")
+            if msg["id"] not in (INIT_ID, READ_ID):
+                return unknown(PROVIDER, SOURCE, "codex app-server sent an unexpected reply id")
             if msg["id"] in replies:
                 return unknown(PROVIDER, SOURCE, "codex app-server sent two replies with the same id")
             replies[msg["id"]] = msg
