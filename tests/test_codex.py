@@ -59,15 +59,15 @@ def test_buckets_keep_identity_and_their_own_flags():  # B5
 def test_expired_reset_is_stale():
     r = parse(run("live_stdout.jsonl"), now=datetime(2026, 12, 13, tzinfo=UTC))
     assert r.status is Status.STALE
-    assert "codex/weekly reset at" in r.reason
+    assert "windows[0] weekly reset at" in r.reason
 
 
 @pytest.mark.parametrize(
     ("name", "needle"),
     [
         ("missing_rate_limits.jsonl", "rateLimits: missing"),
-        ("wrong_type.jsonl", "does not match its rateLimitsByLimitId bucket"),
-        ("wrong_type_credits.jsonl", "does not match"),
+        ("wrong_type.jsonl", "usedPercent: expected a number, got str"),
+        ("wrong_type_credits.jsonl", "hasCredits: expected true/false, got str"),
         ("empty_windows.jsonl", "no rate-limit windows"),
         ("mirror_mismatch.jsonl", "does not match its rateLimitsByLimitId bucket"),  # B5
         ("limit_id_mismatch.jsonl", "limitId: does not match its bucket key"),  # B5
@@ -78,6 +78,10 @@ def test_expired_reset_is_stale():
         ("garbage_prefix.jsonl", "not JSON"),  # B6
         ("init_without_result.jsonl", "initialize reply has no result"),  # B6
         ("duplicate_ids.jsonl", "two replies with the same id"),  # B6
+        ("bool_id.jsonl", "id is not an integer"),  # F5
+        ("duplicate_key.jsonl", "not JSON or repeats a key"),  # F5
+        ("mirror_zero_for_false.jsonl", "spendControlReached: expected true/false, got int"),  # F5
+        ("secret_bucket_key.jsonl", "result.rateLimitsByLimitId[1].primary.usedPercent"),  # F9
         ("error_reply.jsonl", "account/rateLimits/read failed with JSON-RPC error code -32600"),
         ("init_error.jsonl", "initialize failed with JSON-RPC error code -32603"),
         ("init_only.jsonl", "no reply to account/rateLimits/read"),
@@ -158,3 +162,8 @@ def test_request_lines_handshake_then_one_read():
     assert codex.is_read_reply(b'{"id": 2, "result": {}}')
     assert not codex.is_read_reply(b'{"id": 1, "result": {}}')
     assert not codex.is_read_reply(b"nope")
+
+
+def test_reasons_use_positions_not_vendor_keys():  # F9
+    r = parse(run("secret_bucket_key.jsonl"))
+    assert r.status is Status.UNKNOWN and "SECRET" not in r.reason

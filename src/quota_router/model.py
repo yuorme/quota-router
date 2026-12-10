@@ -67,8 +67,12 @@ def iso(dt: datetime | None) -> str | None:
 CLOCK_SKEW_SECONDS = 60  # an observation further in the future than this is not trusted
 
 
-def _label(w: Window) -> str:
-    return f"{w.group}/{w.name}" if w.group else w.name
+NORMALIZED_NAMES = ("five_hour", "seven_day", "weekly")
+
+
+def _label(i: int, w: Window) -> str:
+    """Reasons name windows by position plus our own normalized name; vendor-chosen keys never appear."""
+    return f"windows[{i}] {w.name}" if w.name in NORMALIZED_NAMES else f"windows[{i}]"
 
 
 def _merge_reasons(*parts: str | None) -> str | None:
@@ -93,20 +97,20 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
     fatal: list[str] = []
     stale: list[str] = []
     seen: set[tuple[str | None, str]] = set()
-    for w in report.windows:
+    for i, w in enumerate(report.windows):
         key = (w.group, w.name)
         if key in seen:
-            fatal.append(f"duplicate window {_label(w)}")
+            fatal.append(f"duplicate window {_label(i, w)}")
         seen.add(key)
         if w.used_percent > 0 and w.resets_at is None:
-            fatal.append(f"{_label(w)} is {w.used_percent:g}% used but has no reset time")
+            fatal.append(f"{_label(i, w)} is {w.used_percent:g}% used but has no reset time")
         age = (now - w.observed_at).total_seconds()
         if age < -CLOCK_SKEW_SECONDS:
-            fatal.append(f"{_label(w)} observation is in the future")
+            fatal.append(f"{_label(i, w)} observation is in the future")
         elif age > max_age_seconds:
-            stale.append(f"{_label(w)} observed at {iso(w.observed_at)}, over {int(max_age_seconds)}s ago")
+            stale.append(f"{_label(i, w)} observed at {iso(w.observed_at)}, over {int(max_age_seconds)}s ago")
         if w.resets_at is not None and w.resets_at <= now:
-            stale.append(f"{_label(w)} reset at {iso(w.resets_at)}, after it was observed")
+            stale.append(f"{_label(i, w)} reset at {iso(w.resets_at)}, after it was observed")
     if report.observed_at is not None and (now - report.observed_at).total_seconds() < -CLOCK_SKEW_SECONDS:
         fatal.append("observation is in the future")
     if fatal:

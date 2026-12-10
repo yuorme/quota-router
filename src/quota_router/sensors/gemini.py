@@ -19,12 +19,11 @@ consumer plans.
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 
 from ..model import ProviderReport, Status, Window, finalize, unknown
 from ._proc import RunResult, run_command
-from ._validate import ParseError, fail_closed, iso_datetime, number, obj, optional, req, string
+from ._validate import ParseError, fail_closed, iso_datetime, loads, number, obj, optional, req, string
 
 PROVIDER = "gemini"
 SOURCE = "agy usage --json"
@@ -33,10 +32,7 @@ NAMES = {"weekly": ("weekly", 10080), "5h": ("five_hour", 300)}
 
 @fail_closed(PROVIDER, SOURCE)
 def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> ProviderReport:
-    try:
-        data = obj(json.loads(raw), "output")
-    except (ValueError, UnicodeDecodeError) as e:
-        return unknown(PROVIDER, SOURCE, f"not valid JSON ({type(e).__name__})")
+    data = obj(loads(raw), "output")
     try:
         status = string(req(data, "status", "output"), "output.status")
         if status != "SUCCESS":
@@ -73,7 +69,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                 windows.append(
                     Window(
                         name=wname,
-                        used_percent=round((1 - remaining) * 100, 4),
+                        used_percent=(1 - remaining) * 100,  # vendor precision; displays round
                         resets_at=optional(bucket, "reset_time", bpath, iso_datetime),
                         source=SOURCE,
                         observed_at=now,

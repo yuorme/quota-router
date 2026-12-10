@@ -3,12 +3,26 @@
 `quota-router` reads AI coding plans' vendor-reported usage limits and plans which model to use next.
 See README.md for the commands, sensors and JSON schema.
 
+## Threat model
+- The tool runs on the user's own machine, as the user.
+- Vendor CLIs are trusted, but they may return malformed, partial or contradictory data, which must fail closed.
+- The user's own processes may run at the same time: status lines in several sessions, and several
+  `quota-router` calls.
+- There is no local attacker planting FIFOs, rolling clocks back or crafting hostile JSON.
+- Bar: anything that can make the planner act on a wrong reading, or spend more than about $1 of credits, is
+  material. A self-healing glitch that lasts one status line refresh is not. README.md lists what is out of
+  scope.
+
 ## Rules
 - **Standard library only at runtime.** Python 3.12+. Dev tools (`pytest`, `ruff`) live in the `dev` extra.
 - **Vendor numbers only.** Never estimate usage from local logs, token counts, transcripts or burn rates. If a
   vendor doesn't report a number, the answer is `unknown`.
 - **Fail closed.** Validate every field you read. Missing or mistyped required fields, bad exits, timeouts and
   garbage output become `unknown` with a reason. Old data or a passed reset time is `stale`, never `ok`.
+- **Reasons are safe.** Failure reasons use schema field names and positional indexes only, never
+  vendor-controlled keys or values.
+- **One JSON decoder.** Use `_validate.loads`, which rejects duplicate keys. Keep vendor precision through
+  validation, and round only for display.
 - **Only complete exchanges count.** A vendor command must exit cleanly with fully well-formed output. Reasons
   carry exit or error codes and the command to run by hand, never vendor stderr or error text.
 - **Pure core, thin I/O.** Parsers take bytes or dicts plus `now` and return data. Only the adapter edge
