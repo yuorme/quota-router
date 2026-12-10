@@ -1,0 +1,291 @@
+"""Planner commands: `plan`, `log-job`, `jobs`, `free-resets`, and the planner part of `status`.
+
+Exit codes for `plan`: 0 run, 4 wait, 3 hold, 5 every candidate vetoed, 2 usage or configuration error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from .config import Config
+from .free_resets import (
+    DEFAULT_FREE_RESETS_PATH,
+    FreeReset,
+    FreeResetError,
+    load_free_resets,
+    parse_time,
+    save_free_resets,
+    take_soonest,
+)
+from .jobs import JobLogError, default_jobs_path, job_to_dict, log_end, log_start, read_jobs, running_counts
+from .model import SCHEMA_VERSION, ProviderReport, Status, iso
+from .planner import Decision, Plan, plan, plan_to_dict
+from .project import PROJECT_FILE, Project, ProjectError, find_project, load_project
+from .sensors import PROVIDERS, Sensor, collect
+
+EXIT_RUN = 0
+EXIT_USAGE = 2
+EXIT_HOLD = 3
+EXIT_WAIT = 4
+EXIT_VETO = 5
+PLAN_EXIT = {Decision.RUN: EXIT_RUN, Decision.WAIT: EXIT_WAIT, Decision.HOLD: EXIT_HOLD, Decision.VETO: EXIT_VETO}
+
+PLANNER_ERRORS = (ProjectError, FreeResetError, JobLogError)
+
+
+class UsageError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class Paths:
+    free_resets: Path
+    jobs: Path
+
+    @classmethod
+    def default(cls) -> Paths:
+        return cls(free_resets=DEFAULT_FREE_RESETS_PATH.expanduser(), jobs=default_jobs_path())
+
+
+def add_parsers(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser("plan", help="pick a candidate of a project role, or say when to wait")
+    p.add_argument("--role", required=True, help="role name from .quota-router.toml")
+    p.add_argument("--exclude", action="append", default=[], metavar="MODEL", help="drop a model (repeatable)")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--project", type=Path, help=f"project config (default: nearest {PROJECT_FILE})")
+
+    log = sub.add_parser("log-job", help="record a job's start or end in the job log")
+    log_sub = log.add_subparsers(dest="log_command", required=True)
+    start = log_sub.add_parser("start", help="record a start; prints the job id")
+    start.add_argument("--provider", required=True, choices=PROVIDERS)
+    start.add_argument("--model", required=True)
+    start.add_argument("--role", required=True)
+    start.add_argument("--id", dest="job_id")
+    end = log_sub.add_parser("end", help="record an end and the change in each window")
+    end.add_argument("job_id", metavar="ID")
+    end.add_argument("--tokens", type=int)
+
+    jobs = sub.add_parser("jobs", help="list the job log")
+    jobs.add_argument("--json", action="store_true")
+
+    fr = sub.add_parser("free-resets", help="list or edit the free-reset inventory")
+    fr_sub = fr.add_subparsers(dest="fr_command", required=True)
+    fr_list = fr_sub.add_parser("list")
+    fr_list.add_argument("--json", action="store_true")
+    add = fr_sub.add_parser("add")
+    add.add_argument("--provider", required=True, choices=PROVIDERS)
+    add.add_argument("--expires", required=True, help="ISO 8601 with a UTC offset, e.g. 2026-12-15T00:00:00Z")
+    add.add_argument("--note")
+    use = fr_sub.add_parser("use", help="remove the soonest-expiring entry (after resetting in the vendor UI)")
+    use.add_argument("--provider", required=True, choices=PROVIDERS)
+
+
+def _until(dt: datetime | None, now: datetime) -> str:
+    if dt is None:
+        return "-"
+    hours = (dt - now).total_seconds() / 3600
+    rel = "passed" if hours <= 0 else (f"{hours:.1f}h" if hours < 48 else f"{hours / 24:.1f}d")
+    return f"{dt.strftime('%Y-%m-%d %H:%M')} ({rel})"
+
+
+def _table(rows: list[tuple[str, ...]]) -> list[str]:
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    return ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
+
+
+def _project(path: Path | None) -> Project:
+    if path is None:
+        path = find_project(Path.cwd())
+        if path is None:
+            raise UsageError(f"no {PROJECT_FILE} in this directory or its parents; pass --project PATH")
+    elif not path.is_file():
+        raise UsageError(f"{path}: not found")
+    return load_project(path)
+
+
+def _plan_role(
+    project: Project,
+    role_name: str,
+    exclude: list[str],
+    cfg: Config,
+    now: datetime,
+    sensors: dict[str, Sensor] | None,
+    paths: Paths,
+    reports: dict[str, ProviderReport] | None = None,
+) -> Plan:
+    role = project.roles.get(role_name)
+    if role is None:
+        known = ", ".join(sorted(project.roles)) or "none"
+        raise UsageError(f"no role {role_name!r} in {project.path} (roles: {known})")
+    free = load_free_resets(paths.free_resets)
+    running = running_counts(read_jobs(paths.jobs), now)
+    if reports is None:
+        skip = {m.casefold() for m in exclude} if role.exclude_authors else set()
+        wanted = sorted({c.provider for c in role.candidates if c.model.casefold() not in skip})
+        reports = {r.provider: r for r in collect(cfg, now, wanted, sensors)} if wanted else {}
+    return plan(role, reports, cfg.providers, free, running, now, exclude)
+
+
+def format_plan(p: Plan, now: datetime) -> str:
+    head = f"plan for role {p.role}: {str(p.decision).upper()}"
+    if p.candidate:
+        head += f" {p.candidate.label} (effort {p.candidate.effort})"
+    if p.decision is Decision.WAIT:
+        head += f" until {_until(p.wait_until, now)}" if p.wait_until else " (re-plan when a running job ends)"
+    lines = [head, *(f"  {r}" for r in p.reasons), ""]
+    rows = [("CANDIDATE", "EFFORT", "DECISION", "UNTIL (UTC)", "WHY")]
+    for item in p.considered:
+        rows.append(
+            (
+                item.candidate.label + (f" [{item.candidate.group}]" if item.candidate.group else ""),
+                item.candidate.effort,
+                str(item.verdict),
+                _until(item.wait_until, now),
+                "; ".join(item.reasons),
+            )
+        )
+    return "\n".join(lines + _table(rows))
+
+
+def cmd_plan(args, cfg: Config, now: datetime, sensors, paths: Paths) -> int:
+    p = _plan_role(_project(args.project), args.role, args.exclude, cfg, now, sensors, paths)
+    if args.json:
+        doc = {"schema_version": SCHEMA_VERSION, "generated_at": iso(now), **plan_to_dict(p)}
+        print(json.dumps(doc, indent=2))
+    else:
+        print(format_plan(p, now))
+    return PLAN_EXIT[p.decision]
+
+
+def cmd_log_job(args, cfg: Config, now: datetime, sensors, paths: Paths) -> int:
+    if args.log_command == "start":
+        (report,) = collect(cfg, now, [args.provider], sensors)
+        rec = log_start(paths.jobs, report=report, model=args.model, role=args.role, now=now, job_id=args.job_id)
+        if report.status is not Status.OK:
+            print(f"quota-router: warning: {report.provider} is {report.status}: {report.reason}", file=sys.stderr)
+        print(rec["id"])
+        return 0
+    if args.tokens is not None and args.tokens < 0:
+        raise UsageError("--tokens must not be negative")
+    job = {j.id: j for j in read_jobs(paths.jobs)}.get(args.job_id)
+    if job is None:
+        raise UsageError(f"no job {args.job_id} in {paths.jobs}")
+    (report,) = collect(cfg, now, [job.provider], sensors)
+    rec = log_end(paths.jobs, args.job_id, report=report, now=now, tokens=args.tokens)
+    deltas = [
+        f"{d['group'] + '/' if d['group'] else ''}{d['name']} "
+        + ("reset/unknown" if d["delta"] is None else f"{d['delta']:+g} pts")
+        for d in rec["deltas"]
+    ]
+    print(f"{args.job_id} ended on {job.provider}: " + (", ".join(deltas) or "no windows read"))
+    if report.status is not Status.OK:
+        print(f"quota-router: warning: {report.provider} is {report.status}: {report.reason}", file=sys.stderr)
+    return 0
+
+
+def cmd_jobs(args, now: datetime, paths: Paths) -> int:
+    jobs = read_jobs(paths.jobs)
+    if args.json:
+        print(json.dumps({"generated_at": iso(now), "jobs": [job_to_dict(j, now) for j in jobs]}, indent=2))
+        return 0
+    if not jobs:
+        print(f"no jobs logged in {paths.jobs}")
+        return 0
+    rows = [("ID", "PROVIDER", "MODEL", "ROLE", "STARTED (UTC)", "STATE", "TOKENS", "CHANGE")]
+    for j in jobs:
+        state = "running" if j.running(now) else ("ended" if j.ended_at else "stale start")
+        change = ", ".join(
+            f"{d['name']} {'?' if d['delta'] is None else format(d['delta'], '+g')}" for d in j.deltas
+        )
+        rows.append(
+            (
+                j.id,
+                j.provider,
+                j.model,
+                j.role,
+                j.started_at.strftime("%Y-%m-%d %H:%M"),
+                state,
+                "-" if j.tokens is None else str(j.tokens),
+                change or "-",
+            )
+        )
+    print("\n".join(_table(rows)))
+    return 0
+
+
+def format_free_resets(resets: list[FreeReset], now: datetime) -> list[str]:
+    lines = []
+    for r in resets:
+        state = "EXPIRED" if r.expires_at <= now else f"expires {_until(r.expires_at, now)}"
+        note = f" - {r.note}" if r.note else ""
+        lines.append(f"free reset: {r.provider} {state}{note}")
+    return lines
+
+
+def cmd_free_resets(args, now: datetime, paths: Paths) -> int:
+    resets = load_free_resets(paths.free_resets)
+    if args.fr_command == "list":
+        if args.json:
+            doc = [
+                {
+                    "provider": r.provider,
+                    "expires_at": iso(r.expires_at),
+                    "note": r.note,
+                    "expired": r.expires_at <= now,
+                }
+                for r in resets
+            ]
+            print(json.dumps({"generated_at": iso(now), "free_resets": doc}, indent=2))
+        else:
+            print("\n".join(format_free_resets(resets, now)) or f"no free resets recorded in {paths.free_resets}")
+        return 0
+    if args.fr_command == "add":
+        expires = parse_time(args.expires, "--expires")
+        if expires <= now:
+            raise UsageError(f"--expires {iso(expires)} is already past")
+        entry = FreeReset(args.provider, expires, args.note)
+        save_free_resets(paths.free_resets, [*resets, entry])
+        print(f"added: {args.provider} free reset expiring {iso(expires)}")
+        return 0
+    used, remaining = take_soonest(resets, args.provider, now)
+    save_free_resets(paths.free_resets, remaining)
+    print(f"used: {used.provider} free reset expiring {iso(used.expires_at)}")
+    return 0
+
+
+def status_extras(
+    reports: list[ProviderReport],
+    cfg: Config,
+    now: datetime,
+    paths: Paths,
+    project_path: Path | None,
+    all_providers: bool,
+) -> list[str]:
+    """Free-reset lines and, inside a project, each role's candidates with their current decision."""
+    lines = format_free_resets(load_free_resets(paths.free_resets), now)
+    path = project_path or find_project(Path.cwd())
+    if path is None or not all_providers:
+        return lines
+    project = _project(path)
+    by_provider = {r.provider: r for r in reports}
+    rows = [("ROLE", "PLAN", "CANDIDATE", "EFFORT", "DECISION", "UNTIL (UTC)")]
+    for name in project.roles:
+        p = _plan_role(project, name, [], cfg, now, None, paths, reports=by_provider)
+        verdict = str(p.decision) + (f" {p.candidate.label}" if p.candidate else "")
+        for i, item in enumerate(p.considered):
+            rows.append(
+                (
+                    name if i == 0 else "",
+                    verdict if i == 0 else "",
+                    item.candidate.label,
+                    item.candidate.effort,
+                    str(item.verdict),
+                    _until(item.wait_until, now),
+                )
+            )
+    return [*lines, *([""] if lines else []), f"roles from {project.path}:", *_table(rows)]

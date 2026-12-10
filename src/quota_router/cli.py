@@ -1,10 +1,12 @@
-"""Command line: `quota-router status` and `quota-router doctor`.
+"""Command line: `quota-router status` and `quota-router doctor`; planner commands live in commands.py.
 
 Exit codes:
-    0  every requested provider is ok (status) / every check passed (doctor)
+    0  every requested provider is ok (status) / every check passed (doctor) / plan: run
     1  doctor: at least one check failed
     2  usage or configuration error
-    3  status: at least one requested provider is stale or unknown
+    3  status: at least one requested provider is stale or unknown / plan: hold
+    4  plan: wait
+    5  plan: every candidate vetoed
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import __version__
+from . import __version__, commands
 from .config import ConfigError, load_config
 from .doctor import format_checks, run_doctor
 from .model import ProviderReport, Status, status_document
@@ -38,8 +40,10 @@ def _build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="print each provider's usage windows")
     status.add_argument("--json", action="store_true", help="emit the JSON document (schema_version 1)")
     status.add_argument("--provider", action="append", choices=PROVIDERS, help="only this provider (repeatable)")
+    status.add_argument("--project", type=Path, help="project config for the role table (default: nearest)")
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
+    commands.add_parsers(sub)
     return parser
 
 
@@ -95,8 +99,9 @@ def main(
     now: datetime | None = None,
     sensors: dict[str, Sensor] | None = None,
     resolve: Callable[[str], str | None] | None = None,
+    paths: commands.Paths | None = None,
 ) -> int:
-    """Entry point. `now`, `sensors` and `resolve` exist so tests can run without real subprocesses."""
+    """Entry point. `now`, `sensors`, `resolve` and `paths` exist so tests run without real subprocesses."""
     args = _build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -104,13 +109,31 @@ def main(
         print(f"quota-router: config error: {e}", file=sys.stderr)
         return EXIT_USAGE
     now = now or datetime.now(UTC)
+    paths = paths or commands.Paths.default()
+    try:
+        return _dispatch(args, cfg, now, sensors, resolve, paths)
+    except (commands.UsageError, *commands.PLANNER_ERRORS) as e:
+        print(f"quota-router: {e}", file=sys.stderr)
+        return EXIT_USAGE
+
+
+def _dispatch(args, cfg, now, sensors, resolve, paths) -> int:
+    if args.command == "plan":
+        return commands.cmd_plan(args, cfg, now, sensors, paths)
+    if args.command == "log-job":
+        return commands.cmd_log_job(args, cfg, now, sensors, paths)
+    if args.command == "jobs":
+        return commands.cmd_jobs(args, now, paths)
+    if args.command == "free-resets":
+        return commands.cmd_free_resets(args, now, paths)
 
     if args.command == "status":
         reports = collect(cfg, now, args.provider, sensors)
         if args.json:
             print(json.dumps(status_document(reports, now), indent=2))
         else:
-            print(format_table(reports, now))
+            extras = commands.status_extras(reports, cfg, now, paths, args.project, not args.provider)
+            print("\n".join([format_table(reports, now), *(["", *extras] if extras else [])]))
         return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
 
     kwargs = {"resolve": resolve} if resolve else {}
