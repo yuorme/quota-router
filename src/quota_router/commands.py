@@ -23,10 +23,10 @@ from .free_resets import (
     use_free_reset,
 )
 from .jobs import JobLogError, default_jobs_path, job_to_dict, log_end, log_start, read_jobs, running_counts
-from .model import SCHEMA_VERSION, ProviderReport, Status, finalize, iso
+from .model import SCHEMA_VERSION, ProviderReport, Status, iso
 from .planner import Decision, Plan, plan, plan_to_dict, report_groups
 from .project import PROJECT_FILE, Project, ProjectError, Role, find_project, load_project
-from .sensors import PROVIDERS, Sensor, collect
+from .sensors import PROVIDERS, Sensor, collect_at
 
 EXIT_RUN = 0
 EXIT_USAGE = 2
@@ -116,7 +116,7 @@ def _check_groups(project: Project, role: Role, reports: dict[str, ProviderRepor
         if c.group is None and len(groups) > 1:
             raise ProjectError(
                 f"{project.path}: roles.{role.name}.candidates[{i}].group is required: the {c.provider} reading "
-                f"has several groups ({', '.join(groups)}); name the one {c.model} uses"
+                f"has {len(groups)} groups; name this candidate's pool (the GROUP column of `quota-router status`)"
             )
 
 
@@ -131,7 +131,8 @@ def _plan_role(
     reports: dict[str, ProviderReport] | None = None,
     check_groups: bool = True,
 ) -> tuple[Plan, datetime]:
-    """Plan one role: collect, then take the time, re-check freshness and read the files at decision time."""
+    """Plan one role. The decision time is collect_at's single clock reading, taken after every sensor returned
+    and used to finalize every report; the free resets and the job log are read after it."""
     role = project.roles.get(role_name)
     if role is None:
         known = ", ".join(sorted(project.roles)) or "none"
@@ -139,11 +140,12 @@ def _plan_role(
     if reports is None:
         skip = {m.casefold() for m in exclude} if role.exclude_authors else set()
         wanted = sorted({c.provider for c in role.candidates if c.model.casefold() not in skip})
-        # An unpinned `now` lets collect read the real clock around each sensor, as `status` does.
-        reports = {r.provider: r for r in collect(cfg, now, wanted, sensors)} if wanted else {}
+        if wanted:
+            collected, now = collect_at(cfg, now, wanted, sensors, clock=None if now else _clock)
+            reports = {r.provider: r for r in collected}
+        else:
+            reports = {}
     now = now or clock()
-    # A reading can expire (or a window reset) while later sensors run; check again at decision time.
-    reports = {name: finalize(r, now, cfg.max_age_seconds) for name, r in reports.items()}
     if check_groups:
         _check_groups(project, role, reports)
     free = load_free_resets(paths.free_resets)
@@ -152,8 +154,12 @@ def _plan_role(
 
 
 def clock() -> datetime:
-    """The decision-time clock; tests replace it."""
+    """The decision-time clock when no `now` is pinned; tests replace it."""
     return datetime.now(UTC)
+
+
+def _clock() -> datetime:
+    return clock()  # looked up at call time, so a replaced `clock` is honoured
 
 
 def format_plan(p: Plan, now: datetime) -> str:
@@ -189,8 +195,7 @@ def cmd_plan(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> 
 
 def cmd_log_job(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> int:
     if args.log_command == "start":
-        (report,) = collect(cfg, now, [args.provider], sensors)
-        now = now or clock()
+        (report,), now = collect_at(cfg, now, [args.provider], sensors, clock=None if now else _clock)
         rec = log_start(paths.jobs, report=report, model=args.model, role=args.role, now=now, job_id=args.job_id)
         if report.status is not Status.OK:
             print(f"quota-router: warning: {report.provider} is {report.status}: {report.reason}", file=sys.stderr)
@@ -201,8 +206,7 @@ def cmd_log_job(args, cfg: Config, now: datetime | None, sensors, paths: Paths) 
     job = {j.id: j for j in read_jobs(paths.jobs)}.get(args.job_id)
     if job is None:
         raise UsageError(f"no job {args.job_id} in {paths.jobs}")
-    (report,) = collect(cfg, now, [job.provider], sensors)
-    now = now or clock()
+    (report,), now = collect_at(cfg, now, [job.provider], sensors, clock=None if now else _clock)
     rec = log_end(paths.jobs, args.job_id, report=report, now=now, tokens=args.tokens)
     deltas = [
         f"{d['group'] + '/' if d['group'] else ''}{d['name']} "

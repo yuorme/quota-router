@@ -351,9 +351,12 @@ quota-router free-resets use --provider claude   # after resetting in the vendor
 Inputs: the sensor reports, the provider limits, the free-reset inventory, the role's candidates, the
 `--exclude` models, the count of running jobs per provider (from the job log) and the current time.
 
-`plan` reads the sensors first, then takes the time, re-applies the freshness rules to every reading at that
-moment, and reads the free-reset inventory and the job log, so a reading that expired or a job that started
-while the sensors ran is counted.
+`plan` reads the sensors with `collect_at()`, which takes one clock reading after every sensor has returned and
+finalizes every reading against it; that reading is the decision time. The free-reset inventory and the job log
+are read after it, so a reading that expired or a job that started while the sensors ran is counted.
+
+Reasons follow the threat model: windows are named by position and normalized name (`windows[0] weekly`), never
+by vendor group names, unrecognized window names or bucket ids (`status` shows those in its table).
 
 1. Drop excluded models. Then, for each remaining candidate, in this order:
    - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading has several pools and
@@ -420,11 +423,11 @@ Prints one assignment. With `--json`:
   "considered": [
     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": "codex", "decision": "veto",
      "wait_until": null, "urgency": null,
-     "reasons": ["codex/weekly at 100%: further use draws on credits",
+     "reasons": ["windows[0] weekly at 100%: further use draws on credits",
                  "vendor reports ordinary_usage_allowed = false (credits only)"]},
     {"provider": "gemini", "model": "gemini-4-neon", "effort": "high", "group": "Gemini Models",
      "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
-     "reasons": ["Gemini Models/weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"]}
+     "reasons": ["windows[0] weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"]}
   ]
 }
 ```
@@ -450,13 +453,16 @@ quota-router jobs [--json]
 each window (`null` when the window reset in between). The log is JSONL at
 `$XDG_STATE_HOME/quota-router/jobs.jsonl` (default `~/.local/state/quota-router/jobs.jsonl`). It is
 informational: the planner uses it only to count running jobs (a `start` with no `end`, started within the last
-24 hours) against `max_concurrent`. A malformed log line is an error (exit 2, naming the file and line), because
+24 hours) against `max_concurrent`. A malformed log line, including invalid JSON or a duplicate key, is an
+error (exit 2, naming the file and line), because
 miscounting running jobs could overbook a provider; records are checked the same way before they are written.
 `log-job start` rejects an id already in the log and `log-job end` a job that already ended.
 
 The job log and the free-reset inventory are each guarded by an exclusive lock on a sibling `<file>.lock`, held
 across every read-check-write, so concurrent `log-job` or `free-resets add|use` calls never lose or corrupt a
-record.
+record. Both files and their locks are created with mode 0600: the log is append-only, and the inventory is
+replaced atomically through a private temporary file. A duplicate key in the inventory's TOML is an error
+(exit 2).
 
 ## Exit codes
 

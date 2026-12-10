@@ -21,6 +21,7 @@ from ._lock import locked
 from .config import default_state_dir
 from .model import ProviderReport, iso
 from .policy import PROVIDER_NAMES
+from .sensors._validate import ParseError, loads
 
 RUNNING_MAX_AGE = timedelta(hours=24)
 
@@ -177,8 +178,8 @@ def _load(path: Path) -> list[Job]:
             continue
         where = f"{path}:{n}"
         try:
-            rec = json.loads(line)
-        except ValueError as e:
+            rec = loads(line)
+        except ParseError as e:
             raise JobLogError(f"{where}: not JSON: {e}") from e
         validate_record(rec, where)
         job_id = rec["id"]
@@ -234,7 +235,9 @@ def _append(path: Path, record: dict) -> None:
     """Append one validated record. Call with the lock held; a last line without LF gets one first."""
     validate_record(record, f"{path}: new record")
     line = (json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
-    with path.open("ab+") as f:
+    # A new log is private (0600); an existing one keeps its mode.
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "rb+") as f:
         f.seek(0, os.SEEK_END)
         if f.tell() > 0:
             f.seek(-1, os.SEEK_END)

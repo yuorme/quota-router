@@ -105,10 +105,16 @@ def test_window_just_below_100_with_stop_disabled_runs():
     assert p.decision is Decision.RUN
 
 
-@pytest.mark.parametrize("key", ["spend_control_reached", "codex_other.spend_control_reached"])
-def test_spend_control_reached_on_any_bucket_vetoes(key):
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("spend_control_reached", "vendor reports spend_control_reached (credit spend control reached)"),
+        ("codex_other.spend_control_reached", "vendor reports spend_control_reached on another bucket"),
+    ],
+)
+def test_spend_control_reached_on_any_bucket_vetoes(key, reason):
     p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 10, 45), details={key: True})})
-    assert p.decision is Decision.VETO and f"vendor reports {key}" in p.reasons[0]
+    assert p.decision is Decision.VETO and p.reasons == (f"codex/sol: {reason}",)
     ok = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 10, 45), details={key: False})})
     assert ok.decision is Decision.RUN
 
@@ -179,7 +185,7 @@ def test_wait_until_is_the_latest_blocking_reset():
 
 def test_blocking_window_without_reset_holds():
     p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 96, None))})
-    assert p.decision is Decision.HOLD and "no reset time reported for five_hour" in p.reasons[0]
+    assert p.decision is Decision.HOLD and "no reset time reported for windows[0] five_hour" in p.reasons[0]
 
 
 FLOOR = {"claude": ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("five_hour", 20))}
@@ -243,7 +249,7 @@ def test_concurrency_and_a_window_block_together_wait_without_time():
     (item,) = p.considered
     assert item.wait_until is None
     assert item.reasons == (
-        "five_hour at 96% >= stop_at 95% until 2026-12-10T21:03:24Z",
+        "windows[0] five_hour at 96% >= stop_at 95% until 2026-12-10T21:03:24Z",
         "1 of 1 jobs running; re-plan when one ends",
     )
 
@@ -251,7 +257,7 @@ def test_concurrency_and_a_window_block_together_wait_without_time():
 def test_one_of_two_blocking_windows_without_reset_holds():
     report = rep("claude", win("five_hour", 96, 2), win("seven_day", 99.5, None))
     p = run_plan(role(CLAUDE), {"claude": report})
-    assert p.decision is Decision.HOLD and "no reset time reported for seven_day" in p.reasons[0]
+    assert p.decision is Decision.HOLD and "no reset time reported for windows[1] seven_day" in p.reasons[0]
 
 
 def test_group_limits_the_windows_that_count():
@@ -271,7 +277,7 @@ def test_candidate_without_group_on_a_multi_pool_reading_holds():
     report = rep("gemini", win("weekly", 10, 80, group="Gemini Models"), win("weekly", 0, None, group="3p"))
     p = run_plan(role(GEMINI), {"gemini": report})
     assert p.decision is Decision.HOLD
-    assert p.reasons == ("gemini/neon: gemini reports several groups (3p, Gemini Models); name one",)
+    assert p.reasons == ("gemini/neon: gemini reports 2 groups; the candidate must name one",)
 
 
 def test_group_urgency_uses_only_that_pool():
@@ -510,3 +516,29 @@ def test_now_is_respected():
     assert p.decision is Decision.HOLD  # the five-hour window reset before `later`
     assert datetime(2026, 12, 10, 21, 3, 24, tzinfo=UTC) < later
     assert Verdict.HOLD in [c.verdict for c in p.considered]
+
+
+def test_reasons_carry_no_vendor_text():
+    # Threat model: reasons use positions and our normalized names, never vendor group names, window names or
+    # bucket ids. "Pool X" and "odd_window" stand in for vendor-chosen text.
+    secret = "Pool X"
+    report = rep(
+        "codex",
+        win("weekly", 100, 45, group=secret),
+        win("odd_window", 100, 45, group=secret),
+        win("five_hour", 99, None, group=secret),
+        details={f"{secret}.spend_control_reached": True},
+    )
+    cands = (Candidate("codex", "a", "high", group=secret), Candidate("codex", "b", "high"))
+    vetoed = run_plan(role(*cands), {"codex": report})
+    assert vetoed.considered[0].reasons == (
+        "windows[0] weekly at 100%: further use draws on credits",
+        "windows[1] at 100%: further use draws on credits",
+        "vendor reports spend_control_reached on another bucket",
+    )
+    allowed = {"codex": ProviderPolicy(allow_credits=True, stop_at={"weekly": 101, "odd_window": 101})}
+    held = run_plan(role(cands[0]), {"codex": report}, allowed)
+    two_pools = rep("codex", win("weekly", 1, 45, group=secret), win("weekly", 1, 45, group="Pool Y"))
+    for p in (vetoed, held, run_plan(role(cands[1]), {"codex": two_pools})):
+        text = " ".join([*p.reasons, *(r for item in p.considered for r in item.reasons)])
+        assert "Pool" not in text and "odd_window" not in text, text

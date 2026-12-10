@@ -12,8 +12,6 @@ note = "promo reset"
 
 from __future__ import annotations
 
-import os
-import tempfile
 import tomllib
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +21,7 @@ from ._checks import utc
 from ._lock import locked
 from .model import iso
 from .policy import PROVIDER_NAMES
+from .sensors._proc import write_private_file
 
 DEFAULT_FREE_RESETS_PATH = Path("~/.config/quota-router/free-resets.toml")
 
@@ -130,17 +129,10 @@ def dump_free_resets(resets: list[FreeReset]) -> str:
 
 
 def save_free_resets(path: Path, resets: list[FreeReset]) -> None:
-    """Write atomically, so a crash never leaves a half-written inventory."""
+    """Write atomically and privately (mode 0600), so a crash never leaves a half-written inventory."""
     path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".free-resets.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(dump_free_resets(resets))
-        os.replace(tmp, path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+    write_private_file(path, dump_free_resets(resets).encode("utf-8"))
 
 
 def add_free_reset(path: Path, entry: FreeReset) -> None:

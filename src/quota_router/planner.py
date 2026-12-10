@@ -13,7 +13,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from .free_resets import FreeReset
-from .model import ProviderReport, Status, Window, iso
+from .model import NORMALIZED_NAMES, ProviderReport, Status, Window, iso
 from .policy import ProviderPolicy
 from .project import Candidate, Role
 
@@ -64,8 +64,11 @@ class Plan:
     considered: tuple[Considered, ...] = field(default=())
 
 
-def _label(w: Window) -> str:
-    return f"{w.group}/{w.name}" if w.group else w.name
+def _label(report: ProviderReport, w: Window) -> str:
+    """Name a window by position plus our own normalized name. Vendor text (group names, unrecognized window
+    names, bucket ids) never appears in a reason; `status` shows it in its table."""
+    i = report.windows.index(w)
+    return f"windows[{i}] {w.name}" if w.name in NORMALIZED_NAMES else f"windows[{i}]"
 
 
 def _pct(value: float) -> str:
@@ -92,7 +95,7 @@ REQUIRED_TRUE = {"codex": ("ordinary_usage_allowed",)}
 def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
     """Reasons the vendor says, or the numbers show, that the next job would draw on purchased credits."""
     reasons = [
-        f"{_label(w)} at {_pct(w.used_percent)}: further use draws on credits"
+        f"{_label(report, w)} at {_pct(w.used_percent)}: further use draws on credits"
         for w in windows
         if w.used_percent >= 100
     ]
@@ -103,8 +106,12 @@ def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
         reasons.append("vendor reports usage is drawing on overage credits")
     for key, value in sorted(report.details.items()):
         # Codex reports this for its selected bucket, and as `<limit id>.spend_control_reached` for the others.
-        if (key == "spend_control_reached" or key.endswith(".spend_control_reached")) and value is True:
-            reasons.append(f"vendor reports {key} (credit spend control reached)")
+        if value is not True:
+            continue
+        if key == "spend_control_reached":
+            reasons.append("vendor reports spend_control_reached (credit spend control reached)")
+        elif key.endswith(".spend_control_reached"):  # the prefix is a vendor bucket id: not echoed
+            reasons.append("vendor reports spend_control_reached on another bucket")
     return reasons
 
 
@@ -122,7 +129,7 @@ def urgency(
     if not weekly:
         return None
     # The fullest weekly window binds; ties go to the earliest reset, then the name, so the pick is stable.
-    w = min(weekly, key=lambda w: (-w.used_percent, w.resets_at, _label(w)))
+    w = min(weekly, key=lambda w: (-w.used_percent, w.resets_at, windows.index(w)))
     expiries = sorted(
         r.expires_at for r in free_resets if r.provider == provider and now < r.expires_at < w.resets_at
     )
@@ -156,7 +163,7 @@ def evaluate(
         return done(Verdict.HOLD, [f"{c.provider} is {report.status}: {report.reason or 'no reason given'}"])
     groups = report_groups(report)
     if c.group is None and len(groups) > 1:
-        return done(Verdict.HOLD, [f"{c.provider} reports several groups ({', '.join(groups)}); name one"])
+        return done(Verdict.HOLD, [f"{c.provider} reports {len(groups)} groups; the candidate must name one"])
     windows = relevant_windows(report, c)
     if not windows:
         pool = f" in group {c.group!r}" if c.group else ""
@@ -165,7 +172,7 @@ def evaluate(
     if passed:
         return done(
             Verdict.HOLD,
-            [f"{_label(w)} reset at {iso(w.resets_at)}; the reading predates it" for w in passed],
+            [f"{_label(report, w)} reset at {iso(w.resets_at)}; the reading predates it" for w in passed],
         )
     # Every window the user configured must be readable; defaults apply only to windows present.
     present = {w.name for w in windows}
@@ -188,16 +195,20 @@ def evaluate(
     for w in windows:
         stop = policy.stop_for(w.name)
         if w.used_percent >= stop:
-            blocking.append((w, f"{_label(w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
+            blocking.append((w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
     if floor is not None:
         limit = 100 - floor.reserve
         for w in windows:
             if w.name == floor.window and w.used_percent >= limit:
                 blocking.append(
-                    (w, f"{_label(w)} at {_pct(w.used_percent)} reached the orchestrator floor ({_pct(limit)})")
+                    (
+                        w,
+                        f"{_label(report, w)} at {_pct(w.used_percent)} reached the orchestrator floor "
+                        f"({_pct(limit)})",
+                    )
                 )
     reasons = [f"{text} until {iso(w.resets_at)}" if w.resets_at else text for w, text in blocking]
-    unknown_reset = [_label(w) for w, _ in blocking if w.resets_at is None]
+    unknown_reset = [_label(report, w) for w, _ in blocking if w.resets_at is None]
     if unknown_reset:
         return done(Verdict.HOLD, [*reasons, f"no reset time reported for {', '.join(unknown_reset)}"])
     full = policy.max_concurrent is not None and running >= policy.max_concurrent

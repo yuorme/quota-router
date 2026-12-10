@@ -282,7 +282,7 @@ def test_multi_pool_candidate_without_group_is_a_config_error(capsys, paths, tmp
     code, out = run(capsys, ["plan", "--role", "c"], paths)
     assert code == 2
     assert ".quota-router.toml: roles.c.candidates[0].group is required" in out.err
-    assert "(Claude and GPT models, Gemini Models)" in out.err
+    assert "has 2 groups" in out.err and "Gemini Models" not in out.err
 
 
 def test_plan_rechecks_freshness_at_decision_time(capsys, paths, tmp_path, monkeypatch):
@@ -359,3 +359,27 @@ def test_malformed_job_log_line_exits_2_naming_the_line(capsys, paths, project):
     paths.jobs.write_text('{"event": "start", "id": "a", "provider": "codeX"}\n')
     code, out = run(capsys, ["plan", "--role", "coder"], paths)
     assert code == 2 and "jobs.jsonl:1:" in out.err
+
+
+def test_duplicate_json_key_in_job_log_exits_2(capsys, paths, project):
+    paths.jobs.parent.mkdir(parents=True)
+    paths.jobs.write_text('{"event": "start", "event": "end", "id": "a"}\n')
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "jobs.jsonl:1: not JSON" in out.err
+
+
+def test_duplicate_toml_key_in_free_resets_exits_2(capsys, paths, project):
+    paths.free_resets.parent.mkdir(parents=True)
+    paths.free_resets.write_text(
+        '[[free_reset]]\nprovider = "claude"\nprovider = "codex"\nexpires_at = 2026-12-15T00:00:00Z\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "free-resets.toml" in out.err
+
+
+def test_state_files_are_private(capsys, paths):
+    run(capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r"], paths)
+    run(capsys, ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-15T00:00:00Z"], paths)
+    for path in (paths.jobs, paths.free_resets, *paths.jobs.parent.glob("*.lock")):
+        assert path.stat().st_mode & 0o777 == 0o600, path
+    assert len(list(paths.jobs.parent.glob("*.lock"))) == 2
