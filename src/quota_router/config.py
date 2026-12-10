@@ -24,13 +24,13 @@ timeout_seconds = 20
 
 from __future__ import annotations
 
-import math
 import os
 import shutil
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ._checks import finite_number
 from .policy import PolicyError, ProviderPolicy, parse_providers
 
 DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml")
@@ -85,11 +85,8 @@ def resolve_binary(name: str) -> str | None:
 
 def _positive(value: object, key: str) -> float:
     """A finite, positive number (NaN, infinity and huge integers are rejected)."""
-    try:
-        number = float(value) if isinstance(value, int | float) and not isinstance(value, bool) else math.nan
-    except OverflowError:
-        number = math.inf
-    if not math.isfinite(number) or number <= 0:
+    number = finite_number(value)
+    if number is None or number <= 0:
         raise ConfigError(f"{key} must be a finite positive number, got {value!r}")
     return number
 

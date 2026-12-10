@@ -10,13 +10,17 @@ within the last 24 hours) against `max_concurrent`. Nothing here estimates usage
 from __future__ import annotations
 
 import json
+import os
 import secrets
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from pathlib import Path
 
+from ._checks import finite_number, utc
+from ._lock import locked
 from .config import default_state_dir
 from .model import ProviderReport, iso
+from .policy import PROVIDER_NAMES
 
 RUNNING_MAX_AGE = timedelta(hours=24)
 
@@ -70,31 +74,104 @@ def _time(value: object, where: str) -> datetime:
     if not isinstance(value, str):
         raise JobLogError(f"{where}: expected an ISO time, got {value!r}")
     try:
-        dt = datetime.fromisoformat(value)
+        parsed = datetime.fromisoformat(value)
     except ValueError as e:
         raise JobLogError(f"{where}: bad time {value!r}") from e
-    if dt.tzinfo is None:
-        raise JobLogError(f"{where}: time {value!r} has no UTC offset")
-    return dt.astimezone(UTC)
+    dt = utc(parsed)
+    if dt is None:
+        raise JobLogError(f"{where}: time {value!r} has no UTC offset or is out of range")
+    return dt
 
 
-def _field(rec: dict, key: str, where: str) -> str:
+def _text(rec: dict, key: str, where: str) -> str:
     value = rec.get(key)
     if not isinstance(value, str) or not value:
-        raise JobLogError(f"{where}: {key} must be a non-empty string")
+        raise JobLogError(f"{where}: {key} must be a non-empty string, got {value!r}")
     return value
 
 
-def read_jobs(path: Path) -> list[Job]:
-    """Read the log, oldest first. A malformed line is an error: miscounting running jobs could overbook."""
-    path = path.expanduser()
+def _keys(rec: dict, required: set[str], optional: set[str], where: str) -> None:
+    missing = required - set(rec)
+    if missing:
+        raise JobLogError(f"{where}: missing {', '.join(sorted(missing))}")
+    extra = set(rec) - required - optional
+    if extra:
+        raise JobLogError(f"{where}: unknown key {', '.join(sorted(extra))}")
+
+
+def _group(item: dict, where: str) -> None:
+    if item["group"] is not None and not isinstance(item["group"], str):
+        raise JobLogError(f"{where}: group must be a string or null, got {item['group']!r}")
+
+
+def _windows(value: object, where: str) -> None:
+    if not isinstance(value, list):
+        raise JobLogError(f"{where}: windows must be a list, got {value!r}")
+    for i, w in enumerate(value):
+        at = f"{where}: windows[{i}]"
+        if not isinstance(w, dict):
+            raise JobLogError(f"{at} must be an object, got {w!r}")
+        _keys(w, {"name", "group", "used_percent", "resets_at"}, set(), at)
+        _text(w, "name", at)
+        _group(w, at)
+        used = finite_number(w["used_percent"])
+        if used is None or not 0 <= used <= 100:
+            raise JobLogError(f"{at}: used_percent must be a number from 0 to 100, got {w['used_percent']!r}")
+        if w["resets_at"] is not None:
+            _time(w["resets_at"], f"{at}.resets_at")
+
+
+def _deltas(value: object, where: str) -> None:
+    if not isinstance(value, list):
+        raise JobLogError(f"{where}: deltas must be a list, got {value!r}")
+    for i, d in enumerate(value):
+        at = f"{where}: deltas[{i}]"
+        if not isinstance(d, dict):
+            raise JobLogError(f"{at} must be an object, got {d!r}")
+        _keys(d, {"name", "group", "delta"}, set(), at)
+        _text(d, "name", at)
+        _group(d, at)
+        if d["delta"] is not None and finite_number(d["delta"]) is None:
+            raise JobLogError(f"{at}: delta must be a finite number or null, got {d['delta']!r}")
+
+
+def validate_record(rec: object, where: str) -> dict:
+    """The one check for a log record, used both before appending and when reading."""
+    if not isinstance(rec, dict):
+        raise JobLogError(f"{where}: expected an object")
+    event = rec.get("event")
+    common = {"event", "id", "at", "status", "windows"}
+    if event == "start":
+        _keys(rec, common | {"provider", "model", "role"}, set(), where)
+        provider = _text(rec, "provider", where)
+        if provider not in PROVIDER_NAMES:
+            raise JobLogError(f"{where}: unknown provider {provider!r} (known: {', '.join(PROVIDER_NAMES)})")
+        _text(rec, "model", where)
+        _text(rec, "role", where)
+    elif event == "end":
+        _keys(rec, common | {"tokens", "deltas"}, set(), where)
+        tokens = rec["tokens"]
+        if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0):
+            raise JobLogError(f"{where}: tokens must be a non-negative integer or null, got {tokens!r}")
+        _deltas(rec["deltas"], where)
+    else:
+        raise JobLogError(f"{where}: event must be start or end, got {event!r}")
+    _text(rec, "id", where)
+    _time(rec["at"], where)
+    _text(rec, "status", where)
+    _windows(rec["windows"], where)
+    return rec
+
+
+def _load(path: Path) -> list[Job]:
+    """Parse the log. Call with the lock held. A malformed line is an error naming the file and line."""
     if not path.exists():
         return []
-    jobs: dict[str, Job] = {}
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise JobLogError(f"{path}: {e}") from e
+    jobs: dict[str, Job] = {}
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
@@ -103,40 +180,42 @@ def read_jobs(path: Path) -> list[Job]:
             rec = json.loads(line)
         except ValueError as e:
             raise JobLogError(f"{where}: not JSON: {e}") from e
-        if not isinstance(rec, dict):
-            raise JobLogError(f"{where}: expected an object")
-        job_id = _field(rec, "id", where)
-        event = rec.get("event")
-        if event == "start":
+        validate_record(rec, where)
+        job_id = rec["id"]
+        if rec["event"] == "start":
             if job_id in jobs:
                 raise JobLogError(f"{where}: job {job_id} started twice")
             jobs[job_id] = Job(
                 id=job_id,
-                provider=_field(rec, "provider", where),
-                model=_field(rec, "model", where),
-                role=_field(rec, "role", where),
-                started_at=_time(rec.get("at"), where),
-                start_windows=tuple(rec.get("windows") or ()),
+                provider=rec["provider"],
+                model=rec["model"],
+                role=rec["role"],
+                started_at=_time(rec["at"], where),
+                start_windows=tuple(rec["windows"]),
             )
-        elif event == "end":
-            job = jobs.get(job_id)
-            if job is None:
-                raise JobLogError(f"{where}: end for unknown job {job_id}")
-            tokens = rec.get("tokens")
-            if tokens is not None and (isinstance(tokens, bool) or not isinstance(tokens, int)):
-                raise JobLogError(f"{where}: tokens must be an integer")
-            jobs[job_id] = Job(
-                **{
-                    **job.__dict__,
-                    "ended_at": _time(rec.get("at"), where),
-                    "tokens": tokens,
-                    "end_windows": tuple(rec.get("windows") or ()),
-                    "deltas": tuple(rec.get("deltas") or ()),
-                }
-            )
-        else:
-            raise JobLogError(f"{where}: event must be start or end, got {event!r}")
+            continue
+        job = jobs.get(job_id)
+        if job is None:
+            raise JobLogError(f"{where}: end for unknown job {job_id}")
+        if job.ended_at is not None:
+            raise JobLogError(f"{where}: job {job_id} ended twice")
+        jobs[job_id] = replace(
+            job,
+            ended_at=_time(rec["at"], where),
+            tokens=rec["tokens"],
+            end_windows=tuple(rec["windows"]),
+            deltas=tuple(rec["deltas"]),
+        )
     return list(jobs.values())
+
+
+def read_jobs(path: Path) -> list[Job]:
+    """Read the log, oldest first, under the lock so a half-written append is never seen."""
+    path = path.expanduser()
+    if not path.exists():
+        return []
+    with locked(path):
+        return _load(path)
 
 
 def running_counts(jobs: list[Job], now: datetime) -> dict[str, int]:
@@ -152,11 +231,16 @@ def new_job_id(now: datetime) -> str:
 
 
 def _append(path: Path, record: dict) -> None:
-    path = path.expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # One write per record in append mode, so concurrent writers don't interleave within a line.
-    with path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, separators=(",", ":")) + "\n")
+    """Append one validated record. Call with the lock held; a last line without LF gets one first."""
+    validate_record(record, f"{path}: new record")
+    line = (json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    with path.open("ab+") as f:
+        f.seek(0, os.SEEK_END)
+        if f.tell() > 0:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                line = b"\n" + line
+        f.write(line)
 
 
 def log_start(
@@ -168,13 +252,10 @@ def log_start(
     now: datetime,
     job_id: str | None = None,
 ) -> dict:
-    jobs = {j.id: j for j in read_jobs(path)}
-    job_id = job_id or new_job_id(now)
-    if job_id in jobs:
-        raise JobLogError(f"job id {job_id} is already in the log")
+    path = path.expanduser()
     record = {
         "event": "start",
-        "id": job_id,
+        "id": job_id or new_job_id(now),
         "at": iso(now),
         "provider": report.provider,
         "model": model,
@@ -182,30 +263,35 @@ def log_start(
         "status": str(report.status),
         "windows": window_snapshot(report),
     }
-    _append(path, record)
+    validate_record(record, "new start record")  # before creating any file
+    with locked(path):
+        if record["id"] in {j.id for j in _load(path)}:
+            raise JobLogError(f"job id {record['id']} is already in the log")
+        _append(path, record)
     return record
 
 
 def log_end(path: Path, job_id: str, *, report: ProviderReport, now: datetime, tokens: int | None) -> dict:
-    jobs = {j.id: j for j in read_jobs(path)}
-    job = jobs.get(job_id)
-    if job is None:
-        raise JobLogError(f"no job {job_id} in {path}")
-    if job.ended_at is not None:
-        raise JobLogError(f"job {job_id} already ended at {iso(job.ended_at)}")
-    if report.provider != job.provider:
-        raise JobLogError(f"job {job_id} ran on {job.provider}, not {report.provider}")
-    end = window_snapshot(report)
-    record = {
-        "event": "end",
-        "id": job_id,
-        "at": iso(now),
-        "tokens": tokens,
-        "status": str(report.status),
-        "windows": end,
-        "deltas": window_deltas(job.start_windows, end),
-    }
-    _append(path, record)
+    path = path.expanduser()
+    with locked(path):
+        job = {j.id: j for j in _load(path)}.get(job_id)
+        if job is None:
+            raise JobLogError(f"no job {job_id} in {path}")
+        if job.ended_at is not None:
+            raise JobLogError(f"job {job_id} already ended at {iso(job.ended_at)}")
+        if report.provider != job.provider:
+            raise JobLogError(f"job {job_id} ran on {job.provider}, not {report.provider}")
+        end = window_snapshot(report)
+        record = {
+            "event": "end",
+            "id": job_id,
+            "at": iso(now),
+            "tokens": tokens,
+            "status": str(report.status),
+            "windows": end,
+            "deltas": window_deltas(job.start_windows, end),
+        }
+        _append(path, record)
     return record
 
 

@@ -12,14 +12,15 @@ note = "promo reset"
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import tomllib
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 
+from ._checks import utc
+from ._lock import locked
 from .model import iso
 from .policy import PROVIDER_NAMES
 
@@ -43,9 +44,16 @@ def parse_time(value: str, key: str = "expires_at") -> datetime:
         dt = datetime.fromisoformat(value)
     except ValueError as e:
         raise FreeResetError(f"{key}: {value!r} is not an ISO 8601 time") from e
+    return _aware(dt, key)
+
+
+def _aware(dt: datetime, key: str) -> datetime:
     if dt.tzinfo is None:
-        raise FreeResetError(f"{key}: {value!r} has no UTC offset; write e.g. 2026-12-15T00:00:00Z")
-    return dt.astimezone(UTC)
+        raise FreeResetError(f"{key}: {dt.isoformat()!r} has no UTC offset; write e.g. 2026-12-15T00:00:00Z")
+    converted = utc(dt)
+    if converted is None:
+        raise FreeResetError(f"{key}: {dt.isoformat()!r} is out of range in UTC")
+    return converted
 
 
 def _entry(value: object, i: int) -> FreeReset:
@@ -60,9 +68,7 @@ def _entry(value: object, i: int) -> FreeReset:
         raise FreeResetError(f"{key}.provider must be one of {', '.join(PROVIDER_NAMES)}, got {provider!r}")
     raw = value.get("expires_at")
     if isinstance(raw, datetime):
-        if raw.tzinfo is None:
-            raise FreeResetError(f"{key}.expires_at has no UTC offset; write e.g. 2026-12-15T00:00:00Z")
-        expires_at = raw.astimezone(UTC)
+        expires_at = _aware(raw, f"{key}.expires_at")
     elif isinstance(raw, str):
         expires_at = parse_time(raw, f"{key}.expires_at")
     else:
@@ -98,6 +104,19 @@ def load_free_resets(path: Path) -> list[FreeReset]:
         raise FreeResetError(f"{path}: {e}") from e
 
 
+def toml_string(text: str) -> str:
+    """A TOML basic string. Every control character (U+0000-U+001F and U+007F) is escaped."""
+    out = []
+    for ch in text:
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            out.append(f"\\u{ord(ch):04X}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
 def dump_free_resets(resets: list[FreeReset]) -> str:
     lines = ["# quota-router free-reset inventory; edit with `quota-router free-resets add|use`.", ""]
     for r in sorted(resets, key=lambda r: (r.expires_at, r.provider)):
@@ -105,8 +124,7 @@ def dump_free_resets(resets: list[FreeReset]) -> str:
         lines.append(f'provider = "{r.provider}"')
         lines.append(f"expires_at = {iso(r.expires_at)}")
         if r.note is not None:
-            # A JSON string is a valid TOML basic string (same escapes).
-            lines.append(f"note = {json.dumps(r.note, ensure_ascii=False)}")
+            lines.append(f"note = {toml_string(r.note)}")
         lines.append("")
     return "\n".join(lines)
 
@@ -123,6 +141,22 @@ def save_free_resets(path: Path, resets: list[FreeReset]) -> None:
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def add_free_reset(path: Path, entry: FreeReset) -> None:
+    """Load, add and save under the inventory lock, so concurrent edits never drop an entry."""
+    path = path.expanduser()
+    with locked(path):
+        save_free_resets(path, [*load_free_resets(path), entry])
+
+
+def use_free_reset(path: Path, provider: str, now: datetime) -> FreeReset:
+    """Remove the provider's soonest-expiring unexpired reset under the inventory lock; return it."""
+    path = path.expanduser()
+    with locked(path):
+        used, remaining = take_soonest(load_free_resets(path), provider, now)
+        save_free_resets(path, remaining)
+    return used
 
 
 def take_soonest(resets: list[FreeReset], provider: str, now: datetime) -> tuple[FreeReset, list[FreeReset]]:

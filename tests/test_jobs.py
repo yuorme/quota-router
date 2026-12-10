@@ -1,5 +1,8 @@
 import json
+import multiprocessing
+import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -93,22 +96,129 @@ def test_end_errors(tmp_path):
         log_end(path, "j1", report=report(1), now=NOW, tokens=None)
 
 
+START = {
+    "event": "start",
+    "id": "a",
+    "at": "2026-12-10T00:00:00Z",
+    "provider": "codex",
+    "model": "m",
+    "role": "r",
+    "status": "ok",
+    "windows": [{"name": "weekly", "group": "codex", "used_percent": 1, "resets_at": "2026-12-12T00:00:00Z"}],
+}
+END = {
+    "event": "end",
+    "id": "a",
+    "at": "2026-12-10T01:00:00Z",
+    "tokens": 5,
+    "status": "ok",
+    "windows": [],
+    "deltas": [{"name": "weekly", "group": "codex", "delta": 0.5}],
+}
+
+
+def line(**changes) -> str:
+    base = END if changes.pop("end", False) else START
+    return json.dumps({**base, **changes})
+
+
 @pytest.mark.parametrize(
-    ("line", "needle"),
+    ("lines", "needle"),
     [
-        ("not json", "not JSON"),
-        ("[]", "expected an object"),
-        ('{"event": "start", "id": "a"}', "provider must be"),
-        ('{"event": "start", "id": "a", "provider": "codex", "model": "m", "role": "r", "at": "x"}', "bad time"),
-        ('{"event": "end", "id": "a", "at": "2026-12-10T00:00:00Z"}', "end for unknown job"),
-        ('{"event": "pause", "id": "a"}', "event must be start or end"),
+        (["not json"], ":1: not JSON"),
+        (["[]"], ":1: expected an object"),
+        (['{"event": "start", "id": "a"}'], ":1: missing at, model, provider, role, status, windows"),
+        ([line(at="x")], ":1: bad time"),
+        ([line(at="2026-12-10T00:00:00")], "no UTC offset"),
+        ([line(at="0001-01-01T00:00:00+01:00")], "out of range"),
+        ([line(provider="codeX")], "unknown provider 'codeX'"),
+        ([line(model="")], "model must be a non-empty string"),
+        ([line(windows=True)], "windows must be a list"),
+        ([line(windows=[None])], "windows[0] must be an object"),
+        ([line(windows=[{"name": "w"}])], "windows[0]: missing group, resets_at, used_percent"),
+        ([line(windows=[{**START["windows"][0], "used_percent": 101}])], "used_percent must be"),
+        ([line(windows=[{**START["windows"][0], "used_percent": "1"}])], "used_percent must be"),
+        ([line(windows=[{**START["windows"][0], "group": 3}])], "group must be a string or null"),
+        ([line(extra=1)], "unknown key extra"),
+        ([line(end=True)], ":1: end for unknown job a"),
+        ([line(), line(end=True, tokens=True)], ":2: tokens must be"),
+        ([line(), line(end=True, deltas=[None])], ":2: deltas[0] must be an object"),
+        ([line(), line(end=True, deltas=[{"name": "w", "group": None, "delta": "x"}])], "delta must be a finite"),
+        ([line(), line()], ":2: job a started twice"),
+        ([line(), line(end=True), line(end=True, tokens=9)], ":3: job a ended twice"),
+        ([line(event="pause")], "event must be start or end"),
     ],
 )
-def test_malformed_log_is_an_error(tmp_path, line, needle):
+def test_malformed_log_is_an_error(tmp_path, lines, needle):
     path = tmp_path / "jobs.jsonl"
-    path.write_text(line + "\n")
-    with pytest.raises(JobLogError, match=needle):
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(JobLogError, match=re.escape(needle)):
         read_jobs(path)
+
+
+def test_valid_records_read_back(tmp_path):
+    path = tmp_path / "jobs.jsonl"
+    path.write_text(line() + "\n" + line(end=True) + "\n")
+    (job,) = read_jobs(path)
+    assert (job.tokens, job.deltas[0]["delta"]) == (5, 0.5)
+
+
+def test_append_after_a_final_line_without_newline(tmp_path):
+    # B8: the reader accepts a last line without LF; the next append must not join onto it.
+    path = tmp_path / "jobs.jsonl"
+    path.write_text(line())
+    log_end(path, "a", report=report(2), now=NOW, tokens=None)
+    (job,) = read_jobs(path)
+    assert job.ended_at == NOW
+
+
+def test_invalid_record_is_never_written(tmp_path):
+    # B9: what the reader would reject is rejected before appending (and no file is created).
+    path = tmp_path / "jobs.jsonl"
+    with pytest.raises(JobLogError, match="model must be a non-empty string"):
+        log_start(path, report=report(1), model="", role="r", now=NOW)
+    assert not path.exists()
+
+
+def _start_in_child(path: str, job_id: str, barrier) -> str:
+    barrier.wait()
+    try:
+        log_start(Path(path), report=report(1), model="m", role="r", now=NOW, job_id=job_id)
+        return "ok"
+    except JobLogError as e:
+        return str(e)
+
+
+def _end_in_child(path: str, tokens: int, barrier) -> str:
+    barrier.wait()
+    try:
+        log_end(Path(path), "j1", report=report(2), now=NOW, tokens=tokens)
+        return "ok"
+    except JobLogError as e:
+        return str(e)
+
+
+def test_concurrent_starts_with_one_id_admit_one(tmp_path):
+    # B8: two processes race on the same explicit id; exactly one wins and the log stays readable.
+    path = tmp_path / "jobs.jsonl"
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Manager() as manager, ctx.Pool(2) as pool:
+        barrier = manager.Barrier(2)
+        results = pool.starmap(_start_in_child, [(str(path), "j1", barrier)] * 2)
+    assert sorted(results) == ["job id j1 is already in the log", "ok"]
+    assert [j.id for j in read_jobs(path)] == ["j1"]
+
+
+def test_concurrent_ends_admit_one(tmp_path):
+    path = tmp_path / "jobs.jsonl"
+    log_start(path, report=report(1), model="m", role="r", now=NOW, job_id="j1")
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Manager() as manager, ctx.Pool(2) as pool:
+        barrier = manager.Barrier(2)
+        results = pool.starmap(_end_in_child, [(str(path), 1, barrier), (str(path), 2, barrier)])
+    assert results.count("ok") == 1 and "already ended" in "".join(results)
+    (job,) = read_jobs(path)
+    assert job.tokens in (1, 2)
 
 
 def test_log_lines_are_compact_json(tmp_path):

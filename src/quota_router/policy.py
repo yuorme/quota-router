@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ._checks import finite_number
+
 # Kept in step with sensors.PROVIDERS (a test checks it); config can't import the sensors package.
 PROVIDER_NAMES = ("claude", "codex", "gemini")
 
@@ -27,7 +29,7 @@ class PolicyError(ValueError):
 @dataclass(frozen=True)
 class Floor:
     window: str
-    reserve: float  # jobs may not start once the window is at or above 100 - reserve
+    reserve: float  # 0 <= reserve < 100; jobs may not start once the window is at or above 100 - reserve
 
 
 @dataclass(frozen=True)
@@ -44,12 +46,15 @@ class ProviderPolicy:
         return DEFAULT_STOP_AT.get(window, DEFAULT_STOP_AT_OTHER)
 
 
-def _number(value: object, key: str, *, low: float, high: float | None = None) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or value <= low:
-        raise PolicyError(f"{key} must be a number above {low:g}, got {value!r}")
-    if high is not None and value > high:
-        raise PolicyError(f"{key} must be at most {high:g}, got {value!r}")
-    return float(value)
+def _number(value: object, key: str, *, low: float, high: float | None = None, low_ok: bool = False) -> float:
+    """A finite number above `low` (or equal to it with `low_ok`) and at most `high`, or below it."""
+    number = finite_number(value)
+    if number is None or number < low or (number == low and not low_ok):
+        bound = f"at least {low:g}" if low_ok else f"above {low:g}"
+        raise PolicyError(f"{key} must be a finite number {bound}, got {value!r}")
+    if high is not None and number >= high:
+        raise PolicyError(f"{key} must be below {high:g}, got {value!r}")
+    return number
 
 
 def _bool(value: object, key: str) -> bool:
@@ -92,7 +97,9 @@ def _policy(name: str, data: object) -> ProviderPolicy:
             raise PolicyError(f"{prefix}.orchestrator_floor needs {prefix}.orchestrator = true")
         floor = Floor(
             window=_window_name(table["window"], f"{prefix}.orchestrator_floor.window"),
-            reserve=_number(table["reserve"], f"{prefix}.orchestrator_floor.reserve", low=0, high=100),
+            reserve=_number(
+                table["reserve"], f"{prefix}.orchestrator_floor.reserve", low=0, high=100, low_ok=True
+            ),
         )
     allow_credits = _bool(data["allow_credits"], f"{prefix}.allow_credits") if "allow_credits" in data else False
     max_concurrent = None

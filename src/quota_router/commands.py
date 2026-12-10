@@ -17,15 +17,15 @@ from .free_resets import (
     DEFAULT_FREE_RESETS_PATH,
     FreeReset,
     FreeResetError,
+    add_free_reset,
     load_free_resets,
     parse_time,
-    save_free_resets,
-    take_soonest,
+    use_free_reset,
 )
 from .jobs import JobLogError, default_jobs_path, job_to_dict, log_end, log_start, read_jobs, running_counts
-from .model import SCHEMA_VERSION, ProviderReport, Status, iso
-from .planner import Decision, Plan, plan, plan_to_dict
-from .project import PROJECT_FILE, Project, ProjectError, find_project, load_project
+from .model import SCHEMA_VERSION, ProviderReport, Status, finalize, iso
+from .planner import Decision, Plan, plan, plan_to_dict, report_groups
+from .project import PROJECT_FILE, Project, ProjectError, Role, find_project, load_project
 from .sensors import PROVIDERS, Sensor, collect
 
 EXIT_RUN = 0
@@ -108,6 +108,18 @@ def _project(path: Path | None) -> Project:
     return load_project(path)
 
 
+def _check_groups(project: Project, role: Role, reports: dict[str, ProviderReport]) -> None:
+    """A candidate of a provider whose reading names several pools must name its pool (a config error)."""
+    for i, c in enumerate(role.candidates):
+        report = reports.get(c.provider)
+        groups = report_groups(report) if report is not None else []
+        if c.group is None and len(groups) > 1:
+            raise ProjectError(
+                f"{project.path}: roles.{role.name}.candidates[{i}].group is required: the {c.provider} reading "
+                f"has several groups ({', '.join(groups)}); name the one {c.model} uses"
+            )
+
+
 def _plan_role(
     project: Project,
     role_name: str,
@@ -117,22 +129,31 @@ def _plan_role(
     sensors: dict[str, Sensor] | None,
     paths: Paths,
     reports: dict[str, ProviderReport] | None = None,
+    check_groups: bool = True,
 ) -> tuple[Plan, datetime]:
-    """Plan one role. Files are read before the sensors run, so a broken file fails before any probe."""
+    """Plan one role: collect, then take the time, re-check freshness and read the files at decision time."""
     role = project.roles.get(role_name)
     if role is None:
         known = ", ".join(sorted(project.roles)) or "none"
         raise UsageError(f"no role {role_name!r} in {project.path} (roles: {known})")
-    free = load_free_resets(paths.free_resets)
-    jobs = read_jobs(paths.jobs)
     if reports is None:
         skip = {m.casefold() for m in exclude} if role.exclude_authors else set()
         wanted = sorted({c.provider for c in role.candidates if c.model.casefold() not in skip})
         # An unpinned `now` lets collect read the real clock around each sensor, as `status` does.
         reports = {r.provider: r for r in collect(cfg, now, wanted, sensors)} if wanted else {}
-    now = now or datetime.now(UTC)
-    running = running_counts(jobs, now)
+    now = now or clock()
+    # A reading can expire (or a window reset) while later sensors run; check again at decision time.
+    reports = {name: finalize(r, now, cfg.max_age_seconds) for name, r in reports.items()}
+    if check_groups:
+        _check_groups(project, role, reports)
+    free = load_free_resets(paths.free_resets)
+    running = running_counts(read_jobs(paths.jobs), now)  # after collection: jobs may start meanwhile
     return plan(role, reports, cfg.providers, free, running, now, exclude), now
+
+
+def clock() -> datetime:
+    """The decision-time clock; tests replace it."""
+    return datetime.now(UTC)
 
 
 def format_plan(p: Plan, now: datetime) -> str:
@@ -168,9 +189,8 @@ def cmd_plan(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> 
 
 def cmd_log_job(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> int:
     if args.log_command == "start":
-        read_jobs(paths.jobs)  # fail on a broken log before running a sensor
         (report,) = collect(cfg, now, [args.provider], sensors)
-        now = now or datetime.now(UTC)
+        now = now or clock()
         rec = log_start(paths.jobs, report=report, model=args.model, role=args.role, now=now, job_id=args.job_id)
         if report.status is not Status.OK:
             print(f"quota-router: warning: {report.provider} is {report.status}: {report.reason}", file=sys.stderr)
@@ -182,7 +202,7 @@ def cmd_log_job(args, cfg: Config, now: datetime | None, sensors, paths: Paths) 
     if job is None:
         raise UsageError(f"no job {args.job_id} in {paths.jobs}")
     (report,) = collect(cfg, now, [job.provider], sensors)
-    now = now or datetime.now(UTC)
+    now = now or clock()
     rec = log_end(paths.jobs, args.job_id, report=report, now=now, tokens=args.tokens)
     deltas = [
         f"{d['group'] + '/' if d['group'] else ''}{d['name']} "
@@ -255,12 +275,10 @@ def cmd_free_resets(args, now: datetime, paths: Paths) -> int:
         expires = parse_time(args.expires, "--expires")
         if expires <= now:
             raise UsageError(f"--expires {iso(expires)} is already past")
-        entry = FreeReset(args.provider, expires, args.note)
-        save_free_resets(paths.free_resets, [*resets, entry])
+        add_free_reset(paths.free_resets, FreeReset(args.provider, expires, args.note))
         print(f"added: {args.provider} free reset expiring {iso(expires)}")
         return 0
-    used, remaining = take_soonest(resets, args.provider, now)
-    save_free_resets(paths.free_resets, remaining)
+    used = use_free_reset(paths.free_resets, args.provider, now)
     print(f"used: {used.provider} free reset expiring {iso(used.expires_at)}")
     return 0
 
@@ -282,7 +300,8 @@ def status_extras(
     by_provider = {r.provider: r for r in reports}
     rows = [("ROLE", "PLAN", "CANDIDATE", "EFFORT", "DECISION", "UNTIL (UTC)")]
     for name in project.roles:
-        p, _ = _plan_role(project, name, [], cfg, now, None, paths, reports=by_provider)
+        # status shows a missing group as a hold rather than failing; `plan` reports it as a config error.
+        p, _ = _plan_role(project, name, [], cfg, now, None, paths, reports=by_provider, check_groups=False)
         verdict = str(p.decision) + (f" {p.candidate.label}" if p.candidate else "")
         for i, item in enumerate(p.considered):
             rows.append(

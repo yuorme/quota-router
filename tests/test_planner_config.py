@@ -62,13 +62,27 @@ def test_full_provider_policy():
         ({"claude": {"max_concurrent": 1.5}}, "whole number"),
         ({"claude": {"orchestrator_floor": {"window": "five_hour", "reserve": 20}}}, "needs"),
         ({"claude": {"orchestrator": True, "orchestrator_floor": {"window": "five_hour"}}}, "must be"),
-        ({"claude": {"orchestrator": True, "orchestrator_floor": {"window": "x", "reserve": 101}}}, "at most 100"),
+        ({"claude": {"orchestrator": True, "orchestrator_floor": {"window": "x", "reserve": 100}}}, "below 100"),
+        ({"claude": {"orchestrator": True, "orchestrator_floor": {"window": "x", "reserve": -1}}}, "at least 0"),
+        ({"claude": {"stop_at": {"five_hour": float("nan")}}}, "finite"),
+        ({"claude": {"stop_at": {"five_hour": float("inf")}}}, "finite"),
+        ({"claude": {"stop_at": {"five_hour": 10**400}}}, "finite"),
+        (
+            {"claude": {"orchestrator": True, "orchestrator_floor": {"window": "x", "reserve": float("nan")}}},
+            "finite",
+        ),
         ({"claude": {"orchestrator": True}, "codex": {"orchestrator": True}}, "only one provider"),
     ],
 )
 def test_invalid_provider_policy(data, needle):
     with pytest.raises(ValueError, match=needle):
         parse_providers(data)
+
+
+def test_zero_reserve_is_allowed():
+    floor = {"window": "w", "reserve": 0}
+    policy = parse_providers({"claude": {"orchestrator": True, "orchestrator_floor": floor}})
+    assert policy["claude"].orchestrator_floor == Floor("w", 0)
 
 
 def test_provider_policy_errors_are_config_errors(tmp_path):

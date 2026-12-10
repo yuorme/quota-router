@@ -40,9 +40,9 @@ class Verdict(StrEnum):
 
 @dataclass(frozen=True)
 class Urgency:
-    budget: float  # weekly percentage points at risk: (100 - weekly used) + 100 per counted free reset
-    deadline: datetime
-    per_hour: float  # budget / hours until deadline
+    at_risk: float  # percentage points that expire unused by `deadline` if nothing more runs
+    deadline: datetime  # the deadline with the highest score
+    per_hour: float  # at_risk / hours until deadline: the highest score over all deadlines
 
 
 @dataclass(frozen=True)
@@ -72,11 +72,21 @@ def _pct(value: float) -> str:
     return f"{value:.2f}".rstrip("0").rstrip(".") + "%"
 
 
+def report_groups(report: ProviderReport) -> list[str]:
+    """The vendor pools a reading names (the GROUP column of `status`)."""
+    return sorted({w.group for w in report.windows if w.group is not None})
+
+
 def relevant_windows(report: ProviderReport, candidate: Candidate) -> list[Window]:
-    """The windows that limit this candidate: all of them, or one vendor pool's plus ungrouped windows."""
+    """The windows that limit this candidate: all of them, or only the named pool's."""
     if candidate.group is None:
         return list(report.windows)
-    return [w for w in report.windows if w.group is None or w.group == candidate.group]
+    return [w for w in report.windows if w.group == candidate.group]
+
+
+# Vendor flags that must be exactly true before a job may use included quota. Missing or null means the vendor
+# hasn't said, so the job holds unless credits are allowed.
+REQUIRED_TRUE = {"codex": ("ordinary_usage_allowed",)}
 
 
 def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
@@ -86,8 +96,9 @@ def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
         for w in windows
         if w.used_percent >= 100
     ]
-    if report.details.get("ordinary_usage_allowed") is False:
-        reasons.append("vendor reports ordinary usage not allowed (credits only)")
+    for key in REQUIRED_TRUE.get(report.provider, ()):
+        if report.details.get(key) is False:
+            reasons.append(f"vendor reports {key} = false (credits only)")
     if report.details.get("is_using_overage") is True:
         reasons.append("vendor reports usage is drawing on overage credits")
     for key, value in sorted(report.details.items()):
@@ -100,19 +111,30 @@ def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
 def urgency(
     windows: list[Window], free_resets: Sequence[FreeReset], provider: str, now: datetime
 ) -> Urgency | None:
-    """Quota at risk of expiring unused, per hour until it expires. None without a weekly window and reset."""
+    """The highest rate at which quota expires unused. None without a weekly window that has a reset time.
+
+    Deadlines are each free-reset expiry strictly between now and the weekly reset, and the weekly reset.
+    At a deadline d, the quota that expires unused if nothing more runs is 100 per free reset expiring at or
+    before d, plus the weekly remainder when d is the weekly reset. Each deadline scores that quota divided
+    by the hours until d; urgency is the highest score.
+    """
     weekly = [w for w in windows if w.name in WEEKLY_NAMES and w.resets_at is not None]
     if not weekly:
         return None
     # The fullest weekly window binds; ties go to the earliest reset, then the name, so the pick is stable.
     w = min(weekly, key=lambda w: (-w.used_percent, w.resets_at, _label(w)))
-    counted = sorted(
+    expiries = sorted(
         r.expires_at for r in free_resets if r.provider == provider and now < r.expires_at < w.resets_at
     )
-    budget = max(0.0, 100.0 - w.used_percent) + 100.0 * len(counted)
-    deadline = counted[0] if counted else w.resets_at
-    hours = (deadline - now).total_seconds() / 3600
-    return Urgency(budget=budget, deadline=deadline, per_hour=budget / hours)
+    best: Urgency | None = None
+    for d in [*expiries, w.resets_at]:
+        at_risk = 100.0 * sum(1 for e in expiries if e <= d)
+        if d == w.resets_at:
+            at_risk += max(0.0, 100.0 - w.used_percent)
+        score = at_risk / ((d - now).total_seconds() / 3600)
+        if best is None or score > best.per_hour:
+            best = Urgency(at_risk=at_risk, deadline=d, per_hour=score)
+    return best
 
 
 def evaluate(
@@ -132,6 +154,9 @@ def evaluate(
         return done(Verdict.HOLD, [f"{c.provider}: no reading"])
     if report.status is not Status.OK:
         return done(Verdict.HOLD, [f"{c.provider} is {report.status}: {report.reason or 'no reason given'}"])
+    groups = report_groups(report)
+    if c.group is None and len(groups) > 1:
+        return done(Verdict.HOLD, [f"{c.provider} reports several groups ({', '.join(groups)}); name one"])
     windows = relevant_windows(report, c)
     if not windows:
         pool = f" in group {c.group!r}" if c.group else ""
@@ -142,41 +167,47 @@ def evaluate(
             Verdict.HOLD,
             [f"{_label(w)} reset at {iso(w.resets_at)}; the reading predates it" for w in passed],
         )
+    # Every window the user configured must be readable; defaults apply only to windows present.
+    present = {w.name for w in windows}
+    configured = [name for name in policy.stop_at if name not in present]
+    floor = policy.orchestrator_floor
+    if floor is not None and floor.window not in present:
+        configured.append(f"{floor.window} (orchestrator floor)")
+    if configured:
+        return done(Verdict.HOLD, [f"configured window {name} is not in the reading" for name in configured])
 
     if not policy.allow_credits:
         draws = credit_draw(report, windows)
         if draws:
             return done(Verdict.VETO, draws)
+        missing = [key for key in REQUIRED_TRUE.get(report.provider, ()) if report.details.get(key) is not True]
+        if missing:
+            return done(Verdict.HOLD, [f"vendor did not report {key} = true" for key in missing])
 
     blocking: list[tuple[Window, str]] = []
     for w in windows:
         stop = policy.stop_for(w.name)
         if w.used_percent >= stop:
             blocking.append((w, f"{_label(w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
-    floor = policy.orchestrator_floor
     if floor is not None:
-        floor_windows = [w for w in windows if w.name == floor.window]
-        if not floor_windows:
-            return done(Verdict.HOLD, [f"orchestrator floor window {floor.window} not reported"])
         limit = 100 - floor.reserve
-        for w in floor_windows:
-            if w.used_percent >= limit:
+        for w in windows:
+            if w.name == floor.window and w.used_percent >= limit:
                 blocking.append(
                     (w, f"{_label(w)} at {_pct(w.used_percent)} reached the orchestrator floor ({_pct(limit)})")
                 )
+    reasons = [f"{text} until {iso(w.resets_at)}" if w.resets_at else text for w, text in blocking]
+    unknown_reset = [_label(w) for w, _ in blocking if w.resets_at is None]
+    if unknown_reset:
+        return done(Verdict.HOLD, [*reasons, f"no reset time reported for {', '.join(unknown_reset)}"])
+    full = policy.max_concurrent is not None and running >= policy.max_concurrent
+    if full:
+        # A running job can outlast any reset, so there is no time at which every blocker surely clears.
+        reasons.append(f"{running} of {policy.max_concurrent} jobs running; re-plan when one ends")
+        return done(Verdict.WAIT, reasons)
     if blocking:
-        reasons = [text for _, text in blocking]
-        unknown_reset = [_label(w) for w, _ in blocking if w.resets_at is None]
-        if unknown_reset:
-            return done(Verdict.HOLD, [*reasons, f"no reset time reported for {', '.join(unknown_reset)}"])
         # Every blocking window must reset before a job may start.
-        until = max(w.resets_at for w, _ in blocking)
-        if policy.max_concurrent is not None and running >= policy.max_concurrent:
-            reasons.append(f"{running} of {policy.max_concurrent} jobs running")
-        return done(Verdict.WAIT, reasons, until)
-
-    if policy.max_concurrent is not None and running >= policy.max_concurrent:
-        return done(Verdict.WAIT, [f"{running} of {policy.max_concurrent} jobs running; re-plan when one ends"])
+        return done(Verdict.WAIT, reasons, max(w.resets_at for w, _ in blocking))
     return done(Verdict.RUN, [])
 
 
@@ -261,7 +292,7 @@ def _chosen_reason(item: Considered) -> str:
     u = item.urgency
     if u is None:
         return "can run now; no weekly window, so ranked by candidate order"
-    return f"can run now; urgency {u.per_hour:.3g} pts/h ({u.budget:.4g} pts at risk by {iso(u.deadline)})"
+    return f"can run now; urgency {u.per_hour:.3g} pts/h ({u.at_risk:.4g} pts expire unused by {iso(u.deadline)})"
 
 
 def _outranked_reason(item: Considered, best: Considered) -> str:
@@ -286,7 +317,7 @@ def considered_to_dict(item: Considered) -> dict:
         "reasons": list(item.reasons),
         "urgency": None
         if u is None
-        else {"per_hour": round(u.per_hour, 4), "budget": round(u.budget, 4), "deadline": iso(u.deadline)},
+        else {"per_hour": round(u.per_hour, 4), "at_risk": round(u.at_risk, 4), "deadline": iso(u.deadline)},
     }
 
 

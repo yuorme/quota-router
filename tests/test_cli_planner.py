@@ -1,6 +1,6 @@
 import json
 import shutil
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -8,6 +8,7 @@ import pytest
 from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router import cli
 from quota_router.commands import Paths
+from quota_router.jobs import log_start
 from quota_router.model import ProviderReport, Status, Window
 from quota_router.sensors import codex, gemini
 from quota_router.sensors._proc import RunResult
@@ -141,7 +142,7 @@ def test_plan_uses_free_resets(capsys, paths, tmp_path):
     assert plan_json(capsys, ["--role", "c"], paths, sensors)[1]["model"] == "opus"
     run(capsys, ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-12T00:00:00Z"], paths)
     _, doc = plan_json(capsys, ["--role", "c"], paths, sensors)
-    assert doc["considered"][1]["urgency"]["budget"] == 160.0
+    assert doc["considered"][1]["urgency"]["at_risk"] == 100.0
 
 
 def test_plan_unknown_role_and_missing_project(capsys, paths, project, tmp_path):
@@ -268,3 +269,93 @@ def test_status_with_provider_filter_skips_roles(capsys, paths, project):
 def test_status_json_unchanged_in_a_project(capsys, paths, project):
     _, out = run(capsys, ["status", "--json"], paths)
     assert set(json.loads(out.out)) == {"schema_version", "generated_at", "providers"}
+
+
+# Fix round 1 -------------------------------------------------------------------------------------------------
+
+
+def test_multi_pool_candidate_without_group_is_a_config_error(capsys, paths, tmp_path):
+    # B2: the Gemini reading names two pools, so the candidate must say which one it uses.
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "gemini", model = "gemini-4-neon", effort = "high" }]\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 2
+    assert ".quota-router.toml: roles.c.candidates[0].group is required" in out.err
+    assert "(Claude and GPT models, Gemini Models)" in out.err
+
+
+def test_plan_rechecks_freshness_at_decision_time(capsys, paths, tmp_path, monkeypatch):
+    # B5: the reading was fine during collection, but its window reset before the decision.
+    real = datetime.now(UTC)
+
+    def codex_soon_reset(cfg, now):
+        w = Window("weekly", 10, real + timedelta(hours=1), "test", real, group="codex")
+        return ProviderReport(
+            "codex", Status.OK, "test", observed_at=real, windows=(w,), details={"ordinary_usage_allowed": True}
+        )
+
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high" }]\n'
+    )
+    monkeypatch.setattr("quota_router.commands.clock", lambda: real + timedelta(hours=2))
+    code = cli.main(["plan", "--role", "c"], sensors={**LIVE, "codex": codex_soon_reset}, paths=paths)
+    out = capsys.readouterr().out
+    assert code == 3 and "codex is stale" in out
+
+
+def test_plan_counts_jobs_started_during_collection(capsys, paths, tmp_path):
+    # B5: a job logged while the sensors ran must count against max_concurrent.
+    def codex_while_a_job_starts(cfg, now):
+        report = codex_ok_fresh(now)
+        log_start(paths.jobs, report=report, model="other", role="r", now=now, job_id="raced")
+        return report
+
+    (tmp_path / "config.toml").write_text("[providers.codex]\nmax_concurrent = 1\n")
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\nallow_wait = true\ncandidates = [{ provider = "codex", model = "sol", effort = "high" }]\n'
+    )
+    sensors = {**LIVE, "codex": codex_while_a_job_starts}
+    code, doc = plan_json(capsys, ["--role", "c"], paths, sensors)
+    assert code == 4 and doc["considered"][0]["reasons"] == ["1 of 1 jobs running; re-plan when one ends"]
+
+
+def codex_ok_fresh(now):
+    w = Window("weekly", 10, now + timedelta(days=2), "test", now, group="codex")
+    return ProviderReport(
+        "codex", Status.OK, "test", observed_at=now, windows=(w,), details={"ordinary_usage_allowed": True}
+    )
+
+
+@pytest.mark.parametrize(
+    ("toml", "key"),
+    [
+        ("[providers.claude]\nstop_at = { five_hour = nan }\n", "providers.claude.stop_at.five_hour"),
+        ("[providers.claude]\nstop_at = { five_hour = inf }\n", "providers.claude.stop_at.five_hour"),
+        (
+            "[providers.claude]\norchestrator = true\n"
+            'orchestrator_floor = { window = "five_hour", reserve = nan }\n',
+            "providers.claude.orchestrator_floor.reserve",
+        ),
+        ("max_age_seconds = nan\n", "max_age_seconds"),
+    ],
+)
+def test_non_finite_config_numbers_exit_2(capsys, paths, project, toml, key):
+    # B7: NaN and infinity would silently disable a gate.
+    (project / "bad.toml").write_text(toml)
+    code, out = run(capsys, ["--config", "bad.toml", "plan", "--role", "coder"], paths)
+    assert code == 2 and "bad.toml" in out.err and key in out.err and "finite" in out.err
+
+
+def test_log_job_start_rejects_empty_model(capsys, paths):
+    # B9: the CLI can't write a record the reader would reject.
+    code, out = run(capsys, ["log-job", "start", "--provider", "codex", "--model", "", "--role", "r"], paths)
+    assert code == 2 and "model must be a non-empty string" in out.err
+    assert run(capsys, ["jobs"], paths)[0] == 0
+
+
+def test_malformed_job_log_line_exits_2_naming_the_line(capsys, paths, project):
+    paths.jobs.parent.mkdir(parents=True)
+    paths.jobs.write_text('{"event": "start", "id": "a", "provider": "codeX"}\n')
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "jobs.jsonl:1:" in out.err
