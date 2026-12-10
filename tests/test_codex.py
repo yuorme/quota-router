@@ -79,6 +79,10 @@ def test_expired_reset_is_stale():
         ("init_without_result.jsonl", "initialize reply has no result"),  # B6
         ("duplicate_ids.jsonl", "two replies with the same id"),  # B6
         ("bool_id.jsonl", "id is not an integer"),  # F5
+        ("mirror_raw_mismatch.jsonl", "does not match its rateLimitsByLimitId bucket"),  # R3-2
+        ("unsolicited_error.jsonl", "sent an error reply"),  # R3-4
+        ("unexpected_id.jsonl", "unexpected reply id"),  # R3-4
+        ("nan_constant.jsonl", "not JSON"),  # R3-4
         ("duplicate_key.jsonl", "not JSON or repeats a key"),  # F5
         ("mirror_zero_for_false.jsonl", "spendControlReached: expected true/false, got int"),  # F5
         ("secret_bucket_key.jsonl", "result.rateLimitsByLimitId[1].primary.usedPercent"),  # F9

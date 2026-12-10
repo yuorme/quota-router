@@ -51,10 +51,14 @@ def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _no_constants(name: str) -> object:
+    raise ParseError("not valid JSON")  # NaN, Infinity and -Infinity are not JSON
+
+
 def loads(raw: bytes | str) -> object:
     """The one JSON decoder for vendor output and our own state: rejects invalid JSON and duplicate keys."""
     try:
-        return json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+        return json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
     except ParseError:
         raise
     except (ValueError, UnicodeDecodeError, RecursionError):

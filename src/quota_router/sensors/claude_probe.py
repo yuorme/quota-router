@@ -8,9 +8,9 @@ file goes stale. With `[claude] probe = true`, quota-router runs Claude Code its
 Claude Code prints a `rate_limit_event` whose `rate_limit_info.unifiedWindows.<five_hour|seven_day>` carry
 `utilization` (0-1) and `resetsAt` (Unix seconds). Each run spends a little Claude quota, so it is guarded:
 
-- Billing: the probe's environment is built from an allowlist (ENV_ALLOWLIST) of non-credential variables,
-  plus CLAUDE_CODE_OAUTH_TOKEN, which IS the subscription login (from `claude setup-token`); dropping it would
-  break headless sign-in. API keys, base URLs and Bedrock / Vertex / Foundry settings never reach the probe.
+- Billing: the probe's environment is built from an allowlist (ENV_ALLOWLIST) of non-credential variables, so
+  the CLI uses its own stored sign-in. No token, API key, base URL or Bedrock / Vertex / Foundry setting
+  reaches the probe.
 - Veto: no probe while the last known reading has a window at 100% or reports overage in use and the relevant
   reset hasn't passed, since a request then would be billed as extra usage.
 - Rate: the decision is made inside a non-blocking `fcntl` lock: the cache and its billing state and the
@@ -59,7 +59,6 @@ ENV_ALLOWLIST = (
     "TERM",
     "TMPDIR",
     "CLAUDE_CONFIG_DIR",
-    "CLAUDE_CODE_OAUTH_TOKEN",  # the subscription login itself; passed through, never read
 )
 ENV_PREFIXES = ("LC_", "XDG_")
 
@@ -164,8 +163,23 @@ def parse_stream(stdout: bytes, *, now: datetime, max_age_seconds: float) -> tup
     events = [m for m in messages if m.get("type") == "rate_limit_event"]
     if not events:
         return unknown(PROVIDER, SOURCE, "probe output has no rate_limit_event"), None
-    report = parse_event(events[-1], source=SOURCE, observed_at=now, now=now, max_age_seconds=max_age_seconds)
-    return report, (events[-1] if report.status is not Status.UNKNOWN else None)
+    event = events[-1]
+    # Overage reported by ANY event in the stream is kept: a later partial event can't clear it.
+    overage = [
+        boolean(e["rate_limit_info"]["isUsingOverage"], "event.rate_limit_info.isUsingOverage")
+        for e in events
+        if isinstance(e.get("rate_limit_info"), dict) and e["rate_limit_info"].get("isUsingOverage") is not None
+    ]
+    if any(overage):
+        event = {
+            **event,
+            "rate_limit_info": {
+                **obj(event.get("rate_limit_info"), "event.rate_limit_info"),
+                "isUsingOverage": True,
+            },
+        }
+    report = parse_event(event, source=SOURCE, observed_at=now, now=now, max_age_seconds=max_age_seconds)
+    return report, (event if report.status is not Status.UNKNOWN else None)
 
 
 def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> tuple[ProviderReport, dict | None]:
