@@ -5,8 +5,9 @@ via Antigravity) and prints them in one normalized shape. An orchestrating agent
 which plan and model to use next, so paid quota and free resets get spent before they expire without starving
 the orchestrator.
 
-This release has the **sensors** only: `status` and `doctor`. The planner (`plan`, `log-job`, per-project
-`.quota-router.toml` roles) is the next step; see [Roadmap](#roadmap).
+Commands: the **sensors** (`status`, `doctor`) read the vendors' numbers, and the **planner** (`plan`,
+`log-job`, `jobs`, `free-resets`) picks a model for a job from per-project roles in `.quota-router.toml`; see
+[Planner](#planner).
 
 Design rules:
 
@@ -47,7 +48,8 @@ Out of scope, given that model:
 - A FIFO at the config path or at the snippet's output path can block that command.
 - A reset that passed moments before a reading is used is not a wrong reading: a reset can only lower real
   usage. This covers a window that expires during collection or planning, and an extra Claude window that
-  just reset.
+  just reset. In particular, `plan` decides at the time `collect_at()` read the clock, even if it then waits
+  for the job-log lock.
 - Malformed or duplicate-key status line input from Claude Code itself is out of scope. So is a null
   `rate_limits`, which leaves the previous reading to age out normally.
 - Precision beyond the range of a float (for example a remaining fraction like 0.99999999999999999) is out
@@ -214,7 +216,8 @@ binary = "agy"
 timeout_seconds = 20
 ```
 
-Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. The
+planner's `[providers.<name>]` tables are described under [Provider limits](#provider-limits-user-config).
 
 ## `quota-router status`
 
@@ -226,7 +229,8 @@ quota-router status [--json] [--refresh] [--provider claude|codex|gemini ...]
 only; at most one attempt per 60 seconds).
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal or
-change of meaning bumps it.
+change of meaning bumps it. Version 1 (for `status` and `plan`) is unreleased until the first tag and may still
+change until then.
 
 ```json
 {
@@ -281,6 +285,196 @@ change of meaning bumps it.
 Checks each sensor's prerequisites (binary present, file present and fresh, protocol handshake and a
 well-formed reply) and prints a fix for each failure.
 
+## Planner
+
+The planner answers one question deterministically: **for this job, which provider, model and effort should run
+it now, or when should it wait?** It spends quota you already pay for (and free resets) before it expires, never
+spends purchased credits unless you opt in, and keeps a floor for the orchestrator. It is plain code over the
+sensor readings: no LLM, no burn-rate history, no estimate of what a job will cost.
+
+### Provider limits (user config)
+
+Add a `[providers.<name>]` table to `~/.config/quota-router/config.toml` for each provider you want to limit; see
+[`examples/config.toml`](examples/config.toml). Window names are the WINDOW column of `status` (Claude reports
+`five_hour` and `seven_day`; Codex and Gemini `weekly` and, when active, `five_hour`).
+
+```toml
+[providers.claude]
+stop_at = { five_hour = 90 }                   # new jobs blocked at or above these
+orchestrator = true                            # the orchestrator runs on this provider
+orchestrator_floor = { window = "five_hour", reserve = 20 }   # jobs stop at 100 - 20 = 80%
+allow_credits = false                          # the default
+max_concurrent = 2                             # running jobs, from the job log
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`). A window you set here must be in the reading, or the provider holds; defaults apply only to windows present |
+| `orchestrator` | `false` | marks the provider the orchestrator runs on; at most one provider |
+| `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve`; `0 <= reserve < 100` |
+| `allow_credits` | `false` | `true` lifts the credit veto |
+| `max_concurrent` | none | jobs that may run at once on the provider |
+
+Numbers must be finite: `nan` and `inf` are configuration errors (exit 2), as everywhere in the config.
+
+### Roles (project config)
+
+A repository declares its roles in `.quota-router.toml`, found by walking up from the working directory (or
+`--project PATH`). Each role lists candidates in preference order. Role names are free-form. See
+[`examples/.quota-router.toml`](examples/.quota-router.toml).
+
+```toml
+[roles.reviewer]
+exclude_authors = true     # honor `plan --exclude MODEL` (otherwise --exclude is ignored, with a note)
+allow_wait = true          # without it, a role that can't start now gets `hold` rather than `wait`
+candidates = [
+  { provider = "claude", model = "opus", effort = "high" },
+  { provider = "codex", model = "gpt-6.2-sol", effort = "high", group = "codex" },
+  { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
+]
+```
+
+Every role needs at least one candidate: an empty `candidates` list is a configuration error (exit 2).
+
+`group` names the vendor pool whose windows limit the candidate (the GROUP column of `status`). When a
+provider's reading names any pool (Codex and Gemini always do; Claude doesn't), every non-excluded candidate for
+that provider must name one, or `plan` exits 2 naming the file and key. So a candidate without `group` is never
+judged on a pool's windows, not even when the reading holds a single pool that may be the wrong one. With `group` set,
+only that pool's windows count, for both the gates and urgency; a pool missing from the reading is a **hold**.
+**Mapping models to pools is your responsibility**: quota-router can't check which pool a vendor charges a model
+to. Model names are passed through as written; `--exclude` matches them case-insensitively.
+
+### Free resets
+
+A free reset is one extra full window of a provider's weekly quota, usable before it expires. No vendor reports
+them, so you keep an inventory at `~/.config/quota-router/free-resets.toml`:
+
+```sh
+quota-router free-resets add --provider claude --expires 2026-12-15T00:00:00Z --note "promo"
+quota-router free-resets list [--json]
+quota-router free-resets use --provider claude   # after resetting in the vendor's UI; removes the soonest-expiring
+```
+
+### Decision rule
+
+Inputs: the sensor reports, the provider limits, the free-reset inventory, the role's candidates, the
+`--exclude` models, the count of running jobs per provider (from the job log) and the current time.
+
+`plan` reads the sensors with `collect_at()`, which takes one clock reading after every sensor has returned and
+finalizes every reading against it; that reading is the decision time. The free-reset inventory and the job log
+are read after it, so a reading that expired or a job that started while the sensors ran is counted.
+
+Reasons follow the threat model: windows are named by position and normalized name (`windows[0] weekly`), never
+by vendor group names, unrecognized window names or bucket ids (`status` shows those in its table).
+
+1. Drop excluded models. Then, for each remaining candidate, in this order:
+   - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading names any pool and the
+     candidate names none; if it has no windows (in the candidate's `group`); if any window's reset time has
+     already passed (the reading predates the reset); or if a window named in `stop_at` or `orchestrator_floor`
+     is not in the reading. Nothing is guessed.
+   - **veto** unless `allow_credits`: a window at 100%, or the vendor reports drawing on credits (Codex
+     `ordinary_usage_allowed = false`, or `spend_control_reached = true` on any bucket, or Claude's
+     `is_using_overage = true`).
+   - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
+     only when the vendor says included usage is allowed.
+   - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
+     or above `100 - reserve`. With several blocking windows, the latest of their resets (the first time every
+     one has cleared). A blocking window with no reset time is a **hold**.
+   - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
+     also blocks: the running job can outlast the reset. The reset times stay in the reasons.
+   - otherwise the candidate can run now.
+2. Among the candidates that can run now, pick the highest **urgency**: the quota most at risk of expiring
+   unused, per hour.
+   - Weekly window: the candidate's `weekly` or `seven_day` window with a reset time (the fullest one if
+     several).
+   - Counted free resets: the provider's resets that expire after now and strictly before the weekly reset.
+     Resets expiring at or after the weekly reset are not counted.
+   - Deadlines: each counted free-reset expiry, and the weekly reset.
+   - At each deadline `d`, the quota that expires unused if nothing more runs: 100 × (counted free resets
+     expiring at or before `d`), plus (100 − weekly used) when `d` is the weekly reset.
+   - Each deadline scores that quota / hours from now to `d`; `urgency` is the highest score.
+
+   Scoring each deadline separately keeps a later free reset from inflating an earlier deadline: Claude with
+   30 weekly points left until +6 h and free resets expiring at +1 h and +5 h scores max(100/1, 200/5, 230/6) =
+   100 per hour, so 90 Codex points expiring at +30 min (180 per hour) go first.
+
+   Ties keep the role's candidate order. A candidate without a weekly window (or whose weekly window has no reset
+   time) has no urgency and ranks after every candidate that has one, in candidate order.
+3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
+   the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
+   vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
+   `allow_wait = true` turns a `wait` into a **hold** whose reason gives the earliest start.
+
+**Worked example.** A reviewer role lists Codex, Gemini, Claude in that order. Codex's weekly window is 55% used
+and resets in 45 hours: its one deadline scores 45 / 45 = 1.0 point per hour. Gemini's is 20% used and resets in
+80 hours: 80 / 80 = 1.0. Claude's `seven_day` is 40% used and resets in 100 hours, and the inventory holds one
+Claude free reset expiring in 60 hours (before the weekly reset, so it counts). Claude's deadlines score
+100 / 60 ≈ 1.67 at the free-reset expiry and (100 + 60) / 100 = 1.6 at the weekly reset, so its urgency is 1.67
+and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6, and Codex and Gemini tie at
+1.0, so Codex (first in the role's order) would run.
+
+### `quota-router plan`
+
+```
+quota-router plan --role NAME [--exclude MODEL]... [--json] [--project PATH]
+```
+
+Prints one assignment. With `--json`:
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-10T22:53:14Z",
+  "role": "coder",
+  "decision": "hold",
+  "provider": null, "model": null, "effort": null, "wait_until": null,
+  "reasons": ["claude/opus: claude is stale: ..."],
+  "considered": [
+    {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": "codex", "decision": "veto",
+     "wait_until": null, "urgency": null,
+     "reasons": ["windows[0] weekly at 100%: further use draws on credits",
+                 "vendor reports ordinary_usage_allowed = false (credits only)"]},
+    {"provider": "gemini", "model": "gemini-4-neon", "effort": "high", "group": "Gemini Models",
+     "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
+     "reasons": ["windows[0] weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"]}
+  ]
+}
+```
+
+`decision` is `run`, `wait`, `hold` or `veto`; `provider`, `model` and `effort` are set only for `run`, and
+`wait_until` only for `wait` (and may be `null` then: re-plan when a running job ends). `considered` lists every
+candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, `veto` or `excluded`, plus its
+reasons and, for candidates that could run, `urgency` (`per_hour`, the highest deadline score; `at_risk`, the
+quota expiring by that `deadline`).
+
+Inside a project, `status` also prints the free-reset inventory and each role's candidates with their current
+decision. `status --json` is unchanged.
+
+### Job log
+
+```sh
+id=$(quota-router log-job start --provider codex --model gpt-6.2-sol --role coder)   # prints the job id
+quota-router log-job end "$id" --tokens 182000
+quota-router jobs [--json]
+```
+
+`start` records the provider's window percentages at that moment and `end` records them again with the change in
+each window (`null` when the window reset in between). The log is JSONL at
+`$XDG_STATE_HOME/quota-router/jobs.jsonl` (default `~/.local/state/quota-router/jobs.jsonl`). It is
+informational: the planner uses it only to count running jobs (a `start` with no `end`, started within the last
+24 hours) against `max_concurrent`. A malformed log line, including invalid JSON or a duplicate key, is an
+error (exit 2, naming the file and line), because
+miscounting running jobs could overbook a provider; records are checked the same way before they are written.
+`log-job start` rejects an id already in the log and `log-job end` a job that already ended. Each record is
+written and fsynced as a unit; if that fails (for example `EFBIG` or `ENOSPC`), the log is truncated back to its
+previous end and the command exits 2, so a partial line never makes the log unreadable.
+
+The job log and the free-reset inventory are each guarded by an exclusive lock on a sibling `<file>.lock`, held
+across every read-check-write, so concurrent `log-job` or `free-resets add|use` calls never lose or corrupt a
+record. Both files and their locks are created with mode 0600: the log is append-only, and the inventory is
+replaced atomically through a private temporary file. A duplicate key in the inventory's TOML is an error
+(exit 2).
+
 ## Exit codes
 
 | Code | Meaning |
@@ -288,13 +482,17 @@ well-formed reply) and prints a fix for each failure.
 | 0 | `status`: every requested provider is `ok`. `doctor`: every check passed |
 | 1 | `doctor`: at least one check failed |
 | 2 | usage or configuration error |
-| 3 | `status`: at least one requested provider is `stale` or `unknown` |
+| 3 | `status`: at least one requested provider is `stale` or `unknown`. `plan`: hold |
+| 4 | `plan`: wait |
+| 5 | `plan`: every candidate vetoed |
+
+`plan` exits 0 when it picks a candidate to run. Errors in the user config, project config, free-reset inventory
+or job log are configuration errors (exit 2) with the file name and the problem.
 
 ## Roadmap
 
-- **PR 2, planner:** `quota-router plan` and `log-job`, with per-project `.quota-router.toml` roles (which models
-  may do which work), a no-credits veto, an orchestrator floor and a free-reset inventory. The planner will be
-  deterministic code over `sensors.collect()`.
+- Use the job log's measured deltas for reporting per role and model (still never for estimates the vendor
+  doesn't make).
 - A CodexBar adapter as an alternative sensor.
 
 ## License

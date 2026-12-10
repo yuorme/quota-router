@@ -1,0 +1,23 @@
+# Example user config: copy to ~/.config/quota-router/config.toml and adjust.
+# Every key is optional. Sensor settings ([claude], [codex], [gemini]) are described in README.md.
+
+max_age_seconds = 900
+
+# Planning limits, one table per provider. Window names are the WINDOW column of `quota-router status`
+# (Claude reports five_hour and seven_day; Codex and Gemini report weekly and, when active, five_hour).
+
+[providers.claude]
+# The orchestrator runs on Claude: jobs may not start once five_hour reaches 100 - 20 = 80%.
+orchestrator = true
+orchestrator_floor = { window = "five_hour", reserve = 20 }
+# stop_at defaults: 95 for five_hour, 99 for weekly and seven_day, 100 for any other window. Set a window here
+# only to change it; a window you set must be in the reading, or jobs hold.
+max_concurrent = 2
+
+[providers.codex]
+max_concurrent = 5
+# allow_credits = false is the default: a window at 100%, "ordinary usage not allowed" or a reached spend
+# control vetoes Codex.
+
+[providers.gemini]
+max_concurrent = 1
