@@ -103,7 +103,8 @@ def run_until(
         except OSError:
             pass
         try:
-            proc.wait(timeout=2)
+            # Servers exit on stdin EOF; one that already failed to answer gets little grace.
+            proc.wait(timeout=2 if error is None else 0.2)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=2)

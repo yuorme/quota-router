@@ -12,6 +12,7 @@ File shape (extra keys are ignored):
      "updated": 1796459123,       # when the status line last wrote the file (Unix seconds)
      "source_at": 1796459123}     # optional: time of the API reply these numbers came from (0 = unknown)
 
+Keys other than five_hour and seven_day count as windows only when they hold `used_percentage`.
 A window object may carry its own `source_at`. The observation time of a window is its own `source_at`, else
 the file's `source_at`, else `updated`; the report's observation time is the oldest of them.
 """
@@ -47,8 +48,13 @@ def parse_rate_limits_file(raw: bytes, *, source: str, now: datetime, max_age_se
         file_observed = _source_time(data, "file") or updated
         windows = []
         for name, value in sorted(data.items()):
-            if name in _META_KEYS or not isinstance(value, dict):
+            if name in _META_KEYS:
                 continue
+            # Known windows are validated strictly; other objects are windows only if they look like one,
+            # so a new Claude Code window is picked up and an unrelated extra key is ignored.
+            if name not in KNOWN_MINUTES and not (isinstance(value, dict) and "used_percentage" in value):
+                continue
+            value = obj(value, f"file.{name}")
             path = f"file.{name}"
             windows.append(
                 Window(
