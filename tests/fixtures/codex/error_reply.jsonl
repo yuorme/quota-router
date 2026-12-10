@@ -1,0 +1,2 @@
+{"id": 1, "result": {"userAgent": "quota-router/0.172.0 (<os>; <arch>) <terminal> (quota-router; 0.1.0)", "codexHome": "/home/<user>/.codex", "platformFamily": "unix", "platformOs": "macos"}}
+{"id": 2, "error": {"code": -32600, "message": "usage unavailable", "data": {"reason": "usageUnavailable"}}}

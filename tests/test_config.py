@@ -1,0 +1,62 @@
+from pathlib import Path
+
+import pytest
+
+from quota_router.config import Config, ConfigError, load_config, parse_config, resolve_binary
+
+
+def test_defaults_when_default_file_absent(monkeypatch, tmp_path):
+    monkeypatch.setattr("quota_router.config.DEFAULT_CONFIG_PATH", tmp_path / "none.toml")
+    assert load_config() == Config()
+
+
+def test_explicit_missing_file_is_an_error(tmp_path):
+    with pytest.raises(ConfigError, match="not found"):
+        load_config(tmp_path / "none.toml")
+
+
+def test_full_config(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text(
+        "max_age_seconds = 60\n"
+        '[claude]\nrate_limits_file = "~/x.json"\n'
+        '[codex]\nbinary = "/usr/bin/codex"\ntimeout_seconds = 5\n'
+        '[gemini]\nbinary = "agy2"\ntimeout_seconds = 7.5\n'
+    )
+    cfg = load_config(path)
+    assert cfg.max_age_seconds == 60
+    assert cfg.claude_rate_limits_file == Path("~/x.json").expanduser()
+    assert (cfg.codex_binary, cfg.codex_timeout_seconds) == ("/usr/bin/codex", 5)
+    assert (cfg.gemini_binary, cfg.gemini_timeout_seconds) == ("agy2", 7.5)
+
+
+@pytest.mark.parametrize(
+    ("data", "needle"),
+    [
+        ({"max_age": 1}, "unknown key 'max_age'"),
+        ({"codex": {"bin": "x"}}, "unknown key codex.bin"),
+        ({"codex": "x"}, "must be a table"),
+        ({"gemini": {"timeout_seconds": 0}}, "positive"),
+        ({"max_age_seconds": True}, "positive"),
+        ({"claude": {"rate_limits_file": ""}}, "non-empty"),
+    ],
+)
+def test_invalid_config(data, needle):
+    with pytest.raises(ConfigError, match=needle):
+        parse_config(data)
+
+
+def test_bad_toml(tmp_path):
+    path = tmp_path / "c.toml"
+    path.write_text("max_age_seconds = = 1")
+    with pytest.raises(ConfigError):
+        load_config(path)
+
+
+def test_resolve_binary_paths(tmp_path):
+    exe = tmp_path / "tool"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    assert resolve_binary(str(exe)) == str(exe)
+    assert resolve_binary(str(tmp_path / "missing")) is None
+    assert resolve_binary("definitely-not-a-real-binary-xyz") is None

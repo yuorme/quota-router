@@ -1,0 +1,15 @@
+{
+ "conversation_id": "",
+ "status": "ERROR",
+ "response": "Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-14T06:40:50Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-12-11T00:03:48Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t\n",
+ "duration_seconds": 0,
+ "num_turns": 0,
+ "usage": {
+  "input_tokens": 0,
+  "output_tokens": 0,
+  "thinking_tokens": 0,
+  "cache_read_tokens": 0,
+  "total_tokens": 0
+ },
+ "command": null
+}

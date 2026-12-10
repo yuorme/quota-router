@@ -1,0 +1,73 @@
+from datetime import UTC, datetime
+
+import pytest
+
+from conftest import MAX_AGE, NOW, fixture_bytes
+from quota_router.model import Status
+from quota_router.sensors import gemini
+from quota_router.sensors._proc import RunResult
+
+
+def parse(name: str, now=NOW):
+    return gemini.parse_usage(fixture_bytes("gemini", name), now=now, max_age_seconds=MAX_AGE)
+
+
+def test_live_capture_gemini_weekly_exhausted():
+    r = parse("live.json")
+    assert r.status is Status.OK, r.reason
+    got = {(w.group, w.name): w for w in r.windows}
+    weekly = got[("Gemini Models", "weekly")]
+    assert weekly.used_percent == pytest.approx(99.9175, abs=1e-3)
+    assert weekly.resets_at == datetime(2026, 12, 14, 6, 40, 50, tzinfo=UTC)
+    assert weekly.window_minutes == 10080
+    assert got[("Gemini Models", "five_hour")].used_percent == 0
+    third_party = got[("Claude and GPT models", "weekly")]
+    assert third_party.used_percent == 0 and third_party.resets_at is None
+
+
+def test_expired_reset_is_stale():
+    r = parse("expired_reset.json")
+    assert r.status is Status.STALE
+    assert "Gemini Models/weekly reset at" in r.reason
+
+
+@pytest.mark.parametrize(
+    ("name", "needle"),
+    [
+        ("missing_field.json", "remaining_fraction: missing"),
+        ("wrong_type.json", "expected a number"),
+        ("out_of_range.json", "outside 0-1"),
+        ("empty_windows.json", "no buckets"),
+        ("status_error.json", "status 'ERROR'"),
+        ("missing_command.json", "command: missing"),
+        ("garbage.txt", "not valid JSON"),
+    ],
+)
+def test_bad_output_is_unknown(name, needle):
+    r = parse(name)
+    assert r.status is Status.UNKNOWN
+    assert needle in r.reason
+    assert r.windows == ()
+
+
+def test_nonzero_exit_is_unknown():
+    run = RunResult(1, b"", b"some detail\nnot signed in\n")
+    r = gemini.parse_run(run, now=NOW, max_age_seconds=MAX_AGE)
+    assert r.status is Status.UNKNOWN
+    assert r.reason == "agy usage exited 1: not signed in"
+
+
+def test_timeout_is_unknown():
+    run = RunResult(None, b"", b"", error="timed out after 20s")
+    r = gemini.parse_run(run, now=NOW, max_age_seconds=MAX_AGE)
+    assert r.status is Status.UNKNOWN and "timed out" in r.reason
+
+
+def test_success_run_parses_stdout():
+    run = RunResult(0, fixture_bytes("gemini", "live.json"), b"")
+    assert gemini.parse_run(run, now=NOW, max_age_seconds=MAX_AGE).status is Status.OK
+
+
+def test_read_without_binary():
+    r = gemini.read(None, timeout=1, now=NOW, max_age_seconds=MAX_AGE)
+    assert r.status is Status.UNKNOWN and "not found" in r.reason
