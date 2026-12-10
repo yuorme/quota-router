@@ -1,0 +1,2 @@
+{"id": 1, "result": {"userAgent": "quota-router/0.172.0 (<os>; <arch>) <terminal> (quota-router; 0.1.0)", "codexHome": "/home/<user>/.codex", "platformFamily": "unix", "platformOs": "macos"}}
+{"method": "remoteControl/status/changed", "params": {"status": "disabled", "serverName": "<host>", "installationId": "<installation-id>", "environmentId": null}, "emittedAtMs": 1796929404313}

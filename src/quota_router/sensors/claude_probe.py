@@ -1,0 +1,371 @@
+"""Claude probe (opt-in): run a one-turn headless Claude Code request and read its rate-limit event.
+
+Some Claude Code front ends (desktop app, SDK harnesses) never run the status line command, so the status line
+file goes stale. With `[claude] probe = true`, quota-router runs Claude Code itself:
+
+    claude -p --model haiku --output-format stream-json --verbose --max-turns 1 --tools "" ... -- hi
+
+Claude Code prints a `rate_limit_event` whose `rate_limit_info.unifiedWindows.<five_hour|seven_day>` carry
+`utilization` (0-1) and `resetsAt` (Unix seconds). Each run spends a little Claude quota, so it is guarded:
+
+- Billing: the probe's environment is built from an allowlist (ENV_ALLOWLIST) of non-credential variables, so
+  the CLI uses its own stored sign-in. No token, API key, base URL or Bedrock / Vertex / Foundry setting
+  reaches the probe.
+- Veto: no probe while the last known reading has a window at 100% or reports overage in use and the relevant
+  reset hasn't passed, since a request then would be billed as extra usage.
+- Rate: the decision is made inside a non-blocking `fcntl` lock: the cache and its billing state and the
+  attempt record are re-read there, the attempt is recorded before launch, and the next attempt waits
+  `probe_min_interval_seconds` (`--refresh`: FORCE_FLOOR_SECONDS). A held lock, an unreadable or future attempt
+  record, or an attempt that can't be recorded means no probe.
+
+Assumptions (from Claude Code 2.1.326 stream-json output on 2026-12-10), enforced so changes show as unknown:
+- every stdout line is a JSON object; the stream ends with a `result` whose `is_error` is false;
+- the last `rate_limit_event` wins; every `unifiedWindows` entry needs `utilization` in [0, 1] and an integer
+  `resetsAt`;
+- `status`, `overageStatus`, `overageEnabled`, `isUsingOverage` and `overageDisabledReason` are optional and
+  reported as typed details when present.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import tempfile
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+
+from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, finalize, unknown
+from ._proc import Runner, RunResult, read_regular_file, run_command, write_private_file
+from ._validate import ParseError, boolean, epoch_seconds, fail_closed, loads, number, obj, optional, req, string
+from .claude import overage_live
+
+PROVIDER = "claude"
+SOURCE = "claude -p rate_limit_event"
+CACHE_SOURCE = "claude probe cache"
+KNOWN_MINUTES = {"five_hour": 300, "seven_day": 10080}
+CACHE_VERSION = 1
+FORCE_FLOOR_SECONDS = 60
+HINT = "run `claude -p hi` to see details"
+ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "TERM",
+    "TMPDIR",
+    "CLAUDE_CONFIG_DIR",
+)
+ENV_PREFIXES = ("LC_", "XDG_")
+
+
+def probe_argv(binary: str, model: str) -> list[str]:
+    return [
+        binary,
+        "-p",
+        "--model",
+        model,
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--max-turns",
+        "1",
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--settings",
+        '{"disableAllHooks":true}',
+        "--no-session-persistence",
+        "--",
+        "hi",
+    ]
+
+
+def probe_env(environ) -> dict[str, str]:
+    """Only allowlisted variables; others' values are never even read."""
+    return {k: environ[k] for k in list(environ) if k in ENV_ALLOWLIST or k.startswith(ENV_PREFIXES)}
+
+
+@fail_closed(PROVIDER, "probe event")
+def parse_event(
+    event: object, *, source: str, observed_at: datetime, now: datetime, max_age_seconds: float
+) -> ProviderReport:
+    """Normalize one `rate_limit_event` object."""
+    ev = obj(event, "event")
+    if ev.get("type") != "rate_limit_event":
+        raise ParseError("event.type: not rate_limit_event")
+    info = obj(req(ev, "rate_limit_info", "event"), "event.rate_limit_info")
+    path = "event.rate_limit_info.unifiedWindows"
+    unified = obj(req(info, "unifiedWindows", "event.rate_limit_info"), path)
+    windows = []
+    for i, (name, value) in enumerate(sorted(unified.items())):
+        wpath = f"{path}.{name}" if name in KNOWN_MINUTES else f"{path}[{i}]"  # never a vendor-chosen key
+        w = obj(value, wpath)
+        utilization = number(req(w, "utilization", wpath), f"{wpath}.utilization")
+        if not 0 <= utilization <= 1:
+            raise ParseError(f"{wpath}.utilization: outside 0-1")
+        windows.append(
+            Window(
+                name=name,
+                used_percent=utilization * 100,  # vendor precision; displays round
+                resets_at=epoch_seconds(req(w, "resetsAt", wpath), f"{wpath}.resetsAt"),
+                source=source,
+                observed_at=observed_at,
+                window_minutes=KNOWN_MINUTES.get(name),
+            )
+        )
+    ipath = "event.rate_limit_info"
+    details: dict[str, str | int | bool | None] = {
+        "rate_limit_status": optional(info, "status", ipath, string),
+        "overage_status": optional(info, "overageStatus", ipath, string),
+        "overage_enabled": optional(info, "overageEnabled", ipath, boolean),
+        "is_using_overage": optional(info, "isUsingOverage", ipath, boolean),
+        "overage_disabled_reason": optional(info, "overageDisabledReason", ipath, string),
+    }
+    if not windows:
+        return unknown(PROVIDER, source, "rate_limit_event has no windows")
+    report = ProviderReport(
+        provider=PROVIDER,
+        status=Status.OK,
+        source=source,
+        observed_at=observed_at,
+        windows=tuple(windows),
+        details=details,
+    )
+    return finalize(report, now, max_age_seconds)
+
+
+@fail_closed(PROVIDER, SOURCE, pair=True)
+def parse_stream(stdout: bytes, *, now: datetime, max_age_seconds: float) -> tuple[ProviderReport, dict | None]:
+    """Parse a complete probe stream. Returns the report and the event it came from (for caching)."""
+    messages = []
+    for i, line in enumerate(stdout.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            msg = loads(line)
+        except ParseError:
+            return unknown(PROVIDER, SOURCE, f"probe output line {i} is not JSON or repeats a key"), None
+        if not isinstance(msg, dict):
+            return unknown(PROVIDER, SOURCE, f"probe output line {i} is not an object"), None
+        messages.append(msg)
+    if not messages or messages[-1].get("type") != "result":
+        return unknown(PROVIDER, SOURCE, f"probe output does not end with a result; {HINT}"), None
+    for msg in messages:
+        if msg.get("type") == "result" and msg.get("is_error") is not False:
+            return unknown(PROVIDER, SOURCE, f"probe result is an error; {HINT}"), None
+    events = [m for m in messages if m.get("type") == "rate_limit_event"]
+    if not events:
+        return unknown(PROVIDER, SOURCE, "probe output has no rate_limit_event"), None
+    event = events[-1]
+    # Overage reported by ANY event in the stream is kept: a later partial event can't clear it.
+    overage = [
+        boolean(e["rate_limit_info"]["isUsingOverage"], "event.rate_limit_info.isUsingOverage")
+        for e in events
+        if isinstance(e.get("rate_limit_info"), dict) and e["rate_limit_info"].get("isUsingOverage") is not None
+    ]
+    if any(overage):
+        event = {
+            **event,
+            "rate_limit_info": {
+                **obj(event.get("rate_limit_info"), "event.rate_limit_info"),
+                "isUsingOverage": True,
+            },
+        }
+    report = parse_event(event, source=SOURCE, observed_at=now, now=now, max_age_seconds=max_age_seconds)
+    return report, (event if report.status is not Status.UNKNOWN else None)
+
+
+def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> tuple[ProviderReport, dict | None]:
+    """Only a clean exit with a complete stream counts. Reasons carry the exit code, never Claude's output."""
+    if run.error:
+        return unknown(PROVIDER, SOURCE, f"claude probe {run.error}; {HINT}"), None
+    if run.returncode != 0:
+        return unknown(PROVIDER, SOURCE, f"claude probe exited {run.returncode}; {HINT}"), None
+    return parse_stream(run.stdout, now=now, max_age_seconds=max_age_seconds)
+
+
+def normalized_event(event: dict) -> dict:
+    """The fields of a validated rate_limit_event that quota-router reads, and nothing else (no ids)."""
+    info = event["rate_limit_info"]
+    keep = ("status", "overageStatus", "overageEnabled", "isUsingOverage", "overageDisabledReason")
+    return {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "unifiedWindows": {
+                name: {"utilization": w["utilization"], "resetsAt": w["resetsAt"]}
+                for name, w in info["unifiedWindows"].items()
+            },
+            **{k: info[k] for k in keep if info.get(k) is not None},
+        },
+    }
+
+
+# --- state: cached reading, attempt record, lock -----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CachedReading:
+    observed_at: datetime
+    event: dict
+
+
+def _not_future(t: datetime, now: datetime) -> bool:
+    return (t - now).total_seconds() <= CLOCK_SKEW_SECONDS
+
+
+def load_cache(path: Path, now: datetime) -> CachedReading | None:
+    """The cached probe event, fully validated; anything unreadable, malformed or from the future is absent."""
+    try:
+        data = loads(read_regular_file(path))
+        version = data.get("version") if isinstance(data, dict) else None
+        if type(version) is not int or version != CACHE_VERSION:
+            return None
+        observed = epoch_seconds(data.get("observed_at"), "cache.observed_at")
+        event = obj(data.get("event"), "cache.event")
+    except (OSError, ValueError):
+        return None
+    if event.get("type") != "rate_limit_event" or not _not_future(observed, now):
+        return None
+    return CachedReading(observed, event)
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    write_private_file(path, (json.dumps(payload) + "\n").encode())
+
+
+def save_cache(path: Path, event: dict, observed_at: datetime) -> None:
+    payload = {
+        "version": CACHE_VERSION,
+        "observed_at": int(observed_at.timestamp()),
+        "event": normalized_event(event),
+    }
+    with contextlib.suppress(OSError):  # the attempt record already limits spend; the reading is still returned
+        _write_json(path, payload)
+
+
+def _last_attempt(path: Path, now: datetime) -> tuple[datetime | None, str | None]:
+    """(time of the last attempt, None) or (None, why the record can't establish the cooldown)."""
+    try:
+        raw = read_regular_file(path)
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "the attempt record can't be read"
+    try:
+        data = obj(loads(raw), "attempt")
+        attempted = epoch_seconds(data.get("attempted_at"), "attempt.attempted_at")
+    except ValueError:
+        return None, "the attempt record is malformed"
+    if not _not_future(attempted, now):
+        return None, "the attempt record is in the future"
+    return attempted, None
+
+
+def _veto(known: list[ProviderReport], now: datetime) -> str | None:
+    """Why a probe would be billed as extra usage right now, from the last known readings (any freshness)."""
+    for report in known:
+        for w in report.windows:
+            if w.used_percent >= 100 and w.resets_at is not None and w.resets_at > now:
+                label = w.name if w.name in KNOWN_MINUTES else "a window"
+                return f"{label} was at 100% (until {w.resets_at:%Y-%m-%d %H:%M}Z)"
+        if overage_live(report, now):
+            return "overage was in use at the last reading"
+    return None
+
+
+def read(
+    *,
+    binary: str | None,
+    model: str,
+    timeout: float,
+    state_file: Path,
+    min_interval_seconds: float,
+    now: datetime,
+    max_age_seconds: float,
+    known: list[ProviderReport] = (),
+    allow_run: bool = True,
+    force: bool = False,
+    run: Runner | None = None,
+) -> ProviderReport:
+    """Return the probe's view: a fresh probe when allowed and safe, else the validated cached reading.
+
+    `known` holds the other readings (status line file) for the billing veto.
+    """
+
+    def cached_view() -> ProviderReport | None:
+        cached = load_cache(state_file, now)
+        if cached is None:
+            return None
+        return parse_event(
+            cached.event,
+            source=CACHE_SOURCE,
+            observed_at=cached.observed_at,
+            now=now,
+            max_age_seconds=max_age_seconds,
+        )
+
+    def without_probe(cached_report: ProviderReport | None, why: str) -> ProviderReport:
+        if cached_report is None or cached_report.status is Status.UNKNOWN:
+            return unknown(PROVIDER, SOURCE, f"no probe reading: {why}")
+        if cached_report.status is Status.OK:
+            return cached_report
+        return replace(cached_report, reason=f"{cached_report.reason}; probe skipped: {why}")
+
+    cached_report = cached_view()
+    if cached_report is not None and cached_report.status is Status.OK and not force:
+        return cached_report
+    if not (allow_run or force):
+        return without_probe(cached_report, "not needed while the status line file is fresh")
+    if binary is None:
+        return without_probe(cached_report, "claude binary not found; install Claude Code or set [claude] binary")
+
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    attempt_path = state_file.with_name(state_file.name + ".attempt")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        return without_probe(cached_report, f"cannot use the probe state directory ({e.strerror})")
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return without_probe(cached_report, "another probe is running")
+        # Everything that decides whether to spend is re-read under the lock: another process may have probed.
+        cached_report = cached_view()
+        if cached_report is not None and cached_report.status is Status.OK and not force:
+            return cached_report
+        veto = _veto([*known, *([cached_report] if cached_report else [])], now)
+        if veto:
+            return without_probe(cached_report, f"{veto}; a probe would be billed as extra usage")
+        last, problem = _last_attempt(attempt_path, now)
+        if problem:
+            return without_probe(cached_report, f"{problem}; delete {attempt_path.name} to allow probing")
+        cooldown = FORCE_FLOOR_SECONDS if force else min_interval_seconds
+        if last is not None and (now - last).total_seconds() < cooldown:
+            return without_probe(
+                cached_report, f"last attempt at {last:%H:%M:%S}Z is within the {int(cooldown)}s cooldown"
+            )
+        try:
+            _write_json(attempt_path, {"attempted_at": int(now.timestamp())})
+        except OSError as e:
+            return without_probe(cached_report, f"cannot record the probe attempt ({e.strerror})")
+        result = (run or run_command)(
+            probe_argv(binary, model), timeout, cwd=tempfile.gettempdir(), env=probe_env(os.environ)
+        )
+        report, event = parse_run(result, now=now, max_age_seconds=max_age_seconds)
+        if event is not None:
+            save_cache(state_file, event, now)
+            return report
+        if cached_report is None or cached_report.status is Status.UNKNOWN:
+            return report
+        return replace(cached_report, reason=f"{cached_report.reason}; new probe failed: {report.reason}")
+    finally:
+        os.close(lock)  # releases the flock
