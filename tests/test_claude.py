@@ -1,12 +1,19 @@
+import json
+import os
+import shutil
+import subprocess
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
 from conftest import MAX_AGE, fixture_bytes
-from quota_router.model import Status
+from quota_router.model import Status, finalize
 from quota_router.sensors import claude
 
 FRESH_NOW = datetime.fromtimestamp(1796929000 + 60, UTC)
+SNIPPET = Path(__file__).parent.parent / "contrib" / "claude-statusline-snippet.sh"
 
 
 def parse(name: str, now: datetime = FRESH_NOW):
@@ -28,34 +35,33 @@ def test_live_capture_is_ok_right_after_it_was_written():
 def test_live_capture_days_later_is_stale_with_numbers_kept():
     r = parse("live.json", datetime(2026, 12, 10, 19, 0, tzinfo=UTC))
     assert r.status is Status.STALE
-    assert "old" in r.reason and "five_hour reset" in r.reason
+    assert "over 900s ago" in r.reason and "five_hour reset" in r.reason
     assert len(r.windows) == 2
 
 
-def test_fresh_file():
+def test_fresh_file_uses_each_windows_own_time():
     r = parse("fresh.json")
     assert r.status is Status.OK
-    assert r.observed_at == datetime.fromtimestamp(1796928990, UTC)  # source_at wins over updated
+    assert all(w.observed_at == datetime.fromtimestamp(1796928990, UTC) for w in r.windows)
     assert [w.name for w in r.windows] == ["five_hour", "seven_day"]
-    assert r.windows[1].used_percent == 65.5
 
 
 def test_stale_file_past_max_age():
     r = parse("fresh.json", FRESH_NOW + timedelta(seconds=MAX_AGE))
     assert r.status is Status.STALE
-    assert "max 900s" in r.reason
+    assert "over 900s ago" in r.reason
 
 
-def test_source_at_zero_falls_back_to_updated():
-    r = parse("source_at_zero.json")
-    assert r.status is Status.OK
-    assert r.observed_at == datetime.fromtimestamp(1796929000, UTC)
-
-
-def test_per_window_source_time_makes_report_as_old_as_its_oldest_window():
+def test_one_old_window_makes_the_reading_stale():
     r = parse("per_window_source.json")
-    assert r.observed_at == datetime.fromtimestamp(1796920000, UTC)
     assert r.status is Status.STALE
+    assert "seven_day observed at" in r.reason
+
+
+def test_a_future_window_is_unknown_even_when_another_is_current():  # B7
+    r = parse("future_window.json")
+    assert r.status is Status.UNKNOWN
+    assert "seven_day observation is in the future" in r.reason
 
 
 def test_expired_reset_is_stale():
@@ -68,11 +74,13 @@ def test_expired_reset_is_stale():
     ("name", "needle"),
     [
         ("missing_field.json", "used_percentage: missing"),
-        ("wrong_type.json", "expected a number"),
-        ("wrong_type_reset.json", "expected an integer"),
-        ("no_updated.json", "updated: missing"),
+        ("wrong_type.json", "expected a number, got str"),
+        ("wrong_type_reset.json", "expected an integer, got str"),
+        ("no_source_at.json", "seven_day.source_at: missing, so the observation time is unverified"),  # B3
+        ("source_at_zero.json", "seven_day.source_at: missing"),  # B3
         ("empty_windows.json", "no rate-limit windows"),
         ("garbage.txt", "not valid JSON"),
+        ("huge_number.json", "number out of range"),  # B8
     ],
 )
 def test_malformed_files_are_unknown_without_numbers(name, needle):
@@ -92,3 +100,75 @@ def test_read_existing_file(tmp_path):
     path = tmp_path / "rl.json"
     path.write_bytes(fixture_bytes("claude", "fresh.json"))
     assert claude.read(path, now=FRESH_NOW, max_age_seconds=MAX_AGE).status is Status.OK
+
+
+def test_fifo_is_refused_without_blocking(tmp_path):  # B9
+    fifo = tmp_path / "rl.json"
+    os.mkfifo(fifo)
+    start = time.monotonic()
+    r = claude.read(fifo, now=FRESH_NOW, max_age_seconds=MAX_AGE)
+    assert time.monotonic() - start < 1
+    assert r.status is Status.UNKNOWN and "not a regular file" in r.reason
+
+
+def test_oversized_file_is_refused(tmp_path):  # B9
+    path = tmp_path / "rl.json"
+    path.write_bytes(b" " * (2 << 20))
+    assert "larger than" in claude.read(path, now=FRESH_NOW, max_age_seconds=MAX_AGE).reason
+
+
+def test_select_requires_both_windows():  # B4
+    r = claude.select([parse("only_five_hour.json")], FRESH_NOW, MAX_AGE)
+    assert r.status is Status.STALE
+    assert r.reason.startswith("no fresh seven_day window")
+    assert [w.name for w in r.windows] == ["five_hour"]
+
+
+@pytest.mark.skipif(shutil.which("jq") is None, reason="the snippet needs jq")
+def test_snippet_partial_update_keeps_the_other_windows_time(tmp_path):  # B3, end to end
+    now = int(time.time())
+    target = tmp_path / "rl.json"
+    target.write_text(
+        json.dumps(
+            {
+                "five_hour": {"used_percentage": 10, "resets_at": now + 3600, "source_at": now - 1800},
+                "seven_day": {"used_percentage": 5, "resets_at": now + 86400, "source_at": now - 1800},
+                "updated": now - 1800,
+            }
+        )
+    )
+    transcript = tmp_path / "t.jsonl"
+    stamp = datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"usage": {}}, "timestamp": stamp}) + "\n")
+
+    def feed(payload):
+        subprocess.run(
+            ["bash", str(SNIPPET)],
+            input=json.dumps(payload).encode(),
+            env={**os.environ, "QUOTA_ROUTER_CLAUDE_FILE": str(target)},
+            capture_output=True,
+            check=True,
+            timeout=20,
+        )
+
+    feed(
+        {
+            "transcript_path": str(transcript),
+            "rate_limits": {"five_hour": {"used_percentage": 40, "resets_at": now + 3600}},
+        }
+    )
+    data = json.loads(target.read_text())
+    assert data["five_hour"] == {"used_percentage": 40, "resets_at": now + 3600, "source_at": now}
+    assert data["seven_day"]["source_at"] == now - 1800  # retained window keeps its own time
+    r = claude.read(target, now=datetime.fromtimestamp(now, UTC), max_age_seconds=MAX_AGE)
+    assert r.status is Status.STALE and "seven_day observed at" in r.reason
+
+    # Without a verifiable transcript time the snippet writes nothing.
+    before = target.read_text()
+    feed({"rate_limits": {"seven_day": {"used_percentage": 1, "resets_at": now + 86400}}})
+    assert target.read_text() == before
+
+
+def test_finalize_is_idempotent():
+    r = parse("per_window_source.json")
+    assert finalize(r, FRESH_NOW, MAX_AGE) == r
