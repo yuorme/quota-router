@@ -9,6 +9,7 @@ within the last 24 hours) against `max_concurrent`. Nothing here estimates usage
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import secrets
@@ -232,18 +233,35 @@ def new_job_id(now: datetime) -> str:
 
 
 def _append(path: Path, record: dict) -> None:
-    """Append one validated record. Call with the lock held; a last line without LF gets one first."""
+    """Append one validated record. Call with the lock held; a last line without LF gets one first.
+
+    The record is written and fsynced as a unit: if either fails (EFBIG, ENOSPC, EIO, ...), the file is
+    truncated back to its previous end, so a partial line never makes the rest of the log unreadable.
+    """
     validate_record(record, f"{path}: new record")
     line = (json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
     # A new log is private (0600); an existing one keeps its mode.
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "rb+") as f:
-        f.seek(0, os.SEEK_END)
-        if f.tell() > 0:
-            f.seek(-1, os.SEEK_END)
-            if f.read(1) != b"\n":
-                line = b"\n" + line
-        f.write(line)
+    try:
+        end = os.lseek(fd, 0, os.SEEK_END)
+        if end > 0 and os.pread(fd, 1, end - 1) != b"\n":
+            line = b"\n" + line
+        try:
+            view = memoryview(line)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fsync(fd)
+        except OSError as e:
+            code = errno.errorcode.get(e.errno or 0, "an I/O error")
+            try:
+                os.ftruncate(fd, end)
+            except OSError:
+                raise JobLogError(
+                    f"{path}: append failed ({code}) and the partial record could not be removed"
+                ) from e
+            raise JobLogError(f"{path}: append failed ({code}); the log is unchanged") from e
+    finally:
+        os.close(fd)
 
 
 def log_start(

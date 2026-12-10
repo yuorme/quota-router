@@ -46,6 +46,8 @@ Out of scope, given that model:
   later, heals it.
 - Codex output after a complete reply is not drained or checked.
 - A FIFO at the config path or at the snippet's output path can block that command.
+- `plan` decides at the time `collect_at()` read the clock, even if it then waits for the job-log lock. A reset
+  that passes during that wait can only lower real usage, so the decision stays safe.
 
 ## Install
 
@@ -222,7 +224,8 @@ quota-router status [--json] [--refresh] [--provider claude|codex|gemini ...]
 only; at most one attempt per 60 seconds).
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal or
-change of meaning bumps it.
+change of meaning bumps it. Version 1 (for `status` and `plan`) is unreleased until the first tag and may still
+change until then.
 
 ```json
 {
@@ -456,7 +459,9 @@ informational: the planner uses it only to count running jobs (a `start` with no
 24 hours) against `max_concurrent`. A malformed log line, including invalid JSON or a duplicate key, is an
 error (exit 2, naming the file and line), because
 miscounting running jobs could overbook a provider; records are checked the same way before they are written.
-`log-job start` rejects an id already in the log and `log-job end` a job that already ended.
+`log-job start` rejects an id already in the log and `log-job end` a job that already ended. Each record is
+written and fsynced as a unit; if that fails (for example `EFBIG` or `ENOSPC`), the log is truncated back to its
+previous end and the command exits 2, so a partial line never makes the log unreadable.
 
 The job log and the free-reset inventory are each guarded by an exclusive lock on a sibling `<file>.lock`, held
 across every read-check-write, so concurrent `log-job` or `free-resets add|use` calls never lose or corrupt a

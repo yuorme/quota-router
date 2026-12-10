@@ -1,3 +1,4 @@
+import errno
 import json
 import shutil
 from datetime import UTC, datetime, timedelta
@@ -383,3 +384,31 @@ def test_state_files_are_private(capsys, paths):
     for path in (paths.jobs, paths.free_resets, *paths.jobs.parent.glob("*.lock")):
         assert path.stat().st_mode & 0o777 == 0o600, path
     assert len(list(paths.jobs.parent.glob("*.lock"))) == 2
+
+
+def test_failed_job_append_exits_2(capsys, paths, monkeypatch):
+    def write(fd, data):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("quota_router.jobs.os.write", write)
+    code, out = run(capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r"], paths)
+    assert code == 2 and "append failed (ENOSPC); the log is unchanged" in out.err
+    assert paths.jobs.read_bytes() == b""
+
+
+def test_group_check_ignores_excluded_candidates(capsys, paths, tmp_path):
+    # An excluded candidate can't run, so its missing group is not a config error.
+    (tmp_path / ".quota-router.toml").write_text(
+        "[roles.c]\nexclude_authors = true\nallow_wait = true\ncandidates = [\n"
+        '  { provider = "gemini", model = "author", effort = "high" },\n'
+        '  { provider = "gemini", model = "neon", effort = "high", group = "Gemini Models" },\n]\n'
+    )
+    code, doc = plan_json_noconfig(capsys, ["--role", "c", "--exclude", "author"], paths)
+    assert code == 4 and [c["decision"] for c in doc["considered"]] == ["excluded", "wait"]
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 2 and "roles.c.candidates[0].group is required" in out.err
+
+
+def plan_json_noconfig(capsys, argv, paths):
+    code, out = run(capsys, ["plan", "--json", *argv], paths)
+    return code, json.loads(out.out)

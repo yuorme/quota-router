@@ -108,9 +108,12 @@ def _project(path: Path | None) -> Project:
     return load_project(path)
 
 
-def _check_groups(project: Project, role: Role, reports: dict[str, ProviderReport]) -> None:
-    """A candidate of a provider whose reading names several pools must name its pool (a config error)."""
+def _check_groups(project: Project, role: Role, reports: dict[str, ProviderReport], skip: set[str]) -> None:
+    """A candidate of a provider whose reading names several pools must name its pool (a config error).
+    Excluded candidates are not checked: they can't run either way."""
     for i, c in enumerate(role.candidates):
+        if c.model.casefold() in skip:
+            continue
         report = reports.get(c.provider)
         groups = report_groups(report) if report is not None else []
         if c.group is None and len(groups) > 1:
@@ -137,8 +140,8 @@ def _plan_role(
     if role is None:
         known = ", ".join(sorted(project.roles)) or "none"
         raise UsageError(f"no role {role_name!r} in {project.path} (roles: {known})")
+    skip = {m.casefold() for m in exclude} if role.exclude_authors else set()
     if reports is None:
-        skip = {m.casefold() for m in exclude} if role.exclude_authors else set()
         wanted = sorted({c.provider for c in role.candidates if c.model.casefold() not in skip})
         if wanted:
             collected, now = collect_at(cfg, now, wanted, sensors, clock=None if now else _clock)
@@ -147,7 +150,7 @@ def _plan_role(
             reports = {}
     now = now or clock()
     if check_groups:
-        _check_groups(project, role, reports)
+        _check_groups(project, role, reports, skip)
     free = load_free_resets(paths.free_resets)
     running = running_counts(read_jobs(paths.jobs), now)  # after collection: jobs may start meanwhile
     return plan(role, reports, cfg.providers, free, running, now, exclude), now

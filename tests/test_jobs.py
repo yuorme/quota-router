@@ -1,5 +1,7 @@
+import errno
 import json
 import multiprocessing
+import os
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -226,3 +228,47 @@ def test_log_lines_are_compact_json(tmp_path):
     log_start(path, report=report(1), model="m", role="r", now=NOW, job_id="j1")
     (line,) = path.read_text().splitlines()
     assert json.loads(line)["event"] == "start"
+
+
+def _short_then_fail(real_write, fail_errno):
+    calls = []
+
+    def write(fd, data):
+        calls.append(len(data))
+        if len(calls) == 1:
+            return real_write(fd, bytes(data[:40]))  # a short write: only part of the record lands
+        raise OSError(fail_errno, os.strerror(fail_errno))
+
+    return write
+
+
+@pytest.mark.parametrize("fail_errno", [errno.EFBIG, errno.ENOSPC])
+def test_failed_append_is_rolled_back(tmp_path, monkeypatch, fail_errno):
+    # Verdict 3 #5: a partial record must not stay in the log and make every later read fail.
+    path = tmp_path / "jobs.jsonl"
+    log_start(path, report=report(1), model="m", role="r", now=NOW, job_id="j1")
+    before = path.read_bytes()
+    monkeypatch.setattr("quota_router.jobs.os.write", _short_then_fail(os.write, fail_errno))
+    with pytest.raises(
+        JobLogError, match=f"append failed \\({errno.errorcode[fail_errno]}\\); the log is unchanged"
+    ):
+        log_end(path, "j1", report=report(2), now=NOW, tokens=None)
+    assert path.read_bytes() == before
+    monkeypatch.undo()
+    log_end(path, "j1", report=report(2), now=NOW, tokens=None)
+    (job,) = read_jobs(path)
+    assert job.ended_at == NOW
+
+
+def test_failed_fsync_is_rolled_back(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.jsonl"
+    log_start(path, report=report(1), model="m", role="r", now=NOW, job_id="j1")
+    before = path.read_bytes()
+
+    def fsync(fd):
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr("quota_router.jobs.os.fsync", fsync)
+    with pytest.raises(JobLogError, match=r"append failed \(EIO\)"):
+        log_start(path, report=report(1), model="m", role="r", now=NOW, job_id="j2")
+    assert path.read_bytes() == before
