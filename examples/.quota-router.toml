@@ -1,0 +1,57 @@
+# Example project config: put `.quota-router.toml` at the root of a repository.
+# `quota-router plan --role NAME` picks one candidate of the role (or says when to wait) from live quota.
+#
+# Modeled on a repository whose AGENTS.md assigns work like this:
+#   coder           Codex Sol (xhigh) or Astra (high); Claude Code as the fallback
+#   data-collector  Codex Sol (xhigh); Claude Sonnet as the fallback
+#   reviewer        Claude Opus (high), then Codex Sol, then Codex Astra (high); never a model that wrote the branch
+#   planner         Claude Haiku, Sonnet as the fallback
+# Candidates are listed in preference order: it breaks urgency ties and orders providers without a weekly window.
+# Role names are free-form. Model names are passed through as given (`codex -m`, `claude --model`, ...).
+
+[roles.coder]
+description = "Code: engine, rules, schema, scripts, tests, UI"
+allow_wait = true
+candidates = [
+  { provider = "codex", model = "gpt-6.2-sol", effort = "xhigh" },
+  { provider = "codex", model = "gpt-6.2-astra", effort = "high" },
+  # `group` limits Gemini to its own model pool; agy's "Claude and GPT models" pool doesn't block it.
+  { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
+  { provider = "claude", model = "opus", effort = "high" },
+]
+
+[roles.coder-engine]
+description = "Engine rules and refactors (Strong coder first)"
+allow_wait = true
+candidates = [
+  { provider = "codex", model = "gpt-6.2-astra", effort = "high" },
+  { provider = "codex", model = "gpt-6.2-sol", effort = "xhigh" },
+  { provider = "claude", model = "opus", effort = "high" },
+]
+
+[roles.data-collector]
+description = "A year's or a program's figures"
+allow_wait = true
+candidates = [
+  { provider = "codex", model = "gpt-6.2-sol", effort = "xhigh" },
+  { provider = "claude", model = "sonnet", effort = "high" },
+]
+
+[roles.reviewer]
+description = "Adversarial review of a finished branch"
+# `plan --role reviewer --exclude gpt-6.2-sol` drops the branch's authors.
+exclude_authors = true
+allow_wait = true
+candidates = [
+  { provider = "claude", model = "opus", effort = "high" },
+  { provider = "codex", model = "gpt-6.2-sol", effort = "high" },
+  { provider = "codex", model = "gpt-6.2-astra", effort = "high" },
+  { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
+]
+
+[roles.planner]
+description = "Batch planning; if it can't start now, the orchestrator plans itself (hold, not wait)"
+candidates = [
+  { provider = "claude", model = "haiku", effort = "low" },
+  { provider = "claude", model = "sonnet", effort = "low" },
+]

@@ -12,6 +12,8 @@ timeout_seconds = 20
 [gemini]
 binary = "agy"
 timeout_seconds = 20
+
+[providers.<name>]             # planning limits per provider; see policy.py
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ import shutil
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .policy import PolicyError, ProviderPolicy, parse_providers
 
 DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml")
 
@@ -37,6 +41,7 @@ class Config:
     codex_timeout_seconds: float = 20.0
     gemini_binary: str = "agy"
     gemini_timeout_seconds: float = 20.0
+    providers: dict[str, ProviderPolicy] = field(default_factory=dict)
 
 
 # Where the vendors' installers put their binaries when they are not on PATH.
@@ -73,7 +78,7 @@ def _text(value: object, key: str) -> str:
 def parse_config(data: dict) -> Config:
     """Build a Config from parsed TOML. Unknown keys are rejected so typos don't silently fall back."""
     allowed = {
-        "": {"max_age_seconds", "claude", "codex", "gemini"},
+        "": {"max_age_seconds", "claude", "codex", "gemini", "providers"},
         "claude": {"rate_limits_file"},
         "codex": {"binary", "timeout_seconds"},
         "gemini": {"binary", "timeout_seconds"},
@@ -104,6 +109,11 @@ def parse_config(data: dict) -> Config:
         if "timeout_seconds" in sections[name]:
             key = f"{name}.timeout_seconds"
             kwargs[f"{name}_timeout_seconds"] = _positive(sections[name]["timeout_seconds"], key)
+    if "providers" in data:
+        try:
+            kwargs["providers"] = parse_providers(data["providers"])
+        except PolicyError as e:
+            raise ConfigError(str(e)) from e
     return Config(**{**cfg.__dict__, **kwargs})
 
 
