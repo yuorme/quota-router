@@ -29,6 +29,17 @@ CLAUDE_STALE_FIX = (
     "updates, run your status line command by hand with a sample input and check that it writes the file; "
     "rate_limits are only sent for Claude.ai subscription logins."
 )
+PROBE_HINT = (
+    " If your sessions run where the status line never executes (desktop app, SDK harnesses), enable the "
+    "probe instead: add `[claude]` `probe = true` to ~/.config/quota-router/config.toml. Each probe is a "
+    "one-turn Haiku request that spends a little Claude quota; readings are cached for "
+    "probe_min_interval_seconds (default 900)."
+)
+CLAUDE_BIN_FIX = "Install Claude Code, or set [claude] binary in the config file (the probe runs `claude -p`)."
+CLAUDE_PROBE_FIX = (
+    "Run `quota-router status --refresh --provider claude` to see the probe error. Check that `claude -p hi` "
+    "works and that you are signed in with a Claude.ai subscription."
+)
 CODEX_BIN_FIX = "Install the Codex CLI, or set [codex] binary in ~/.config/quota-router/config.toml."
 CODEX_READ_FIX = (
     "Run `codex login` (ChatGPT sign-in). If you use an API key or a custom provider, Codex has no plan "
@@ -59,11 +70,20 @@ def run_doctor(
 
     if "claude" in wanted:
         path = cfg.claude_rate_limits_file
-        if path.is_file():
+        if cfg.claude_probe:
+            binary = resolve(cfg.claude_binary)
+            if binary is None:
+                checks.append(Check("claude", "binary", False, f"{cfg.claude_binary!r} not found", CLAUDE_BIN_FIX))
+            else:
+                checks.append(Check("claude", "binary", True, binary))
+            state = "present" if path.is_file() else "absent"
+            checks.append(Check("claude", "rate-limits file", True, f"{path} {state} (optional with the probe)"))
+            data_check("claude", "rate limits (file or probe)", CLAUDE_PROBE_FIX)
+        elif path.is_file():
             checks.append(Check("claude", "rate-limits file", True, str(path)))
-            data_check("claude", "rate-limits data", CLAUDE_FIX, CLAUDE_STALE_FIX)
+            data_check("claude", "rate-limits data", CLAUDE_FIX + PROBE_HINT, CLAUDE_STALE_FIX + PROBE_HINT)
         else:
-            checks.append(Check("claude", "rate-limits file", False, f"{path} not found", CLAUDE_FIX))
+            checks.append(Check("claude", "rate-limits file", False, f"{path} not found", CLAUDE_FIX + PROBE_HINT))
 
     for provider, binary, label, bin_fix, read_fix in (
         ("codex", cfg.codex_binary, "app-server rate limits", CODEX_BIN_FIX, CODEX_READ_FIX),

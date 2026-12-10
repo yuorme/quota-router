@@ -37,7 +37,7 @@ python3 -m venv .venv
 
 | Provider | Source | Needs |
 | --- | --- | --- |
-| `claude` | `rate_limits` from Claude Code's status line input, saved to `~/.claude/rate-limits.json` | the snippet below, `jq` |
+| `claude` | `rate_limits` from Claude Code's status line input, saved to `~/.claude/rate-limits.json`; optionally a headless probe | the snippet below and `jq`, or the probe |
 | `codex` | `codex app-server`, JSON-RPC method `account/rateLimits/read` | Codex CLI signed in with ChatGPT |
 | `gemini` | `agy usage --json` | Antigravity CLI (`agy`) signed in |
 
@@ -64,6 +64,28 @@ printf '%s' "$input" | bash /path/to/claude-statusline-snippet.sh >/dev/null
 The file only changes after a Claude Code API reply, so it goes `stale` while no session is active. The snippet
 merges windows, drops windows whose reset has passed, and skips writes from idle sessions that repeat older
 numbers (see the comments in the script).
+
+#### Probe (opt-in)
+
+Claude Code front ends that never run the status line command (the desktop app, SDK harnesses) leave the file
+stale. For those, enable the probe in the config file:
+
+```toml
+[claude]
+probe = true
+```
+
+The probe runs Claude Code itself, as a one-turn request with no tools:
+`claude -p --model haiku --output-format stream-json --verbose --max-turns 1 --tools "" ... -- hi`. It then
+reads the `rate_limit_event` from the output: `unifiedWindows.<five_hour|seven_day>` with `utilization` (0–1)
+and `resetsAt`. The overage fields (`status`, `overageStatus`, `overageEnabled`, `isUsingOverage`,
+`overageDisabledReason`) are reported under `details` as given. **Each probe spends a little Claude quota**
+(one short Haiku turn), so the reading is cached in `$XDG_STATE_HOME/quota-router/claude-probe.json` (default
+`~/.local/state/...`). The cache is reused while it is newer than `probe_min_interval_seconds` (default 900).
+
+The probe runs only when the status line file isn't `ok`, or when you pass `quota-router status --refresh`.
+`claude` takes the freshest `ok` reading of the file and the probe. If neither is `ok`, it reports `stale` or
+`unknown` with both reasons.
 
 The sensor never calls an Anthropic endpoint and never reads Claude.ai credentials: Anthropic's terms forbid
 third-party tools from using or intermediating those credentials, so the status line is the supported route.
@@ -103,6 +125,12 @@ max_age_seconds = 900            # older vendor data is stale
 
 [claude]
 rate_limits_file = "~/.claude/rate-limits.json"
+probe = false                    # opt-in headless probe (spends a little quota per run)
+probe_model = "haiku"
+probe_min_interval_seconds = 900 # reuse the cached probe reading while newer than this
+binary = "claude"                # used by the probe
+timeout_seconds = 60             # probe timeout
+probe_state_file = "~/.local/state/quota-router/claude-probe.json"
 
 [codex]
 binary = "codex"                 # name on PATH, or an absolute path
@@ -118,8 +146,10 @@ Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` an
 ## `quota-router status`
 
 ```
-quota-router status [--json] [--provider claude|codex|gemini ...]
+quota-router status [--json] [--refresh] [--provider claude|codex|gemini ...]
 ```
+
+`--refresh` runs a fresh Claude probe even when the cache or the status line file is recent (probe enabled only).
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal or
 change of meaning bumps it.
@@ -169,6 +199,7 @@ change of meaning bumps it.
 | `windows[].used_percent` | 0–100, as reported |
 | `windows[].resets_at` | UTC ISO 8601, or `null` when the vendor reports none |
 | `credits` | Codex pay-as-you-go credits as reported, or `null` |
+| `details` (Claude probe) | `rate_limit_status`, `overage_status`, `overage_enabled`, `is_using_overage`, `overage_disabled_reason` |
 | `details` | other vendor flags, typed as reported (`null` when the vendor omitted them) |
 
 ## `quota-router doctor`

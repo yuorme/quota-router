@@ -38,6 +38,9 @@ def _build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="print each provider's usage windows")
     status.add_argument("--json", action="store_true", help="emit the JSON document (schema_version 1)")
     status.add_argument("--provider", action="append", choices=PROVIDERS, help="only this provider (repeatable)")
+    status.add_argument(
+        "--refresh", action="store_true", help="run a fresh Claude probe (when [claude] probe is enabled)"
+    )
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
     return parser
@@ -106,7 +109,7 @@ def main(
     now = now or datetime.now(UTC)
 
     if args.command == "status":
-        reports = collect(cfg, now, args.provider, sensors)
+        reports = collect(cfg, now, args.provider, sensors, refresh=args.refresh)
         if args.json:
             print(json.dumps(status_document(reports, now), indent=2))
         else:
