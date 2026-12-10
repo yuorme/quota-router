@@ -106,16 +106,17 @@ def main(
     except ConfigError as e:
         print(f"quota-router: config error: {e}", file=sys.stderr)
         return EXIT_USAGE
-    now = now or datetime.now(UTC)
-
     if args.command == "status":
+        # With no pinned `now`, collect reads the real clock before and after each sensor.
         reports = collect(cfg, now, args.provider, sensors, refresh=args.refresh)
+        now = now or datetime.now(UTC)
         if args.json:
             print(json.dumps(status_document(reports, now), indent=2))
         else:
             print(format_table(reports, now))
         return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
 
+    now = now or datetime.now(UTC)
     kwargs = {"resolve": resolve} if resolve else {}
     checks = run_doctor(cfg, now, args.provider, sensors, **kwargs)
     print(format_checks(checks))

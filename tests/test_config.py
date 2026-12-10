@@ -38,6 +38,9 @@ def test_full_config(tmp_path):
         ({"codex": "x"}, "must be a table"),
         ({"gemini": {"timeout_seconds": 0}}, "positive"),
         ({"max_age_seconds": True}, "positive"),
+        ({"max_age_seconds": float("nan")}, "finite positive"),  # B7
+        ({"codex": {"timeout_seconds": float("inf")}}, "finite positive"),  # B7
+        ({"max_age_seconds": 10**400}, "finite positive"),
         ({"claude": {"rate_limits_file": ""}}, "non-empty"),
     ],
 )

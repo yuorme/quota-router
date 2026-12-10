@@ -22,6 +22,7 @@ timeout_seconds = 20
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 import tomllib
@@ -78,9 +79,14 @@ def resolve_binary(name: str) -> str | None:
 
 
 def _positive(value: object, key: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
-        raise ConfigError(f"{key} must be a positive number, got {value!r}")
-    return float(value)
+    """A finite, positive number (NaN, infinity and huge integers are rejected)."""
+    try:
+        number = float(value) if isinstance(value, int | float) and not isinstance(value, bool) else math.nan
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number) or number <= 0:
+        raise ConfigError(f"{key} must be a finite positive number, got {value!r}")
+    return number
 
 
 def _text(value: object, key: str) -> str:

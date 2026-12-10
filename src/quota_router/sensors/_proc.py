@@ -1,7 +1,7 @@
-"""Subprocess edge. The only module (with the Claude file read) that touches the outside world.
+"""I/O edge: subprocesses and file reads. Nothing else in the package touches the outside world.
 
-Both runners always enforce a timeout and never raise: failures come back as RunResult.error so sensors can
-turn them into an `unknown` report.
+Runners always enforce a timeout and never raise: failures come back as RunResult.error. Every child runs in its
+own process group, and the whole group is killed when the runner returns, so no descendant outlives a read.
 """
 
 from __future__ import annotations
@@ -10,11 +10,15 @@ import contextlib
 import os
 import queue
 import signal
+import stat
 import subprocess
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+
+MAX_FILE_BYTES = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -23,18 +27,36 @@ class RunResult:
     stdout: bytes
     stderr: bytes
     error: str | None = None  # set when the command could not start, timed out, or failed to answer
+    # run_until only: we closed the server after its reply and had to kill it (a deliberate stop, not a failure)
+    stopped_after_reply: bool = False
 
 
 Runner = Callable[..., RunResult]
 
 
+def _kill_group(proc: subprocess.Popen) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+def read_regular_file(path: Path, limit: int = MAX_FILE_BYTES) -> bytes:
+    """Read a regular file of at most `limit` bytes without blocking (a FIFO or device raises OSError)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        data = os.read(fd, limit + 1)
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise OSError(f"{path} is larger than {limit} bytes")
+    return data
+
+
 def run_command(
     argv: list[str], timeout: float, *, cwd: str | None = None, env: dict[str, str] | None = None
 ) -> RunResult:
-    """Run a command to completion with stdin closed, in its own process group.
-
-    On timeout the whole group is killed, so children the command started can't keep the pipes open.
-    """
+    """Run a command to completion with stdin closed, in its own process group."""
     try:
         proc = subprocess.Popen(
             argv,
@@ -46,17 +68,17 @@ def run_command(
             start_new_session=True,
         )
     except OSError as e:
-        return RunResult(None, b"", b"", error=f"could not run {argv[0]}: {e}")
+        return RunResult(None, b"", b"", error=f"could not run {Path(argv[0]).name}: {e.strerror}")
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        _kill_group(proc)
         try:
             stdout, stderr = proc.communicate(timeout=2)
         except subprocess.TimeoutExpired:
             stdout, stderr = b"", b""
         return RunResult(None, stdout or b"", stderr or b"", error=f"timed out after {timeout:g}s")
+    _kill_group(proc)  # descendants that outlived the command
     return RunResult(proc.returncode, stdout, stderr)
 
 
@@ -66,7 +88,8 @@ def run_until(
     """Start a stdio server, send lines, read stdout lines until `done(line)` is true, then shut it down.
 
     Used for JSON-RPC servers (codex app-server) that exit on stdin EOF before answering, so stdin must stay
-    open until the reply arrives.
+    open until the reply arrives. After the reply, stdin is closed; a server that then exits on its own reports
+    its exit code, and one that has to be killed after a grace period has `stopped_after_reply` set.
     """
     try:
         proc = subprocess.Popen(
@@ -74,19 +97,19 @@ def run_until(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            start_new_session=True,
         )
     except OSError as e:
-        return RunResult(None, b"", b"", error=f"could not run {argv[0]}: {e}")
+        return RunResult(None, b"", b"", error=f"could not run {Path(argv[0]).name}: {e.strerror}")
 
     lines: queue.Queue[bytes | None] = queue.Queue()
+    err_chunks: list[bytes] = []
 
     def pump() -> None:
         assert proc.stdout is not None
         for line in proc.stdout:
             lines.put(line)
         lines.put(None)
-
-    err_chunks: list[bytes] = []
 
     def pump_stderr() -> None:
         assert proc.stderr is not None
@@ -97,6 +120,8 @@ def run_until(
     err_thread.start()
     out: list[bytes] = []
     error = None
+    replied = False
+    stopped = False
     try:
         assert proc.stdin is not None
         for line in stdin_lines:
@@ -117,20 +142,23 @@ def run_until(
                 break
             out.append(line)
             if done(line):
+                replied = True
                 break
     except OSError as e:
-        error = f"pipe to {argv[0]} failed: {e}"
+        error = f"pipe to {Path(argv[0]).name} failed: {e.strerror}"
     finally:
-        try:
+        with contextlib.suppress(OSError):
             if proc.stdin is not None:
                 proc.stdin.close()
-        except OSError:
-            pass
         try:
             # Servers exit on stdin EOF; one that already failed to answer gets little grace.
-            proc.wait(timeout=2 if error is None else 0.2)
+            proc.wait(timeout=2 if replied else 0.2)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            stopped = replied
+        _kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=2)
     err_thread.join(timeout=1)  # a grandchild holding stderr open must not hang us
-    return RunResult(proc.returncode, b"".join(out), b"".join(err_chunks), error=error)
+    return RunResult(
+        proc.returncode, b"".join(out), b"".join(err_chunks), error=error, stopped_after_reply=stopped
+    )

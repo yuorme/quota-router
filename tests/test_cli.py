@@ -112,7 +112,7 @@ def test_config_error_exits_2(capsys, tmp_path):
     bad.write_text("max_age_seconds = -1\n")
     code, out = run(capsys, ["--config", str(bad), "status"], ALL_OK)
     assert code == 2
-    assert "max_age_seconds must be a positive number" in out.err
+    assert "max_age_seconds must be a finite positive number" in out.err
 
 
 def test_doctor_passes_when_everything_is_ok(capsys, tmp_path):
@@ -194,3 +194,23 @@ def test_doctor_with_probe_enabled(capsys, tmp_path):
     assert code == 1
     assert "[FAIL] claude: binary: 'claude' not found" in out.out
     assert "status --refresh" in out.out
+
+
+def test_freshness_is_rechecked_after_the_sensor_returns():  # B7
+    from datetime import timedelta
+
+    from quota_router.config import Config
+    from quota_router.sensors import collect
+
+    times = iter([NOW, NOW + timedelta(days=3)])  # before and after a slow subprocess
+    (report,) = collect(Config(), providers=["codex"], sensors={"codex": codex_ok}, clock=lambda: next(times))
+    assert report.status is Status.STALE and "codex/weekly reset at" in report.reason
+
+
+def test_a_crashing_sensor_becomes_unknown(capsys):  # B8
+    def boom(cfg, now):
+        raise OverflowError("huge")
+
+    code, out = run(capsys, ["status", "--json", "--provider", "gemini"], {**ALL_OK, "gemini": boom})
+    assert code == 3
+    assert json.loads(out.out)["providers"][0]["reason"] == "sensor failed (OverflowError)"

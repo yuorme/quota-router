@@ -17,13 +17,16 @@ import json
 from datetime import datetime
 
 from .. import __version__
-from ..model import Credits, ProviderReport, Status, Window, apply_freshness, unknown
+from ..model import Credits, ProviderReport, Status, Window, finalize, unknown
 from ._proc import RunResult, run_until
 from ._validate import (
     ParseError,
     boolean,
+    decimal_string,
     epoch_seconds,
+    fail_closed,
     integer,
+    non_negative_int,
     obj,
     optional,
     percent,
@@ -53,19 +56,6 @@ def request_lines() -> list[bytes]:
     return [json.dumps(m).encode() for m in msgs]
 
 
-def _messages(stdout: bytes) -> dict[int, dict]:
-    """Index JSON-RPC replies by id. Notifications and unparseable lines are skipped."""
-    replies: dict[int, dict] = {}
-    for line in stdout.splitlines():
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(msg, dict) and isinstance(msg.get("id"), int) and not isinstance(msg["id"], bool):
-            replies[msg["id"]] = msg
-    return replies
-
-
 def is_read_reply(line: bytes) -> bool:
     try:
         msg = json.loads(line)
@@ -78,7 +68,7 @@ def _window(value: object, path: str, group: str, observed_at: datetime) -> Wind
     w = obj(value, path)
     minutes = optional(w, "windowDurationMins", path, integer)
     if minutes is not None and minutes <= 0:
-        raise ParseError(f"{path}.windowDurationMins: {minutes} is not positive")
+        raise ParseError(f"{path}.windowDurationMins: not positive")
     return Window(
         name=NAMES_BY_MINUTES.get(minutes, f"{minutes}m" if minutes else path.rsplit(".", 1)[-1]),
         used_percent=percent(req(w, "usedPercent", path), f"{path}.usedPercent"),
@@ -90,9 +80,11 @@ def _window(value: object, path: str, group: str, observed_at: datetime) -> Wind
     )
 
 
-def _snapshot(value: object, path: str, default_group: str, observed_at: datetime):
+def _snapshot(value: object, path: str, group: str, observed_at: datetime):
     snap = obj(value, path)
-    group = optional(snap, "limitId", path, string) or default_group
+    limit_id = optional(snap, "limitId", path, string)
+    if limit_id is not None and limit_id != group:
+        raise ParseError(f"{path}.limitId: does not match its bucket key")
     windows = [
         _window(snap[slot], f"{path}.{slot}", group, observed_at)
         for slot in ("primary", "secondary")
@@ -104,41 +96,57 @@ def _snapshot(value: object, path: str, default_group: str, observed_at: datetim
         credits = Credits(
             has_credits=boolean(req(c, "hasCredits", f"{path}.credits"), f"{path}.credits.hasCredits"),
             unlimited=boolean(req(c, "unlimited", f"{path}.credits"), f"{path}.credits.unlimited"),
-            balance=optional(c, "balance", f"{path}.credits", string),
+            balance=optional(c, "balance", f"{path}.credits", decimal_string),
         )
     flags = {
         "plan_type": optional(snap, "planType", path, string),
         "rate_limit_reached_type": optional(snap, "rateLimitReachedType", path, string),
         "spend_control_reached": optional(snap, "spendControlReached", path, boolean),
     }
-    return group, windows, credits, flags
+    return windows, credits, flags
 
 
+@fail_closed(PROVIDER, SOURCE)
 def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: float) -> ProviderReport:
-    """Normalize the `result` of an account/rateLimits/read reply."""
-    try:
-        res = obj(result, "result")
-        _, windows, credits, flags = _snapshot(req(res, "rateLimits", "result"), "result.rateLimits", "codex", now)
-        by_id = res.get("rateLimitsByLimitId")
-        if by_id is not None:
-            # The multi-bucket view supersedes the single-bucket mirror when present.
-            windows = []
-            for limit_id, snap in sorted(obj(by_id, "result.rateLimitsByLimitId").items()):
-                _, ws, _, _ = _snapshot(snap, f"result.rateLimitsByLimitId.{limit_id}", limit_id, now)
-                windows.extend(ws)
-        details: dict[str, str | int | bool | None] = dict(flags)
-        details["ordinary_usage_allowed"] = optional(res, "ordinaryUsageAllowed", "result", boolean)
-        resets = res.get("rateLimitResetCredits")
-        details["reset_credits_available"] = (
-            None
-            if resets is None
-            else integer(
-                req(obj(resets, "result.rateLimitResetCredits"), "availableCount", "result"),
-                "result.rateLimitResetCredits.availableCount",
-            )
+    """Normalize the `result` of an account/rateLimits/read reply.
+
+    With `rateLimitsByLimitId`, every bucket keeps its own identity (window group = limit id) and the legacy
+    `rateLimits` mirror must equal the bucket it names; credits and top-level flags come from that bucket.
+    Other buckets' limit flags are reported as `<limit id>.<flag>` details. Any contradiction is unknown.
+    """
+    res = obj(result, "result")
+    mirror = obj(req(res, "rateLimits", "result"), "result.rateLimits")
+    selected = optional(mirror, "limitId", "result.rateLimits", string) or "codex"
+    by_id = res.get("rateLimitsByLimitId")
+    extra: dict[str, str | int | bool | None] = {}
+    if by_id is None:
+        windows, credits, flags = _snapshot(mirror, "result.rateLimits", selected, now)
+    else:
+        buckets = obj(by_id, "result.rateLimitsByLimitId")
+        if buckets.get(selected) != mirror:
+            raise ParseError("result.rateLimits: does not match its rateLimitsByLimitId bucket")
+        windows = []
+        for limit_id, snap in sorted(buckets.items()):
+            ws, c, f = _snapshot(snap, f"result.rateLimitsByLimitId.{limit_id}", limit_id, now)
+            windows.extend(ws)
+            if limit_id == selected:
+                credits, flags = c, f
+            else:
+                for key in ("rate_limit_reached_type", "spend_control_reached"):
+                    if f[key] is not None:
+                        extra[f"{limit_id}.{key}"] = f[key]
+    details: dict[str, str | int | bool | None] = dict(flags)
+    details["ordinary_usage_allowed"] = optional(res, "ordinaryUsageAllowed", "result", boolean)
+    resets = res.get("rateLimitResetCredits")
+    details["reset_credits_available"] = (
+        None
+        if resets is None
+        else non_negative_int(
+            req(obj(resets, "result.rateLimitResetCredits"), "availableCount", "result.rateLimitResetCredits"),
+            "result.rateLimitResetCredits.availableCount",
         )
-    except ParseError as e:
-        return unknown(PROVIDER, SOURCE, str(e))
+    )
+    details.update(extra)
     if not windows and credits is None:
         return unknown(PROVIDER, SOURCE, "reply has no rate-limit windows and no credits")
     report = ProviderReport(
@@ -150,42 +158,47 @@ def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: 
         credits=credits,
         details=details,
     )
-    return apply_freshness(report, now, max_age_seconds)
+    return finalize(report, now, max_age_seconds)
 
 
+HINT = "run `codex login status` to check the sign-in"
+
+
+@fail_closed(PROVIDER, SOURCE)
 def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> ProviderReport:
-    """Turn a finished app-server exchange into a report."""
-    replies = _messages(run.stdout)
-    if run.error and READ_ID not in replies:
-        return unknown(PROVIDER, SOURCE, f"codex app-server: {run.error}{_stderr_hint(run)}")
-    if INIT_ID not in replies:
-        return unknown(PROVIDER, SOURCE, f"no reply to initialize{_stderr_hint(run)}")
-    if "error" in replies[INIT_ID]:
-        return unknown(PROVIDER, SOURCE, f"initialize failed: {_error_text(replies[INIT_ID])}")
-    reply = replies.get(READ_ID)
-    if reply is None:
-        return unknown(PROVIDER, SOURCE, f"no reply to account/rateLimits/read{_stderr_hint(run)}")
-    if "error" in reply:
-        return unknown(PROVIDER, SOURCE, f"account/rateLimits/read failed: {_error_text(reply)}")
-    if "result" not in reply:
-        return unknown(PROVIDER, SOURCE, "account/rateLimits/read reply has no result")
-    return parse_rate_limits_result(reply["result"], now=now, max_age_seconds=max_age_seconds)
-
-
-def _error_text(reply: dict) -> str:
-    err = reply.get("error")
-    if not isinstance(err, dict):
-        return repr(err)
-    text = f"{err.get('message')!s} (code {err.get('code')!s})"
-    data = err.get("data")
-    if isinstance(data, dict) and data.get("reason"):
-        text += f", reason {data['reason']}"
-    return text
-
-
-def _stderr_hint(run: RunResult) -> str:
-    tail = run.stderr.decode("utf-8", "replace").strip().splitlines()[-1:]
-    return f"; stderr: {tail[0][:200]}" if tail else ""
+    """Turn an app-server exchange into a report. Only a complete, clean exchange counts:
+    no runner error, a clean exit (or our deliberate stop after the reply), every line JSON, unique reply ids,
+    a successful initialize and a successful read. Reasons carry codes only, never vendor text.
+    """
+    if run.error:
+        return unknown(PROVIDER, SOURCE, f"codex app-server {run.error}; {HINT}")
+    if run.returncode != 0 and not run.stopped_after_reply:
+        return unknown(PROVIDER, SOURCE, f"codex app-server exited {run.returncode}; {HINT}")
+    replies: dict[int, dict] = {}
+    for line in run.stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            msg = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            return unknown(PROVIDER, SOURCE, "codex app-server printed a line that is not JSON")
+        if not isinstance(msg, dict):
+            return unknown(PROVIDER, SOURCE, "codex app-server printed a JSON value that is not an object")
+        if "id" in msg:
+            if msg["id"] in replies:
+                return unknown(PROVIDER, SOURCE, "codex app-server sent two replies with the same id")
+            replies[msg["id"]] = msg
+    for rid, name in ((INIT_ID, "initialize"), (READ_ID, "account/rateLimits/read")):
+        reply = replies.get(rid)
+        if reply is None:
+            return unknown(PROVIDER, SOURCE, f"no reply to {name}; {HINT}")
+        if "error" in reply:
+            code = reply["error"].get("code") if isinstance(reply["error"], dict) else None
+            code_text = str(code) if isinstance(code, int) and not isinstance(code, bool) else "unknown"
+            return unknown(PROVIDER, SOURCE, f"{name} failed with JSON-RPC error code {code_text}; {HINT}")
+        if not isinstance(reply.get("result"), dict):
+            return unknown(PROVIDER, SOURCE, f"{name} reply has no result object")
+    return parse_rate_limits_result(replies[READ_ID]["result"], now=now, max_age_seconds=max_age_seconds)
 
 
 def read(binary: str | None, *, timeout: float, now: datetime, max_age_seconds: float) -> ProviderReport:
