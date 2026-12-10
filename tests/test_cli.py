@@ -148,3 +148,49 @@ def test_doctor_stale_claude_gets_refresh_advice(capsys, tmp_path):
     code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "claude"], {"claude": claude_stale})
     assert code == 1
     assert "stale: old" in out.out and "only updates after an API reply" in out.out
+
+
+def test_refresh_sets_probe_force(capsys):
+    seen = []
+
+    def spy(cfg, now):
+        seen.append(cfg.claude_probe_force)
+        return gemini_ok(cfg, now)
+
+    run(capsys, ["status", "--provider", "claude"], {**ALL_OK, "claude": spy})
+    run(capsys, ["status", "--refresh", "--provider", "claude"], {**ALL_OK, "claude": spy})
+    assert seen == [False, True]
+
+
+def test_doctor_stale_file_suggests_probe(capsys, tmp_path):
+    rl = tmp_path / "rl.json"
+    rl.write_text("{}")
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'[claude]\nrate_limits_file = "{rl}"\n')
+    code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "claude"], {"claude": claude_stale})
+    assert code == 1
+    assert "probe = true" in out.out
+
+
+def test_doctor_with_probe_enabled(capsys, tmp_path):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'[claude]\nrate_limits_file = "{tmp_path / "absent.json"}"\nprobe = true\n')
+    code, out = run(
+        capsys,
+        ["--config", str(cfg), "doctor", "--provider", "claude"],
+        {"claude": gemini_ok},
+        resolve=lambda name: f"/bin/{name}",
+    )
+    assert code == 0, out.out
+    assert "[PASS] claude: binary: /bin/claude" in out.out
+    assert "absent (optional with the probe)" in out.out
+    assert "[PASS] claude: rate limits (file or probe)" in out.out
+    code, out = run(
+        capsys,
+        ["--config", str(cfg), "doctor", "--provider", "claude"],
+        {"claude": claude_unknown},
+        resolve=lambda n: None,
+    )
+    assert code == 1
+    assert "[FAIL] claude: binary: 'claude' not found" in out.out
+    assert "status --refresh" in out.out

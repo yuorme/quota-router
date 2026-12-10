@@ -6,7 +6,10 @@ turn them into an `unknown` report.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import queue
+import signal
 import subprocess
 import threading
 import time
@@ -25,15 +28,36 @@ class RunResult:
 Runner = Callable[..., RunResult]
 
 
-def run_command(argv: list[str], timeout: float) -> RunResult:
-    """Run a command to completion with stdin closed."""
+def run_command(
+    argv: list[str], timeout: float, *, cwd: str | None = None, env: dict[str, str] | None = None
+) -> RunResult:
+    """Run a command to completion with stdin closed, in its own process group.
+
+    On timeout the whole group is killed, so children the command started can't keep the pipes open.
+    """
     try:
-        proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        return RunResult(None, e.stdout or b"", e.stderr or b"", error=f"timed out after {timeout:g}s")
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+        )
     except OSError as e:
         return RunResult(None, b"", b"", error=f"could not run {argv[0]}: {e}")
-    return RunResult(proc.returncode, proc.stdout, proc.stderr)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        try:
+            stdout, stderr = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = b"", b""
+        return RunResult(None, stdout or b"", stderr or b"", error=f"timed out after {timeout:g}s")
+    return RunResult(proc.returncode, stdout, stderr)
 
 
 def run_until(

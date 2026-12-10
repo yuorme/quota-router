@@ -20,7 +20,7 @@ the file's `source_at`, else `updated`; the report's observation time is the old
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ..model import ProviderReport, Status, Window, apply_freshness, unknown
@@ -93,3 +93,28 @@ def read(path: Path, *, now: datetime, max_age_seconds: float) -> ProviderReport
     except OSError as e:
         return unknown(PROVIDER, source, f"cannot read {path}: {e}")
     return parse_rate_limits_file(raw, source=source, now=now, max_age_seconds=max_age_seconds)
+
+
+def select(reports: list[ProviderReport]) -> ProviderReport:
+    """Pick the freshest ok reading. If none is ok, fail closed with every source's reason.
+
+    The result is stale (with the freshest stale reading's numbers) when any source has numbers, else unknown.
+    """
+    ok = [r for r in reports if r.status is Status.OK]
+    if ok:
+        return max(ok, key=lambda r: r.observed_at or datetime.min.replace(tzinfo=UTC))
+    reason = "; ".join(f"[{r.source}] {r.reason}" for r in reports)
+    stale = [r for r in reports if r.status is Status.STALE]
+    if not stale:
+        return unknown(PROVIDER, " + ".join(r.source for r in reports), reason)
+    best = max(stale, key=lambda r: r.observed_at or datetime.min.replace(tzinfo=UTC))
+    return ProviderReport(
+        provider=PROVIDER,
+        status=Status.STALE,
+        source=best.source,
+        reason=reason,
+        observed_at=best.observed_at,
+        windows=best.windows,
+        credits=best.credits,
+        details=best.details,
+    )
