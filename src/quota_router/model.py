@@ -64,9 +64,7 @@ def iso(dt: datetime | None) -> str | None:
     return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def apply_freshness(
-    report: ProviderReport, now: datetime, max_age_seconds: float
-) -> ProviderReport:
+def apply_freshness(report: ProviderReport, now: datetime, max_age_seconds: float) -> ProviderReport:
     """Downgrade an ok report to stale when it is too old or a window has reset since it was observed.
 
     A window whose reset time has passed no longer describes current usage, so the whole report is stale

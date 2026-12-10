@@ -30,9 +30,7 @@ def run_command(argv: list[str], timeout: float) -> RunResult:
     try:
         proc = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
-        return RunResult(
-            None, e.stdout or b"", e.stderr or b"", error=f"timed out after {timeout:g}s"
-        )
+        return RunResult(None, e.stdout or b"", e.stderr or b"", error=f"timed out after {timeout:g}s")
     except OSError as e:
         return RunResult(None, b"", b"", error=f"could not run {argv[0]}: {e}")
     return RunResult(proc.returncode, proc.stdout, proc.stderr)

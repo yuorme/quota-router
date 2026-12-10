@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import shutil
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml")
@@ -32,7 +32,7 @@ class ConfigError(ValueError):
 @dataclass(frozen=True)
 class Config:
     max_age_seconds: float = 900.0
-    claude_rate_limits_file: Path = Path("~/.claude/rate-limits.json").expanduser()
+    claude_rate_limits_file: Path = field(default_factory=lambda: Path("~/.claude/rate-limits.json").expanduser())
     codex_binary: str = "codex"
     codex_timeout_seconds: float = 20.0
     gemini_binary: str = "agy"

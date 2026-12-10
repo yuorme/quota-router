@@ -60,9 +60,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                 bucket = obj(b, bpath)
                 string(req(bucket, "id", bpath), f"{bpath}.id")
                 window = string(req(bucket, "window", bpath), f"{bpath}.window")
-                remaining = number(
-                    req(bucket, "remaining_fraction", bpath), f"{bpath}.remaining_fraction"
-                )
+                remaining = number(req(bucket, "remaining_fraction", bpath), f"{bpath}.remaining_fraction")
                 if not 0 <= remaining <= 1:
                     raise ParseError(f"{bpath}.remaining_fraction: {remaining} outside 0-1")
                 wname, minutes = NAMES.get(window, (window, None))
@@ -97,12 +95,8 @@ def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> Provi
     return parse_usage(run.stdout, now=now, max_age_seconds=max_age_seconds)
 
 
-def read(
-    binary: str | None, *, timeout: float, now: datetime, max_age_seconds: float
-) -> ProviderReport:
+def read(binary: str | None, *, timeout: float, now: datetime, max_age_seconds: float) -> ProviderReport:
     if binary is None:
-        return unknown(
-            PROVIDER, SOURCE, "agy binary not found; install Antigravity CLI or set [gemini] binary"
-        )
+        return unknown(PROVIDER, SOURCE, "agy binary not found; install Antigravity CLI or set [gemini] binary")
     run = run_command([binary, "usage", "--json"], timeout)
     return parse_run(run, now=now, max_age_seconds=max_age_seconds)

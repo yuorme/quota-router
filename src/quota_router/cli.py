@@ -33,17 +33,11 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="quota-router", description="Read AI coding plans' vendor-reported usage limits."
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument(
-        "--config", type=Path, help="config file (default ~/.config/quota-router/config.toml)"
-    )
+    parser.add_argument("--config", type=Path, help="config file (default ~/.config/quota-router/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="print each provider's usage windows")
-    status.add_argument(
-        "--json", action="store_true", help="emit the JSON document (schema_version 1)"
-    )
-    status.add_argument(
-        "--provider", action="append", choices=PROVIDERS, help="only this provider (repeatable)"
-    )
+    status.add_argument("--json", action="store_true", help="emit the JSON document (schema_version 1)")
+    status.add_argument("--provider", action="append", choices=PROVIDERS, help="only this provider (repeatable)")
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
     return parser
@@ -87,16 +81,12 @@ def format_table(reports: list[ProviderReport], now: datetime) -> str:
             )
         flags = {k: v for k, v in r.details.items() if v is not None}
         if flags:
-            notes.append(
-                f"{r.provider} details: " + ", ".join(f"{k}={v}" for k, v in flags.items())
-            )
+            notes.append(f"{r.provider} details: " + ", ".join(f"{k}={v}" for k, v in flags.items()))
         if r.reason:
             notes.append(f"{r.provider} {r.status}: {r.reason}")
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
-    lines = [
-        "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows
-    ]
-    return "\n".join(lines + ([""] + notes if notes else []))
+    lines = ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
+    return "\n".join(lines + (["", *notes] if notes else []))
 
 
 def main(

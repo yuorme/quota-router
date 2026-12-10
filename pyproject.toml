@@ -26,7 +26,7 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.ruff]
-line-length = 100
+line-length = 115
 target-version = "py312"
 src = ["src", "tests"]
 

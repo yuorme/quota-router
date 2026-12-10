@@ -61,11 +61,7 @@ def _messages(stdout: bytes) -> dict[int, dict]:
             msg = json.loads(line)
         except ValueError:
             continue
-        if (
-            isinstance(msg, dict)
-            and isinstance(msg.get("id"), int)
-            and not isinstance(msg["id"], bool)
-        ):
+        if isinstance(msg, dict) and isinstance(msg.get("id"), int) and not isinstance(msg["id"], bool):
             replies[msg["id"]] = msg
     return replies
 
@@ -106,9 +102,7 @@ def _snapshot(value: object, path: str, default_group: str, observed_at: datetim
     if snap.get("credits") is not None:
         c = obj(snap["credits"], f"{path}.credits")
         credits = Credits(
-            has_credits=boolean(
-                req(c, "hasCredits", f"{path}.credits"), f"{path}.credits.hasCredits"
-            ),
+            has_credits=boolean(req(c, "hasCredits", f"{path}.credits"), f"{path}.credits.hasCredits"),
             unlimited=boolean(req(c, "unlimited", f"{path}.credits"), f"{path}.credits.unlimited"),
             balance=optional(c, "balance", f"{path}.credits", string),
         )
@@ -120,23 +114,17 @@ def _snapshot(value: object, path: str, default_group: str, observed_at: datetim
     return group, windows, credits, flags
 
 
-def parse_rate_limits_result(
-    result: object, *, now: datetime, max_age_seconds: float
-) -> ProviderReport:
+def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: float) -> ProviderReport:
     """Normalize the `result` of an account/rateLimits/read reply."""
     try:
         res = obj(result, "result")
-        main_group, windows, credits, flags = _snapshot(
-            req(res, "rateLimits", "result"), "result.rateLimits", "codex", now
-        )
+        _, windows, credits, flags = _snapshot(req(res, "rateLimits", "result"), "result.rateLimits", "codex", now)
         by_id = res.get("rateLimitsByLimitId")
         if by_id is not None:
             # The multi-bucket view supersedes the single-bucket mirror when present.
             windows = []
             for limit_id, snap in sorted(obj(by_id, "result.rateLimitsByLimitId").items()):
-                _, ws, _, _ = _snapshot(
-                    snap, f"result.rateLimitsByLimitId.{limit_id}", limit_id, now
-                )
+                _, ws, _, _ = _snapshot(snap, f"result.rateLimitsByLimitId.{limit_id}", limit_id, now)
                 windows.extend(ws)
         details: dict[str, str | int | bool | None] = dict(flags)
         details["ordinary_usage_allowed"] = optional(res, "ordinaryUsageAllowed", "result", boolean)
@@ -200,12 +188,8 @@ def _stderr_hint(run: RunResult) -> str:
     return f"; stderr: {tail[0][:200]}" if tail else ""
 
 
-def read(
-    binary: str | None, *, timeout: float, now: datetime, max_age_seconds: float
-) -> ProviderReport:
+def read(binary: str | None, *, timeout: float, now: datetime, max_age_seconds: float) -> ProviderReport:
     if binary is None:
-        return unknown(
-            PROVIDER, SOURCE, "codex binary not found; install Codex CLI or set [codex] binary"
-        )
+        return unknown(PROVIDER, SOURCE, "codex binary not found; install Codex CLI or set [codex] binary")
     run = run_until([binary, "app-server"], request_lines(), is_read_reply, timeout)
     return parse_run(run, now=now, max_age_seconds=max_age_seconds)

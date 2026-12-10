@@ -37,9 +37,7 @@ def _source_time(d: dict, path: str) -> datetime | None:
     return epoch_seconds(value, f"{path}.source_at")
 
 
-def parse_rate_limits_file(
-    raw: bytes, *, source: str, now: datetime, max_age_seconds: float
-) -> ProviderReport:
+def parse_rate_limits_file(raw: bytes, *, source: str, now: datetime, max_age_seconds: float) -> ProviderReport:
     try:
         data = obj(json.loads(raw), "file")
     except (ValueError, UnicodeDecodeError) as e:
@@ -55,9 +53,7 @@ def parse_rate_limits_file(
             windows.append(
                 Window(
                     name=name,
-                    used_percent=percent(
-                        req(value, "used_percentage", path), f"{path}.used_percentage"
-                    ),
+                    used_percent=percent(req(value, "used_percentage", path), f"{path}.used_percentage"),
                     resets_at=optional(value, "resets_at", path, epoch_seconds),
                     source=source,
                     observed_at=_source_time(value, path) or file_observed,

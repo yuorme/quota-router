@@ -29,9 +29,7 @@ CLAUDE_STALE_FIX = (
     "updates, run your status line command by hand with a sample input and check that it writes the file; "
     "rate_limits are only sent for Claude.ai subscription logins."
 )
-CODEX_BIN_FIX = (
-    "Install the Codex CLI, or set [codex] binary in ~/.config/quota-router/config.toml."
-)
+CODEX_BIN_FIX = "Install the Codex CLI, or set [codex] binary in ~/.config/quota-router/config.toml."
 CODEX_READ_FIX = (
     "Run `codex login` (ChatGPT sign-in). If you use an API key or a custom provider, Codex has no plan "
     "limits to report."
@@ -65,9 +63,7 @@ def run_doctor(
             checks.append(Check("claude", "rate-limits file", True, str(path)))
             data_check("claude", "rate-limits data", CLAUDE_FIX, CLAUDE_STALE_FIX)
         else:
-            checks.append(
-                Check("claude", "rate-limits file", False, f"{path} not found", CLAUDE_FIX)
-            )
+            checks.append(Check("claude", "rate-limits file", False, f"{path} not found", CLAUDE_FIX))
 
     for provider, binary, label, bin_fix, read_fix in (
         ("codex", cfg.codex_binary, "app-server rate limits", CODEX_BIN_FIX, CODEX_READ_FIX),
