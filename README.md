@@ -269,11 +269,13 @@ max_concurrent = 2                             # running jobs, from the job log
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`) |
+| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`). A window you set here must be in the reading, or the provider holds; defaults apply only to windows present |
 | `orchestrator` | `false` | marks the provider the orchestrator runs on; at most one provider |
-| `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve` |
+| `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve`; `0 <= reserve < 100` |
 | `allow_credits` | `false` | `true` lifts the credit veto |
 | `max_concurrent` | none | jobs that may run at once on the provider |
+
+Numbers must be finite: `nan` and `inf` are configuration errors (exit 2), as everywhere in the config.
 
 ### Roles (project config)
 
@@ -287,14 +289,19 @@ exclude_authors = true     # honor `plan --exclude MODEL` (otherwise --exclude i
 allow_wait = true          # without it, a role that can't start now gets `hold` rather than `wait`
 candidates = [
   { provider = "claude", model = "opus", effort = "high" },
-  { provider = "codex", model = "gpt-6.2-sol", effort = "high" },
+  { provider = "codex", model = "gpt-6.2-sol", effort = "high", group = "codex" },
   { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
 ]
 ```
 
-`group` limits a candidate to one vendor pool's windows (the GROUP column of `status`); windows without a group
-(Claude's) always count. Without `group`, every window the provider reports counts. Model names are passed
-through as written; `--exclude` matches them case-insensitively.
+Every role needs at least one candidate: an empty `candidates` list is a configuration error (exit 2).
+
+`group` names the vendor pool whose windows limit the candidate (the GROUP column of `status`). When a
+provider's reading has more than one pool (Gemini always does; Codex does when it reports several buckets),
+every candidate for that provider must name one, or `plan` exits 2 naming the file and key. With `group` set,
+only that pool's windows count, for both the gates and urgency; a pool missing from the reading is a **hold**.
+**Mapping models to pools is your responsibility**: quota-router can't check which pool a vendor charges a model
+to. Model names are passed through as written; `--exclude` matches them case-insensitively.
 
 ### Free resets
 
@@ -312,40 +319,55 @@ quota-router free-resets use --provider claude   # after resetting in the vendor
 Inputs: the sensor reports, the provider limits, the free-reset inventory, the role's candidates, the
 `--exclude` models, the count of running jobs per provider (from the job log) and the current time.
 
+`plan` reads the sensors first, then takes the time, re-applies the freshness rules to every reading at that
+moment, and reads the free-reset inventory and the job log, so a reading that expired or a job that started
+while the sensors ran is counted.
+
 1. Drop excluded models. Then, for each remaining candidate, in this order:
-   - **hold** if the provider's report is not `ok` (`unknown` or `stale`), if it has no windows (in the
-     candidate's `group`), or if any window's reset time has already passed (the reading predates the reset).
-     Nothing is guessed.
+   - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading has several pools and
+     the candidate names none; if it has no windows (in the candidate's `group`); if any window's reset time has
+     already passed (the reading predates the reset); or if a window named in `stop_at` or `orchestrator_floor`
+     is not in the reading. Nothing is guessed.
    - **veto** unless `allow_credits`: a window at 100%, or the vendor reports drawing on credits (Codex
      `ordinary_usage_allowed = false`, or `spend_control_reached = true` on any bucket, or Claude's
      `is_using_overage = true`).
+   - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
+     only when the vendor says included usage is allowed.
    - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
-     or above `100 - reserve`. With several blocking windows, the latest of their resets. A blocking window with
-     no reset time is a **hold**; a configured floor window the vendor doesn't report is a **hold**.
-   - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends).
+     or above `100 - reserve`. With several blocking windows, the latest of their resets (the first time every
+     one has cleared). A blocking window with no reset time is a **hold**.
+   - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
+     also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
 2. Among the candidates that can run now, pick the highest **urgency**: the quota most at risk of expiring
    unused, per hour.
    - Weekly window: the candidate's `weekly` or `seven_day` window with a reset time (the fullest one if
      several).
-   - `budget` = (100 − weekly used) + 100 × (free resets for that provider that expire after now and strictly
-     before the weekly reset). Resets expiring at or after the weekly reset are not counted.
-   - `deadline` = the earliest counted free-reset expiry, or else the weekly reset.
-   - `urgency` = `budget` / hours from now to `deadline`.
+   - Counted free resets: the provider's resets that expire after now and strictly before the weekly reset.
+     Resets expiring at or after the weekly reset are not counted.
+   - Deadlines: each counted free-reset expiry, and the weekly reset.
+   - At each deadline `d`, the quota that expires unused if nothing more runs: 100 × (counted free resets
+     expiring at or before `d`), plus (100 − weekly used) when `d` is the weekly reset.
+   - Each deadline scores that quota / hours from now to `d`; `urgency` is the highest score.
+
+   Scoring each deadline separately keeps a later free reset from inflating an earlier deadline: Claude with
+   30 weekly points left until +6 h and free resets expiring at +1 h and +5 h scores max(100/1, 200/5, 230/6) =
+   100 per hour, so 90 Codex points expiring at +30 min (180 per hour) go first.
 
    Ties keep the role's candidate order. A candidate without a weekly window (or whose weekly window has no reset
    time) has no urgency and ranks after every candidate that has one, in candidate order.
 3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
    the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
-   vetoed: **veto**. An empty role or one whose candidates are all excluded is a **hold**. A role without
+   vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
    `allow_wait = true` turns a `wait` into a **hold** whose reason gives the earliest start.
 
 **Worked example.** A reviewer role lists Codex, Gemini, Claude in that order. Codex's weekly window is 55% used
-and resets in 45 hours: budget 45, deadline 45 h, urgency 45 / 45 = 1.0 point per hour. Gemini's is 20% used and
-resets in 80 hours: 80 / 80 = 1.0. Claude's `seven_day` is 40% used and resets in 100 hours, and the inventory
-holds one Claude free reset expiring in 60 hours (before the weekly reset, so it counts): budget 60 + 100 = 160,
-deadline 60 h, urgency 160 / 60 ≈ 2.67. Claude runs. Without the free reset Claude's urgency would be
-60 / 100 = 0.6, and Codex and Gemini tie at 1.0, so Codex (first in the role's order) would run.
+and resets in 45 hours: its one deadline scores 45 / 45 = 1.0 point per hour. Gemini's is 20% used and resets in
+80 hours: 80 / 80 = 1.0. Claude's `seven_day` is 40% used and resets in 100 hours, and the inventory holds one
+Claude free reset expiring in 60 hours (before the weekly reset, so it counts). Claude's deadlines score
+100 / 60 ≈ 1.67 at the free-reset expiry and (100 + 60) / 100 = 1.6 at the weekly reset, so its urgency is 1.67
+and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6, and Codex and Gemini tie at
+1.0, so Codex (first in the role's order) would run.
 
 ### `quota-router plan`
 
@@ -364,13 +386,13 @@ Prints one assignment. With `--json`:
   "provider": null, "model": null, "effort": null, "wait_until": null,
   "reasons": ["claude/opus: claude is stale: ..."],
   "considered": [
-    {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": null, "decision": "veto",
+    {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": "codex", "decision": "veto",
      "wait_until": null, "urgency": null,
      "reasons": ["codex/weekly at 100%: further use draws on credits",
-                 "vendor reports ordinary usage not allowed (credits only)"]},
+                 "vendor reports ordinary_usage_allowed = false (credits only)"]},
     {"provider": "gemini", "model": "gemini-4-neon", "effort": "high", "group": "Gemini Models",
      "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
-     "reasons": ["Gemini Models/weekly at 99.92% >= stop_at 99%"]}
+     "reasons": ["Gemini Models/weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"]}
   ]
 }
 ```
@@ -378,7 +400,8 @@ Prints one assignment. With `--json`:
 `decision` is `run`, `wait`, `hold` or `veto`; `provider`, `model` and `effort` are set only for `run`, and
 `wait_until` only for `wait` (and may be `null` then: re-plan when a running job ends). `considered` lists every
 candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, `veto` or `excluded`, plus its
-reasons and, for candidates that could run, `urgency` (`per_hour`, `budget`, `deadline`).
+reasons and, for candidates that could run, `urgency` (`per_hour`, the highest deadline score; `at_risk`, the
+quota expiring by that `deadline`).
 
 Inside a project, `status` also prints the free-reset inventory and each role's candidates with their current
 decision. `status --json` is unchanged.
@@ -395,8 +418,13 @@ quota-router jobs [--json]
 each window (`null` when the window reset in between). The log is JSONL at
 `$XDG_STATE_HOME/quota-router/jobs.jsonl` (default `~/.local/state/quota-router/jobs.jsonl`). It is
 informational: the planner uses it only to count running jobs (a `start` with no `end`, started within the last
-24 hours) against `max_concurrent`. A malformed log line is an error (exit 2), because miscounting running jobs
-could overbook a provider.
+24 hours) against `max_concurrent`. A malformed log line is an error (exit 2, naming the file and line), because
+miscounting running jobs could overbook a provider; records are checked the same way before they are written.
+`log-job start` rejects an id already in the log and `log-job end` a job that already ended.
+
+The job log and the free-reset inventory are each guarded by an exclusive lock on a sibling `<file>.lock`, held
+across every read-check-write, so concurrent `log-job` or `free-resets add|use` calls never lose or corrupt a
+record.
 
 ## Exit codes
 
