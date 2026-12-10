@@ -13,8 +13,16 @@ Design rules:
 - **Vendor numbers only.** Every percentage comes from the vendor's own report. Nothing is estimated from
   local logs, token counts or burn rates.
 - **Fail closed.** A sensor that can't read fresh, well-formed data reports `unknown` with a reason, never a
-  guessed number. Data older than `max_age_seconds` (default 15 minutes), or read before a window's reset time
-  passed, is `stale`.
+  guessed number. Every window is checked on its own: one observed in the future, a repeated window, or a
+  window with usage but no reset time makes the provider `unknown`. A window older than `max_age_seconds`
+  (default 15 minutes), or read before its reset time passed, makes it `stale`. Freshness is re-checked after
+  each vendor command returns. Any parser error, including ones not anticipated, becomes `unknown`.
+- **Only complete exchanges count.** A vendor command must exit cleanly with well-formed output. Reasons give
+  exit or error codes and the command to run by hand, never the vendor's own text.
+
+`ok` means the vendor's numbers are fresh and well-formed. It does not by itself prove you are eligible for
+included usage: also check the flags in `details` (for example Codex `ordinary_usage_allowed`, Claude
+`is_using_overage`) and the `used_percent` of each window.
 - **Standard library only** at runtime (Python 3.12+).
 
 ## Install
@@ -61,9 +69,13 @@ input=$(cat)
 printf '%s' "$input" | bash /path/to/claude-statusline-snippet.sh >/dev/null
 ```
 
-The file only changes after a Claude Code API reply, so it goes `stale` while no session is active. The snippet
-merges windows, drops windows whose reset has passed, and skips writes from idle sessions that repeat older
-numbers (see the comments in the script).
+The file only changes after a Claude Code API reply, so it goes `stale` while no session is active. Each
+window carries its own `source_at`, the time of the API reply it came from. A refresh that carries one window
+leaves the other window's time alone, and nothing is written when that time can't be read from the session
+transcript. The reader requires a per-window `source_at`; a file without one (older snippets) is `unknown`.
+
+The `claude` provider is `ok` only when both `five_hour` and `seven_day` are covered by fresh readings.
+Otherwise it is `stale`, and `reason` names the missing windows.
 
 #### Probe (opt-in)
 
@@ -80,15 +92,31 @@ The probe runs Claude Code itself, as a one-turn request with no tools:
 reads the `rate_limit_event` from the output: `unifiedWindows.<five_hour|seven_day>` with `utilization` (0–1)
 and `resetsAt`. The overage fields (`status`, `overageStatus`, `overageEnabled`, `isUsingOverage`,
 `overageDisabledReason`) are reported under `details` as given. **Each probe spends a little Claude quota**
-(one short Haiku turn), so the reading is cached in `$XDG_STATE_HOME/quota-router/claude-probe.json` (default
-`~/.local/state/...`). The cache is reused while it is newer than `probe_min_interval_seconds` (default 900).
+(one short Haiku turn). Its reading is cached in `$XDG_STATE_HOME/quota-router/claude-probe.json` (default
+`~/.local/state/...`), and the cached reading is used while it is fresh.
 
-The probe runs only when the status line file isn't `ok`, or when you pass `quota-router status --refresh`.
-`claude` takes the freshest `ok` reading of the file and the probe. If neither is `ok`, it reports `stale` or
-`unknown` with both reasons.
+Guards on spending:
 
-The sensor never calls an Anthropic endpoint and never reads Claude.ai credentials: Anthropic's terms forbid
-third-party tools from using or intermediating those credentials, so the status line is the supported route.
+- The probe runs only when the status line file isn't `ok`, or when you pass `quota-router status --refresh`.
+- Every attempt, including failed ones, is recorded before launch under a non-blocking file lock. The next
+  attempt waits `probe_min_interval_seconds` (default 900); `--refresh` waits at least 60 seconds. If another
+  probe holds the lock, or the attempt can't be recorded, no probe runs.
+- No probe runs while the last known reading shows a window at 100%, or overage in use, before its reset.
+  A request then could draw purchased usage credits. Even so, if included usage runs out between readings
+  and your account has usage credits enabled, one probe can draw on them.
+
+When both sources have fresh readings, each window takes the higher reading. The billing flags from every
+fresh source are merged (`is_using_overage` is true if any source says so), so a veto signal is never dropped.
+
+**Credentials.** quota-router never reads, stores or sends any credential, and never calls an Anthropic
+endpoint. The status line route only uses what Claude Code shows the status line. The probe runs the official
+`claude` CLI, which authenticates itself. quota-router removes these variables from the probe's environment
+so it can't bill an API key or a cloud account: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
+`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`. It keeps
+`CLAUDE_CODE_OAUTH_TOKEN`, because that is the subscription login (`claude setup-token`) and removing it would
+break headless sign-in. It passes the variable through without reading it. Anthropic's terms forbid
+third-party tools from using or intermediating Claude.ai credentials, which is why quota-router never
+handles them itself.
 
 ### Codex
 
@@ -98,6 +126,13 @@ stdin stays open until then). The reply is typed (see `codex app-server generate
 `usedPercent`, `windowDurationMins` and `resetsAt`, plus credits (`hasCredits`, `unlimited`, `balance`),
 `planType`, `rateLimitReachedType`, `ordinaryUsageAllowed` and the count of available reset credits. All are
 reported as given; the credit balance stays the vendor's decimal string. The account id is not read.
+
+Each bucket in `rateLimitsByLimitId` keeps its identity: its windows carry the limit id as `group`, and an
+embedded `limitId` must match its key. The legacy `rateLimits` mirror must equal the bucket it names, and
+credits and the top-level flags come from that bucket. Other buckets' limit flags appear as
+`<limit id>.spend_control_reached` and `<limit id>.rate_limit_reached_type` in `details`. Any contradiction
+is `unknown`. Every child process runs in its own process group, and the whole group is killed when the read
+ends.
 
 ### Gemini (Antigravity)
 
@@ -149,7 +184,8 @@ Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` an
 quota-router status [--json] [--refresh] [--provider claude|codex|gemini ...]
 ```
 
-`--refresh` runs a fresh Claude probe even when the cache or the status line file is recent (probe enabled only).
+`--refresh` runs a fresh Claude probe even when the cache or the status line file is recent (probe enabled
+only; at most one attempt per 60 seconds).
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal or
 change of meaning bumps it.
@@ -191,7 +227,7 @@ change of meaning bumps it.
 
 | Field | Meaning |
 | --- | --- |
-| `status` | `ok`, `stale` (numbers kept, but too old or a window reset since) or `unknown` (no numbers) |
+| `status` | `ok`; `stale` (numbers kept, but a window is too old, has reset since, or is missing); `unknown` (no numbers) |
 | `reason` | why the status is not `ok`; `null` when it is |
 | `observed_at` | when the vendor produced the numbers (oldest window for Claude); `null` when unknown |
 | `windows[].name` | `five_hour`, `seven_day`, `weekly`, or the vendor's name for an unrecognized window |
