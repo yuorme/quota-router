@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import math
 import re
 from collections.abc import Callable
@@ -38,6 +39,26 @@ def fail_closed(provider: str, source: str, *, pair: bool = False) -> Callable:
         return inner
 
     return wrap
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+    result: dict = {}
+    for key, value in pairs:
+        if key in result:
+            # A repeated member could silently replace an earlier veto (e.g. a later "false" over "true").
+            raise ParseError("JSON object has a duplicate key")
+        result[key] = value
+    return result
+
+
+def loads(raw: bytes | str) -> object:
+    """The one JSON decoder for vendor output and our own state: rejects invalid JSON and duplicate keys."""
+    try:
+        return json.loads(raw, object_pairs_hook=_no_duplicate_keys)
+    except ParseError:
+        raise
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise ParseError("not valid JSON") from None
 
 
 def _kind(value: object) -> str:

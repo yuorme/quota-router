@@ -25,6 +25,27 @@ included usage: also check the flags in `details` (for example Codex `ordinary_u
 `is_using_overage`) and the `used_percent` of each window.
 - **Standard library only** at runtime (Python 3.12+).
 
+## Threat model
+
+- quota-router runs on your own machine, as you.
+- Vendor CLIs are trusted, but they may return malformed, partial or contradictory data. All of that fails
+  closed.
+- Your own processes may run at the same time: status lines in several Claude Code sessions, and several
+  `quota-router` calls.
+- There is no local attacker. Nobody plants FIFOs, rolls the clock back or crafts hostile JSON.
+- The bar for a fix: anything that could make a planner act on a wrong reading, or spend more than about $1 of
+  credits, is material. A glitch that heals itself within one status line refresh is not.
+
+Out of scope, given that model:
+
+- There is no requirement that the vendor itself block overage for the probe. The probe is opt-in and vetoed
+  on known exhaustion.
+- `--refresh` keeps its 60-second floor. It is an explicit user action.
+- In the status line snippet, an older writer may rename over a newer one. The next refresh, about 5 seconds
+  later, heals it.
+- Codex output after a complete reply is not drained or checked.
+- A FIFO at the config path or at the snippet's output path can block that command.
+
 ## Install
 
 ```sh
@@ -95,28 +116,39 @@ and `resetsAt`. The overage fields (`status`, `overageStatus`, `overageEnabled`,
 (one short Haiku turn). Its reading is cached in `$XDG_STATE_HOME/quota-router/claude-probe.json` (default
 `~/.local/state/...`), and the cached reading is used while it is fresh.
 
+**Cost.** A probe is one short Haiku turn, about $0.001. If your included usage is exhausted and your account
+has extra usage (overage) enabled, that turn could be billed as extra usage. That is why the probe is opt-in
+and never runs while a known veto is active.
+
 Guards on spending:
 
 - The probe runs only when the status line file isn't `ok`, or when you pass `quota-router status --refresh`.
-- Every attempt, including failed ones, is recorded before launch under a non-blocking file lock. The next
-  attempt waits `probe_min_interval_seconds` (default 900); `--refresh` waits at least 60 seconds. If another
-  probe holds the lock, or the attempt can't be recorded, no probe runs.
-- No probe runs while the last known reading shows a window at 100%, or overage in use, before its reset.
-  A request then could draw purchased usage credits. Even so, if included usage runs out between readings
-  and your account has usage credits enabled, one probe can draw on them.
+- The decision is made under a non-blocking file lock. Inside it, the cache, its billing state and the
+  attempt record are re-read, and the attempt is recorded before launch. The next attempt waits
+  `probe_min_interval_seconds` (default 900); `--refresh` waits at least 60 seconds. If another probe holds
+  the lock, the attempt record is unreadable or in the future, or the attempt can't be recorded, no probe
+  runs.
+- No probe runs while the last known reading, of any age, shows a window at 100%, or overage in use, before
+  that limit resets.
 
-When both sources have fresh readings, each window takes the higher reading. The billing flags from every
-fresh source are merged (`is_using_overage` is true if any source says so), so a veto signal is never dropped.
+Readings are merged per window. Each window takes the highest of its fresh readings across sources. A
+window at 100% whose reset hasn't passed is kept even when its reading is old, which makes the result
+`stale`. `is_using_overage` comes from the newest relevant reading. A `true` stays relevant until the limit
+that caused it resets, even when the rest of that reading is stale. The cache stores only the normalized
+windows and billing flags (no session or event ids), with mode 0600.
 
 **Credentials.** quota-router never reads, stores or sends any credential, and never calls an Anthropic
 endpoint. The status line route only uses what Claude Code shows the status line. The probe runs the official
-`claude` CLI, which authenticates itself. quota-router removes these variables from the probe's environment
-so it can't bill an API key or a cloud account: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`,
-`ANTHROPIC_BASE_URL`, `CLAUDE_CODE_USE_BEDROCK` and `CLAUDE_CODE_USE_VERTEX`. It keeps
-`CLAUDE_CODE_OAUTH_TOKEN`, because that is the subscription login (`claude setup-token`) and removing it would
-break headless sign-in. It passes the variable through without reading it. Anthropic's terms forbid
-third-party tools from using or intermediating Claude.ai credentials, which is why quota-router never
-handles them itself.
+`claude` CLI, which authenticates itself, with an environment built from an allowlist:
+
+- `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*` and
+  `CLAUDE_CONFIG_DIR`;
+- `CLAUDE_CODE_OAUTH_TOKEN`, because that is the subscription login (`claude setup-token`) and dropping it
+  would break headless sign-in. It is passed through without being read.
+
+Everything else is dropped: API keys, auth tokens, base URLs, and Bedrock, Vertex and Foundry settings. So the
+probe can't bill an API key or a cloud account. Anthropic's terms forbid third-party tools from using or
+intermediating Claude.ai credentials, which is why quota-router never handles them itself.
 
 ### Codex
 

@@ -97,25 +97,29 @@ def probe(tmp_path, run, now=NOW, **kw):
     return claude_probe.read(**{**args, **kw})
 
 
-def test_probe_env_strips_billing_overrides(tmp_path, monkeypatch):  # B1
+def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
     for key in (
-        "CLAUDECODE",
         "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "SOME_TOKEN",
+        "CLAUDECODE",
     ):
-        monkeypatch.setenv(key, "dummy")
+        monkeypatch.setenv(key, "secret")
+    for key in ("CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.setenv(key, "kept")
     run = FakeRunner(OK_RUN)
     assert probe(tmp_path, run).status is Status.OK
     argv, timeout, env = run.calls[0]
     assert argv[:2] == ["/bin/claude", "-p"] and "--max-turns" in argv and argv[argv.index("--tools") + 1] == ""
     assert timeout == 60
-    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "dummy"  # the subscription login stays
-    for key in claude_probe.STRIPPED_ENV:
-        assert key not in env
+    assert "secret" not in env.values()
+    assert {k: env[k] for k in ("CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")} == {
+        k: "kept" for k in ("CLAUDE_CODE_OAUTH_TOKEN", "LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")
+    }
+    assert "PATH" in env
 
 
 def test_fresh_cache_is_reused_without_a_run(tmp_path):
@@ -181,7 +185,7 @@ def test_no_probe_while_a_window_is_at_100_percent(tmp_path):  # B1
     )
     run = FakeRunner(OK_RUN)
     r = probe(tmp_path, run, known=[exhausted])
-    assert run.calls == [] and "five_hour was at 100%" in r.reason and "purchased usage credits" in r.reason
+    assert run.calls == [] and "five_hour was at 100%" in r.reason and "billed as extra usage" in r.reason
     later = probe(tmp_path, run, known=[exhausted], now=NOW + timedelta(hours=2))
     assert later.status is Status.OK and len(run.calls) == 1  # the reset passed
 
@@ -320,3 +324,122 @@ def test_read_claude_skips_probe_when_file_is_fresh(tmp_path, monkeypatch):
     assert r.status is Status.OK and r.source.startswith("file:") and run.calls == []
     forced = read_claude(make_cfg(tmp_path, claude_probe=True, claude_probe_force=True), now)
     assert len(run.calls) == 1 and forced.status is Status.OK
+
+
+@pytest.mark.parametrize(
+    ("record", "needle"),
+    [
+        ("{not json", "malformed"),
+        ('{"attempted_at": 1, "attempted_at": 1}', "malformed"),
+        ("future", "in the future"),
+    ],
+)
+def test_unusable_attempt_record_means_no_probe(tmp_path, record, needle):  # F2
+    state = tmp_path / "state"
+    state.mkdir()
+    if record == "future":
+        record = json.dumps({"attempted_at": int((NOW + timedelta(hours=1)).timestamp())})
+    (state / "claude-probe.json.attempt").write_text(record)
+    run = FakeRunner(OK_RUN)
+    r = probe(tmp_path, run)
+    assert run.calls == [] and needle in r.reason
+
+
+def test_billing_state_is_reread_under_the_lock(tmp_path, monkeypatch):  # F2
+    vetoed = {
+        "version": 1,
+        "observed_at": int(NOW.timestamp()) - 3600,
+        "event": {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 1.0, "resetsAt": int(NOW.timestamp()) + 3600},
+                    "seven_day": {"utilization": 0.5, "resetsAt": int(NOW.timestamp()) + 86400},
+                },
+                "isUsingOverage": True,
+            },
+        },
+    }
+    state = tmp_path / "state" / "claude-probe.json"
+    real_load = claude_probe.load_cache
+    calls = []
+
+    def load(path, now):
+        calls.append(1)
+        if len(calls) == 2:  # another process published a vetoing reading before we took the lock
+            state.parent.mkdir(exist_ok=True)
+            state.write_text(json.dumps(vetoed))
+        return real_load(path, now)
+
+    monkeypatch.setattr(claude_probe, "load_cache", load)
+    run = FakeRunner(OK_RUN)
+    r = probe(tmp_path, run)
+    assert run.calls == [] and "was at 100%" in r.reason
+
+
+def test_cache_holds_only_normalized_data_with_private_mode(tmp_path):  # non-blocking note, F8
+    import os
+    import stat
+
+    old = os.umask(0o022)
+    try:
+        probe(tmp_path, FakeRunner(OK_RUN))
+    finally:
+        os.umask(old)
+    for name in ("claude-probe.json", "claude-probe.json.attempt"):
+        path = tmp_path / "state" / name
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    text = (tmp_path / "state" / "claude-probe.json").read_text()
+    assert "session" not in text and "uuid" not in text
+    assert json.loads(text)["event"]["rate_limit_info"]["isUsingOverage"] is False
+
+
+def test_predictable_temp_name_fifo_does_not_block(tmp_path):  # F8
+    import os
+    import time
+
+    state = tmp_path / "state"
+    state.mkdir()
+    os.mkfifo(state / f".claude-probe.json.attempt.{os.getpid()}.tmp")
+    start = time.monotonic()
+    assert probe(tmp_path, FakeRunner(OK_RUN)).status is Status.OK
+    assert time.monotonic() - start < 2
+
+
+def test_select_keeps_a_fresh_exhausted_window_over_a_complete_lower_source():  # F3
+    file_r = report("file", window("five_hour", 100, 0, "file"), window("seven_day", 10, 60, "file"))
+    cache_r = report("cache", window("five_hour", 5, 1, "cache"), window("seven_day", 20, 1, "cache"))
+    r = claude.select([file_r, cache_r], NOW, MAX_AGE)
+    assert r.status is Status.OK
+    assert {w.name: w.used_percent for w in r.windows} == {"five_hour": 100, "seven_day": 20}
+
+
+def test_select_keeps_an_old_exhausted_window_until_its_reset():  # F3
+    old = report(
+        "file", window("five_hour", 100, 120, "file", resets_hours=2), window("seven_day", 10, 120, "file")
+    )
+    new = report("cache", window("five_hour", 5, 1, "cache"), window("seven_day", 20, 1, "cache"))
+    r = claude.select([old, new], NOW, MAX_AGE)
+    assert r.status is Status.STALE
+    assert {w.name: w.used_percent for w in r.windows}["five_hour"] == 100
+
+
+def test_select_keeps_overage_veto_while_its_limit_is_live():  # F3
+    cache_r = report(
+        "cache",
+        window("five_hour", 40, 30, "cache", resets_hours=-0.1),
+        window("seven_day", 100, 30, "cache", resets_hours=48),
+        details={"is_using_overage": True},
+        status=Status.STALE,
+    )
+    file_r = report("file", window("five_hour", 3, 0, "file"), window("seven_day", 50, 0, "file"))
+    r = claude.select([file_r, cache_r], NOW, MAX_AGE)
+    assert r.details["is_using_overage"] is True
+    assert {w.name: w.used_percent for w in r.windows}["seven_day"] == 100
+    newer_false = report(
+        "probe",
+        window("five_hour", 3, 0, "probe"),
+        window("seven_day", 50, 0, "probe"),
+        details={"is_using_overage": False},
+    )
+    assert claude.select([newer_false, cache_r], NOW, MAX_AGE).details["is_using_overage"] is False

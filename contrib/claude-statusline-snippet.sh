@@ -16,7 +16,8 @@
 # reply, read from its transcript), merged with the windows already in the file. Some refreshes carry only one
 # window; a retained window keeps its own older `source_at`, so quota-router can tell it is old. Windows whose
 # reset has passed are dropped. Every open session runs the status line, and an idle one keeps repeating the
-# limits from its last reply, so a window is only replaced by one with an equal or newer `source_at`. When the
+# limits from its last reply, so a window is only replaced by one with an equal or newer `source_at`. A window
+# that is present but malformed removes the stored copy instead of leaving the old one. When the
 # transcript time can't be read, nothing is written (an unverified time would make old numbers look fresh).
 # `updated` records the last write and is informational only. Set QUOTA_ROUTER_CLAUDE_FILE to write elsewhere.
 
@@ -34,16 +35,22 @@ fi
 
 merged=$(printf '%s' "$input" | jq -c --argjson src "$src" \
   --slurpfile old <(cat "$file" 2>/dev/null || echo '{}') '
+  def valid: type == "object"
+    and (.used_percentage | type) == "number" and .used_percentage >= 0 and .used_percentage <= 100
+    and (.resets_at | type) == "number";
   select(.rate_limits and $src > 0) | (now | floor) as $now
   | (($old[0] // {}) | if type == "object" then . else {} end
      | with_entries(select((.value | type) == "object" and ((.value.resets_at // 0) > $now)))) as $kept
-  | reduce (.rate_limits | to_entries[] | select(.value | type == "object")) as $w ($kept;
-      if (.[$w.key].source_at // 0) <= $src then .[$w.key] = ($w.value + {source_at: $src}) else . end)
+  | reduce (.rate_limits | to_entries[] | select(.value != null)) as $w ($kept;
+      if ($w.value | valid | not) then del(.[$w.key])
+      elif (.[$w.key].source_at // 0) <= $src then .[$w.key] = ($w.value + {source_at: $src})
+      else . end)
   | . + {updated: $now}' 2>/dev/null)
 
 if [ -n "$merged" ]; then
-  mkdir -p "$(dirname "$file")"
-  printf '%s\n' "$merged" > "$file.tmp.$$" && mv "$file.tmp.$$" "$file"
+  dir=$(dirname "$file")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$file.XXXXXX") && printf '%s\n' "$merged" > "$tmp" && mv "$tmp" "$file"
 fi
 
 # When used as the whole status line, print something short.

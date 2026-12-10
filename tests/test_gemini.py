@@ -28,7 +28,7 @@ def test_live_capture_gemini_weekly_exhausted():
 def test_expired_reset_is_stale():
     r = parse("expired_reset.json")
     assert r.status is Status.STALE
-    assert "Gemini Models/weekly reset at" in r.reason
+    assert "windows[0] weekly reset at" in r.reason
 
 
 @pytest.mark.parametrize(
@@ -43,6 +43,8 @@ def test_expired_reset_is_stale():
         ("used_without_reset.json", "5% used but has no reset time"),  # B8
         ("year_one.json", "time out of range"),  # B8
         ("huge_number.json", "number out of range"),  # B8
+        ("tiny_usage_without_reset.json", "used but has no reset time"),  # F7: no rounding to 0%
+        ("duplicate_key.json", "duplicate key"),  # F5
         ("missing_command.json", "command: missing"),
         ("garbage.txt", "not valid JSON"),
     ],

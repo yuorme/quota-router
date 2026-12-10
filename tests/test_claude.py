@@ -81,6 +81,8 @@ def test_expired_reset_is_stale():
         ("empty_windows.json", "no rate-limit windows"),
         ("garbage.txt", "not valid JSON"),
         ("huge_number.json", "number out of range"),  # B8
+        ("duplicate_key.json", "duplicate key"),  # F5
+        ("secret_window_key.json", "file.window[2].used_percentage"),  # F9
     ],
 )
 def test_malformed_files_are_unknown_without_numbers(name, needle):
@@ -163,12 +165,23 @@ def test_snippet_partial_update_keeps_the_other_windows_time(tmp_path):  # B3, e
     r = claude.read(target, now=datetime.fromtimestamp(now, UTC), max_age_seconds=MAX_AGE)
     assert r.status is Status.STALE and "seven_day observed at" in r.reason
 
+    # A present but malformed window removes the stored copy instead of keeping it (F4).
+    feed({"transcript_path": str(transcript), "rate_limits": {"seven_day": {"used_percentage": "lots"}}})
+    data = json.loads(target.read_text())
+    assert "seven_day" not in data and data["five_hour"]["used_percentage"] == 40
+    assert not list(tmp_path.glob("rl.json.*"))  # mktemp temp file was renamed away
+
     # Without a verifiable transcript time the snippet writes nothing.
     before = target.read_text()
-    feed({"rate_limits": {"seven_day": {"used_percentage": 1, "resets_at": now + 86400}}})
+    feed({"rate_limits": {"five_hour": {"used_percentage": 1, "resets_at": now + 86400}}})
     assert target.read_text() == before
 
 
 def test_finalize_is_idempotent():
     r = parse("per_window_source.json")
     assert finalize(r, FRESH_NOW, MAX_AGE) == r
+
+
+def test_secret_window_key_never_reaches_the_reason():  # F9
+    r = parse("secret_window_key.json")
+    assert r.status is Status.UNKNOWN and "SECRET" not in r.reason

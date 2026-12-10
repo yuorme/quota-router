@@ -204,7 +204,24 @@ def test_freshness_is_rechecked_after_the_sensor_returns():  # B7
 
     times = iter([NOW, NOW + timedelta(days=3)])  # before and after a slow subprocess
     (report,) = collect(Config(), providers=["codex"], sensors={"codex": codex_ok}, clock=lambda: next(times))
-    assert report.status is Status.STALE and "codex/weekly reset at" in report.reason
+    assert report.status is Status.STALE and "windows[0] weekly reset at" in report.reason
+
+
+def test_every_report_is_finalized_at_the_end_of_collection():  # F6
+    from datetime import timedelta
+
+    from quota_router.config import Config
+    from quota_router.sensors import collect_at
+
+    times = iter([NOW, NOW, NOW + timedelta(days=3)])  # codex read, gemini read (slow), end
+    reports, at = collect_at(
+        Config(),
+        providers=["codex", "gemini"],
+        sensors={"codex": codex_ok, "gemini": gemini_ok},
+        clock=lambda: next(times),
+    )
+    assert at == NOW + timedelta(days=3)
+    assert [r.status for r in reports] == [Status.STALE, Status.STALE]
 
 
 def test_a_crashing_sensor_becomes_unknown(capsys):  # B8

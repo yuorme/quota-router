@@ -20,7 +20,7 @@ from . import __version__
 from .config import ConfigError, load_config
 from .doctor import format_checks, run_doctor
 from .model import ProviderReport, Status, status_document
-from .sensors import PROVIDERS, Sensor, collect
+from .sensors import PROVIDERS, Sensor, collect_at
 
 EXIT_OK = 0
 EXIT_DOCTOR_FAILED = 1
@@ -107,9 +107,8 @@ def main(
         print(f"quota-router: config error: {e}", file=sys.stderr)
         return EXIT_USAGE
     if args.command == "status":
-        # With no pinned `now`, collect reads the real clock before and after each sensor.
-        reports = collect(cfg, now, args.provider, sensors, refresh=args.refresh)
-        now = now or datetime.now(UTC)
+        # With no pinned `now`, collect_at reads the real clock; `now` is the time every report holds at.
+        reports, now = collect_at(cfg, now, args.provider, sensors, refresh=args.refresh)
         if args.json:
             print(json.dumps(status_document(reports, now), indent=2))
         else:

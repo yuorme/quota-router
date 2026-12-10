@@ -26,6 +26,7 @@ from ._validate import (
     epoch_seconds,
     fail_closed,
     integer,
+    loads,
     non_negative_int,
     obj,
     optional,
@@ -58,10 +59,10 @@ def request_lines() -> list[bytes]:
 
 def is_read_reply(line: bytes) -> bool:
     try:
-        msg = json.loads(line)
-    except ValueError:
+        msg = loads(line)
+    except ParseError:
         return False
-    return isinstance(msg, dict) and msg.get("id") == READ_ID
+    return isinstance(msg, dict) and type(msg.get("id")) is int and msg["id"] == READ_ID
 
 
 def _window(value: object, path: str, group: str, observed_at: datetime) -> Window:
@@ -119,18 +120,21 @@ def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: 
     selected = optional(mirror, "limitId", "result.rateLimits", string) or "codex"
     by_id = res.get("rateLimitsByLimitId")
     extra: dict[str, str | int | bool | None] = {}
-    if by_id is None:
-        windows, credits, flags = _snapshot(mirror, "result.rateLimits", selected, now)
-    else:
+    mirror_parsed = _snapshot(mirror, "result.rateLimits", selected, now)
+    windows, credits, flags = mirror_parsed
+    if by_id is not None:
         buckets = obj(by_id, "result.rateLimitsByLimitId")
-        if buckets.get(selected) != mirror:
-            raise ParseError("result.rateLimits: does not match its rateLimitsByLimitId bucket")
+        if selected not in buckets:
+            raise ParseError("result.rateLimits: names a bucket missing from rateLimitsByLimitId")
         windows = []
-        for limit_id, snap in sorted(buckets.items()):
-            ws, c, f = _snapshot(snap, f"result.rateLimitsByLimitId.{limit_id}", limit_id, now)
+        # Paths use positions, never the vendor's bucket keys.
+        for i, (limit_id, snap) in enumerate(sorted(buckets.items())):
+            ws, c, f = _snapshot(snap, f"result.rateLimitsByLimitId[{i}]", limit_id, now)
             windows.extend(ws)
             if limit_id == selected:
-                credits, flags = c, f
+                # Compare only after both copies passed typed validation (0 is not false).
+                if (ws, c, f) != mirror_parsed:
+                    raise ParseError("result.rateLimits: does not match its rateLimitsByLimitId bucket")
             else:
                 for key in ("rate_limit_reached_type", "spend_control_reached"):
                     if f[key] is not None:
@@ -179,12 +183,14 @@ def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> Provi
         if not line.strip():
             continue
         try:
-            msg = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
-            return unknown(PROVIDER, SOURCE, "codex app-server printed a line that is not JSON")
+            msg = loads(line)
+        except ParseError:
+            return unknown(PROVIDER, SOURCE, "codex app-server printed a line that is not JSON or repeats a key")
         if not isinstance(msg, dict):
             return unknown(PROVIDER, SOURCE, "codex app-server printed a JSON value that is not an object")
         if "id" in msg:
+            if type(msg["id"]) is not int:
+                return unknown(PROVIDER, SOURCE, "codex app-server sent a reply whose id is not an integer")
             if msg["id"] in replies:
                 return unknown(PROVIDER, SOURCE, "codex app-server sent two replies with the same id")
             replies[msg["id"]] = msg

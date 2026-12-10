@@ -57,6 +57,39 @@ def read_gemini(cfg: Config, now: datetime) -> ProviderReport:
 SENSORS: dict[str, Sensor] = {"claude": read_claude, "codex": read_codex, "gemini": read_gemini}
 
 
+def collect_at(
+    cfg: Config,
+    now: datetime | None = None,
+    providers: list[str] | None = None,
+    sensors: dict[str, Sensor] | None = None,
+    refresh: bool = False,
+    clock: Callable[[], datetime] | None = None,
+) -> tuple[list[ProviderReport], datetime]:
+    """Read each requested provider once, in PROVIDERS order; return the reports and the time they hold at.
+
+    Each sensor runs under one guard (any exception -> unknown). After ALL sensors return, one clock reading
+    is taken and every report is finalized against it, so a reset that passes during a later provider's read
+    still downgrades an earlier report. That reading is also the document time. `now` pins the clock (tests);
+    `refresh` forces a Claude probe when the probe is enabled.
+    """
+    sensors = sensors or SENSORS
+    if clock is None:
+        clock = (lambda: now) if now is not None else (lambda: datetime.now(UTC))
+    if refresh:
+        cfg = replace(cfg, claude_probe_force=True)
+    wanted = providers or list(PROVIDERS)
+    raw = []
+    for name in PROVIDERS:
+        if name not in wanted:
+            continue
+        try:
+            raw.append(sensors[name](cfg, clock()))
+        except Exception as e:
+            raw.append(unknown(name, "sensor", f"sensor failed ({type(e).__name__})"))
+    end = clock()
+    return [finalize(r, end, cfg.max_age_seconds) for r in raw], end
+
+
 def collect(
     cfg: Config,
     now: datetime | None = None,
@@ -65,25 +98,5 @@ def collect(
     refresh: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> list[ProviderReport]:
-    """Read each requested provider once, in PROVIDERS order.
-
-    Each sensor runs under one guard (any exception -> unknown), and its report is re-checked with
-    model.finalize against a time taken AFTER it returns, so a slow subprocess can't make old data look fresh.
-    `now` pins the clock (tests); `refresh` forces a Claude probe when the probe is enabled.
-    """
-    sensors = sensors or SENSORS
-    if clock is None:
-        clock = (lambda: now) if now is not None else (lambda: datetime.now(UTC))
-    if refresh:
-        cfg = replace(cfg, claude_probe_force=True)
-    wanted = providers or list(PROVIDERS)
-    reports = []
-    for name in PROVIDERS:
-        if name not in wanted:
-            continue
-        try:
-            report = sensors[name](cfg, clock())
-        except Exception as e:
-            report = unknown(name, "sensor", f"sensor failed ({type(e).__name__})")
-        reports.append(finalize(report, clock(), cfg.max_age_seconds))
-    return reports
+    """collect_at without the time (the seam the planner uses)."""
+    return collect_at(cfg, now, providers, sensors, refresh, clock)[0]
