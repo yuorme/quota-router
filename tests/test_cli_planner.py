@@ -99,7 +99,7 @@ def test_plan_wait_exit_4(capsys, paths, project):
 
 def test_plan_all_vetoed_exit_5(capsys, paths, tmp_path):
     (tmp_path / ".quota-router.toml").write_text(
-        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high" }]\n'
+        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
     )
     code, out = run(capsys, ["plan", "--role", "c"], paths)
     assert code == 5
@@ -283,7 +283,7 @@ def test_multi_pool_candidate_without_group_is_a_config_error(capsys, paths, tmp
     code, out = run(capsys, ["plan", "--role", "c"], paths)
     assert code == 2
     assert ".quota-router.toml: roles.c.candidates[0].group is required" in out.err
-    assert "has 2 groups" in out.err and "Gemini Models" not in out.err
+    assert "has 2 group(s)" in out.err and "Gemini Models" not in out.err
 
 
 def test_plan_rechecks_freshness_at_decision_time(capsys, paths, tmp_path, monkeypatch):
@@ -297,7 +297,7 @@ def test_plan_rechecks_freshness_at_decision_time(capsys, paths, tmp_path, monke
         )
 
     (tmp_path / ".quota-router.toml").write_text(
-        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high" }]\n'
+        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
     )
     monkeypatch.setattr("quota_router.commands.clock", lambda: real + timedelta(hours=2))
     code = cli.main(["plan", "--role", "c"], sensors={**LIVE, "codex": codex_soon_reset}, paths=paths)
@@ -314,7 +314,8 @@ def test_plan_counts_jobs_started_during_collection(capsys, paths, tmp_path):
 
     (tmp_path / "config.toml").write_text("[providers.codex]\nmax_concurrent = 1\n")
     (tmp_path / ".quota-router.toml").write_text(
-        '[roles.c]\nallow_wait = true\ncandidates = [{ provider = "codex", model = "sol", effort = "high" }]\n'
+        "[roles.c]\nallow_wait = true\n"
+        'candidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
     )
     sensors = {**LIVE, "codex": codex_while_a_job_starts}
     code, doc = plan_json(capsys, ["--role", "c"], paths, sensors)
@@ -412,3 +413,18 @@ def test_group_check_ignores_excluded_candidates(capsys, paths, tmp_path):
 def plan_json_noconfig(capsys, argv, paths):
     code, out = run(capsys, ["plan", "--json", *argv], paths)
     return code, json.loads(out.out)
+
+
+def test_single_pool_reading_still_needs_a_group(capsys, paths, tmp_path):
+    # A Gemini reading that holds only agy's other pool must not be used for an ungrouped Neon candidate.
+    def gemini_other_pool_only(cfg, now):
+        windows = tuple(
+            Window(name, 0, None, "test", now, group="Claude and GPT models") for name in ("weekly", "five_hour")
+        )
+        return ProviderReport("gemini", Status.OK, "test", observed_at=now, windows=windows)
+
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "gemini", model = "gemini-4-neon", effort = "high" }]\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "c"], paths, {**LIVE, "gemini": gemini_other_pool_only})
+    assert code == 2 and "roles.c.candidates[0].group is required" in out.err and "has 1 group(s)" in out.err

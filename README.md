@@ -337,8 +337,9 @@ candidates = [
 Every role needs at least one candidate: an empty `candidates` list is a configuration error (exit 2).
 
 `group` names the vendor pool whose windows limit the candidate (the GROUP column of `status`). When a
-provider's reading has more than one pool (Gemini always does; Codex does when it reports several buckets),
-every candidate for that provider must name one, or `plan` exits 2 naming the file and key. With `group` set,
+provider's reading names any pool (Codex and Gemini always do; Claude doesn't), every non-excluded candidate for
+that provider must name one, or `plan` exits 2 naming the file and key. So a candidate without `group` is never
+judged on a pool's windows, not even when the reading holds a single pool that may be the wrong one. With `group` set,
 only that pool's windows count, for both the gates and urgency; a pool missing from the reading is a **hold**.
 **Mapping models to pools is your responsibility**: quota-router can't check which pool a vendor charges a model
 to. Model names are passed through as written; `--exclude` matches them case-insensitively.
@@ -367,8 +368,8 @@ Reasons follow the threat model: windows are named by position and normalized na
 by vendor group names, unrecognized window names or bucket ids (`status` shows those in its table).
 
 1. Drop excluded models. Then, for each remaining candidate, in this order:
-   - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading has several pools and
-     the candidate names none; if it has no windows (in the candidate's `group`); if any window's reset time has
+   - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading names any pool and the
+     candidate names none; if it has no windows (in the candidate's `group`); if any window's reset time has
      already passed (the reading predates the reset); or if a window named in `stop_at` or `orchestrator_floor`
      is not in the reading. Nothing is guessed.
    - **veto** unless `allow_credits`: a window at 100%, or the vendor reports drawing on credits (Codex

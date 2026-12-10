@@ -162,8 +162,9 @@ def evaluate(
     if report.status is not Status.OK:
         return done(Verdict.HOLD, [f"{c.provider} is {report.status}: {report.reason or 'no reason given'}"])
     groups = report_groups(report)
-    if c.group is None and len(groups) > 1:
-        return done(Verdict.HOLD, [f"{c.provider} reports {len(groups)} groups; the candidate must name one"])
+    if c.group is None and groups:
+        # Without a named pool, a candidate is judged only on ungrouped windows, never on some pool's.
+        return done(Verdict.HOLD, [f"{c.provider} reports {len(groups)} group(s); the candidate must name one"])
     windows = relevant_windows(report, c)
     if not windows:
         pool = f" in group {c.group!r}" if c.group else ""

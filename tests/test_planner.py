@@ -277,7 +277,22 @@ def test_candidate_without_group_on_a_multi_pool_reading_holds():
     report = rep("gemini", win("weekly", 10, 80, group="Gemini Models"), win("weekly", 0, None, group="3p"))
     p = run_plan(role(GEMINI), {"gemini": report})
     assert p.decision is Decision.HOLD
-    assert p.reasons == ("gemini/neon: gemini reports 2 groups; the candidate must name one",)
+    assert p.reasons == ("gemini/neon: gemini reports 2 group(s); the candidate must name one",)
+
+
+def test_ungrouped_candidate_is_never_judged_on_a_pool():
+    # Even a reading with a single pool may be the wrong pool for the model: an ungrouped candidate holds.
+    other_pool = rep(
+        "gemini",
+        win("weekly", 0, None, group="Claude and GPT models"),
+        win("five_hour", 0, None, group="Claude and GPT models"),
+    )
+    p = run_plan(role(GEMINI), {"gemini": other_pool})
+    assert p.decision is Decision.HOLD
+    assert p.reasons == ("gemini/neon: gemini reports 1 group(s); the candidate must name one",)
+    # Ungrouped windows (Claude's) are still judged without a group.
+    claude = rep("claude", win("five_hour", 10, 2), win("seven_day", 10, 50))
+    assert run_plan(role(CLAUDE), {"claude": claude}).decision is Decision.RUN
 
 
 def test_group_urgency_uses_only_that_pool():

@@ -10,9 +10,9 @@
 # Role names are free-form. Model names are passed through as given (`codex -m`, `claude --model`, ...).
 #
 # `group` names the vendor pool (the GROUP column of `quota-router status`) whose windows limit the model. It is
-# required for a provider whose reading has more than one pool, and only that pool's windows count. quota-router
-# can't check which pool a model really uses: mapping each model to its pool is up to you. Codex's included
-# usage is the `codex` bucket; Gemini models use "Gemini Models", not agy's "Claude and GPT models".
+# required for a provider whose reading names any pool (Codex, Gemini), and only that pool's windows count.
+# quota-router can't check which pool a model really uses: mapping each model to its pool is up to you. Codex's
+# included usage is the `codex` bucket; Gemini models use "Gemini Models", not agy's "Claude and GPT models".
 
 [roles.coder]
 description = "Code: engine, rules, schema, scripts, tests, UI"

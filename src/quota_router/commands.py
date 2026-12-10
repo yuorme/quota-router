@@ -109,17 +109,19 @@ def _project(path: Path | None) -> Project:
 
 
 def _check_groups(project: Project, role: Role, reports: dict[str, ProviderReport], skip: set[str]) -> None:
-    """A candidate of a provider whose reading names several pools must name its pool (a config error).
+    """A candidate of a provider whose reading names any pool must name its pool (a config error), so it is
+    never judged on another pool's windows.
     Excluded candidates are not checked: they can't run either way."""
     for i, c in enumerate(role.candidates):
         if c.model.casefold() in skip:
             continue
         report = reports.get(c.provider)
         groups = report_groups(report) if report is not None else []
-        if c.group is None and len(groups) > 1:
+        if c.group is None and groups:
             raise ProjectError(
                 f"{project.path}: roles.{role.name}.candidates[{i}].group is required: the {c.provider} reading "
-                f"has {len(groups)} groups; name this candidate's pool (the GROUP column of `quota-router status`)"
+                f"has {len(groups)} group(s); name this candidate's pool "
+                "(the GROUP column of `quota-router status`)"
             )
 
 
