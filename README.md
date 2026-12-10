@@ -5,8 +5,9 @@ via Antigravity) and prints them in one normalized shape. An orchestrating agent
 which plan and model to use next, so paid quota and free resets get spent before they expire without starving
 the orchestrator.
 
-This release has the **sensors** only: `status` and `doctor`. The planner (`plan`, `log-job`, per-project
-`.quota-router.toml` roles) is the next step; see [Roadmap](#roadmap).
+Commands: the **sensors** (`status`, `doctor`) read the vendors' numbers, and the **planner** (`plan`,
+`log-job`, `jobs`, `free-resets`) picks a model for a job from per-project roles in `.quota-router.toml`; see
+[Planner](#planner).
 
 Design rules:
 
@@ -113,7 +114,8 @@ binary = "agy"
 timeout_seconds = 20
 ```
 
-Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. The
+planner's `[providers.<name>]` tables are described under [Provider limits](#provider-limits-user-config).
 
 ## `quota-router status`
 
@@ -176,6 +178,158 @@ change of meaning bumps it.
 Checks each sensor's prerequisites (binary present, file present and fresh, protocol handshake and a
 well-formed reply) and prints a fix for each failure.
 
+## Planner
+
+The planner answers one question deterministically: **for this job, which provider, model and effort should run
+it now, or when should it wait?** It spends quota you already pay for (and free resets) before it expires, never
+spends purchased credits unless you opt in, and keeps a floor for the orchestrator. It is plain code over the
+sensor readings: no LLM, no burn-rate history, no estimate of what a job will cost.
+
+### Provider limits (user config)
+
+Add a `[providers.<name>]` table to `~/.config/quota-router/config.toml` for each provider you want to limit; see
+[`examples/config.toml`](examples/config.toml). Window names are the WINDOW column of `status` (Claude reports
+`five_hour` and `seven_day`; Codex and Gemini `weekly` and, when active, `five_hour`).
+
+```toml
+[providers.claude]
+stop_at = { five_hour = 95, seven_day = 99 }   # new jobs blocked at or above these
+orchestrator = true                            # the orchestrator runs on this provider
+orchestrator_floor = { window = "five_hour", reserve = 20 }   # jobs stop at 100 - 20 = 80%
+allow_credits = false                          # the default
+max_concurrent = 2                             # running jobs, from the job log
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `stop_at` | 95 for `five_hour`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`) |
+| `orchestrator` | `false` | marks the provider the orchestrator runs on; at most one provider |
+| `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve` |
+| `allow_credits` | `false` | `true` lifts the credit veto |
+| `max_concurrent` | none | jobs that may run at once on the provider |
+
+### Roles (project config)
+
+A repository declares its roles in `.quota-router.toml`, found by walking up from the working directory (or
+`--project PATH`). Each role lists candidates in preference order. Role names are free-form. See
+[`examples/.quota-router.toml`](examples/.quota-router.toml).
+
+```toml
+[roles.reviewer]
+exclude_authors = true     # honor `plan --exclude MODEL` (otherwise --exclude is ignored, with a note)
+allow_wait = true          # without it, a role that can't start now gets `hold` rather than `wait`
+candidates = [
+  { provider = "claude", model = "opus", effort = "high" },
+  { provider = "codex", model = "gpt-6.2-sol", effort = "high" },
+  { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
+]
+```
+
+`group` limits a candidate to one vendor pool's windows (the GROUP column of `status`); windows without a group
+(Claude's) always count. Without `group`, every window the provider reports counts. Model names are passed
+through as written; `--exclude` matches them case-insensitively.
+
+### Free resets
+
+A free reset is one extra full window of a provider's weekly quota, usable before it expires. No vendor reports
+them, so you keep an inventory at `~/.config/quota-router/free-resets.toml`:
+
+```sh
+quota-router free-resets add --provider claude --expires 2026-12-15T00:00:00Z --note "promo"
+quota-router free-resets list [--json]
+quota-router free-resets use --provider claude   # after resetting in the vendor's UI; removes the soonest-expiring
+```
+
+### Decision rule
+
+Inputs: the sensor reports, the provider limits, the free-reset inventory, the role's candidates, the
+`--exclude` models, the count of running jobs per provider (from the job log) and the current time.
+
+1. Drop excluded models. Then, for each remaining candidate, in this order:
+   - **hold** if the provider's report is not `ok` (`unknown` or `stale`), if it has no windows (in the
+     candidate's `group`), or if any window's reset time has already passed (the reading predates the reset).
+     Nothing is guessed.
+   - **veto** unless `allow_credits`: a window at 100%, or the vendor reports drawing on credits (Codex
+     `ordinary_usage_allowed = false`, or a `details.is_using_overage = true` flag).
+   - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
+     or above `100 - reserve`. With several blocking windows, the latest of their resets. A blocking window with
+     no reset time is a **hold**; a configured floor window the vendor doesn't report is a **hold**.
+   - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends).
+   - otherwise the candidate can run now.
+2. Among the candidates that can run now, pick the highest **urgency**: the quota most at risk of expiring
+   unused, per hour.
+   - Weekly window: the candidate's `weekly` or `seven_day` window with a reset time (the fullest one if
+     several).
+   - `budget` = (100 − weekly used) + 100 × (free resets for that provider that expire after now and strictly
+     before the weekly reset). Resets expiring at or after the weekly reset are not counted.
+   - `deadline` = the earliest counted free-reset expiry, or else the weekly reset.
+   - `urgency` = `budget` / hours from now to `deadline`.
+
+   Ties keep the role's candidate order. A candidate without a weekly window (or whose weekly window has no reset
+   time) has no urgency and ranks after every candidate that has one, in candidate order.
+3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
+   the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
+   vetoed: **veto**. An empty role or one whose candidates are all excluded is a **hold**. A role without
+   `allow_wait = true` turns a `wait` into a **hold** whose reason gives the earliest start.
+
+**Worked example.** A reviewer role lists Codex, Gemini, Claude in that order. Codex's weekly window is 55% used
+and resets in 45 hours: budget 45, deadline 45 h, urgency 45 / 45 = 1.0 point per hour. Gemini's is 20% used and
+resets in 80 hours: 80 / 80 = 1.0. Claude's `seven_day` is 40% used and resets in 100 hours, and the inventory
+holds one Claude free reset expiring in 60 hours (before the weekly reset, so it counts): budget 60 + 100 = 160,
+deadline 60 h, urgency 160 / 60 ≈ 2.67. Claude runs. Without the free reset Claude's urgency would be
+60 / 100 = 0.6, and Codex and Gemini tie at 1.0, so Codex (first in the role's order) would run.
+
+### `quota-router plan`
+
+```
+quota-router plan --role NAME [--exclude MODEL]... [--json] [--project PATH]
+```
+
+Prints one assignment. With `--json`:
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-10T22:53:14Z",
+  "role": "coder",
+  "decision": "hold",
+  "provider": null, "model": null, "effort": null, "wait_until": null,
+  "reasons": ["claude/opus: claude is stale: ..."],
+  "considered": [
+    {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": null, "decision": "veto",
+     "wait_until": null, "urgency": null,
+     "reasons": ["codex/weekly at 100%: further use draws on credits",
+                 "vendor reports ordinary usage not allowed (credits only)"]},
+    {"provider": "gemini", "model": "gemini-4-neon", "effort": "high", "group": "Gemini Models",
+     "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
+     "reasons": ["Gemini Models/weekly at 99.92% >= stop_at 99%"]}
+  ]
+}
+```
+
+`decision` is `run`, `wait`, `hold` or `veto`; `provider`, `model` and `effort` are set only for `run`, and
+`wait_until` only for `wait` (and may be `null` then: re-plan when a running job ends). `considered` lists every
+candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, `veto` or `excluded`, plus its
+reasons and, for candidates that could run, `urgency` (`per_hour`, `budget`, `deadline`).
+
+Inside a project, `status` also prints the free-reset inventory and each role's candidates with their current
+decision. `status --json` is unchanged.
+
+### Job log
+
+```sh
+id=$(quota-router log-job start --provider codex --model gpt-6.2-sol --role coder)   # prints the job id
+quota-router log-job end "$id" --tokens 182000
+quota-router jobs [--json]
+```
+
+`start` records the provider's window percentages at that moment and `end` records them again with the change in
+each window (`null` when the window reset in between). The log is JSONL at
+`$XDG_STATE_HOME/quota-router/jobs.jsonl` (default `~/.local/state/quota-router/jobs.jsonl`). It is
+informational: the planner uses it only to count running jobs (a `start` with no `end`, started within the last
+24 hours) against `max_concurrent`. A malformed log line is an error (exit 2), because miscounting running jobs
+could overbook a provider.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -183,13 +337,17 @@ well-formed reply) and prints a fix for each failure.
 | 0 | `status`: every requested provider is `ok`. `doctor`: every check passed |
 | 1 | `doctor`: at least one check failed |
 | 2 | usage or configuration error |
-| 3 | `status`: at least one requested provider is `stale` or `unknown` |
+| 3 | `status`: at least one requested provider is `stale` or `unknown`. `plan`: hold |
+| 4 | `plan`: wait |
+| 5 | `plan`: every candidate vetoed |
+
+`plan` exits 0 when it picks a candidate to run. Errors in the user config, project config, free-reset inventory
+or job log are configuration errors (exit 2) with the file name and the problem.
 
 ## Roadmap
 
-- **PR 2, planner:** `quota-router plan` and `log-job`, with per-project `.quota-router.toml` roles (which models
-  may do which work), a no-credits veto, an orchestrator floor and a free-reset inventory. The planner will be
-  deterministic code over `sensors.collect()`.
+- Use the job log's measured deltas for reporting per role and model (still never for estimates the vendor
+  doesn't make).
 - A CodexBar adapter as an alternative sensor.
 
 ## License
