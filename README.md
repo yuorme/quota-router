@@ -46,13 +46,16 @@ server, and DNS rebinding can point a foreign name at 127.0.0.1. So the server:
 - answers only requests whose `Host` is `127.0.0.1:<port>`, `localhost:<port>` or a `[web] allowed_hosts` entry
   (otherwise 421);
 - requires, on every mutation (POST, PATCH, DELETE), the `X-QR-Token` header equal to a random token generated at
-  start (403 otherwise). The token is written into the page as `<meta name="qr-token">` and saved with mode 0600
-  as `web-token` in the state directory;
+  start (403 otherwise). The token is written into the page as `<meta name="qr-token">` and, once the port is
+  bound, saved with mode 0600 as `web-token` in the state directory (`--demo` keeps it in memory only);
 - refuses a mutation whose `Origin`, when present, isn't the request's own scheme and host (403);
-- accepts only JSON bodies (`Content-Type: application/json`, else 415) of at most 64 KiB (else 413);
+- accepts only a complete JSON object body (`Content-Type: application/json`, else 415; `{}` when there is nothing
+  to send; empty, short or non-object bodies give 400) of at most 64 KiB (else 413);
+- refuses absolute-form request targets such as `GET http://host/path` (400);
 - sends no CORS headers, so other origins can't read its answers, and sends
   `Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;
-  frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response.
+  frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and
+  `Cache-Control: no-store` on every response, error replies included.
 
 Anyone who can reach an allowed host (for example every device on your tailnet) can read the page, and can change
 settings once they load the page and its token. Share the tailnet accordingly.

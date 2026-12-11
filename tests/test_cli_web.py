@@ -1,5 +1,8 @@
 import json
+import os
 import plistlib
+import socket
+import stat
 import sys
 from datetime import timedelta
 
@@ -132,6 +135,77 @@ def test_agent_install_status_uninstall(tmp_path, capsys):
     failing = FakeLaunchctl({"bootstrap": 5, "print": 113})
     assert "failed (exit 5)" in agent.install(items, run=failing)[1]
     assert [s["loaded"] for s in agent.status(items, run=failing)] == [False, False]
+
+
+def test_agent_install_creates_the_state_dir_private(tmp_path):
+    state = tmp_path / "state" / "quota-router"
+    items = agent.agents(tmp_path / "LA", config_path=None, port=8787)
+    old = os.umask(0o022)  # a fresh directory would otherwise be 0755
+    try:
+        agent.install(items, run=None)
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(state.stat().st_mode) == 0o700
+    assert stat.S_IMODE((state / "logs").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "state").stat().st_mode) == 0o755  # only quota-router's own directory
+
+
+def test_agent_install_keeps_an_existing_state_dir(tmp_path):
+    state = tmp_path / "state" / "quota-router"
+    state.mkdir(parents=True)
+    (state / "quota.db").write_bytes(b"keep")
+    agent.install(agent.agents(tmp_path / "LA", config_path=None, port=8787), run=None)
+    assert (state / "quota.db").read_bytes() == b"keep" and (state / "logs").is_dir()
+
+
+class StopServing(KeyboardInterrupt):
+    pass
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """Run `quota-router web` up to serve_forever, then stop; records the app the server was given."""
+    from quota_router.web import server
+
+    seen = {}
+
+    def serve_forever(self, poll_interval=0.5):
+        seen["app"] = self.app
+        raise StopServing
+
+    monkeypatch.setattr(server.Server, "serve_forever", serve_forever)
+    return seen
+
+
+def test_web_writes_its_token_after_binding(tmp_path, served):
+    assert cli.main(["web", "--port", "0"]) == 0
+    token_file = tmp_path / "state" / "quota-router" / "web-token"
+    assert token_file.read_text() == served["app"].token + "\n"
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+
+
+def test_web_that_cannot_bind_keeps_the_live_token(tmp_path, served):
+    token_file = tmp_path / "state" / "quota-router" / "web-token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text("live-token\n")
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        with pytest.raises(OSError):
+            cli.main(["web", "--port", str(busy.getsockname()[1])])
+    assert token_file.read_text() == "live-token\n" and "app" not in served
+
+
+def test_demo_web_keeps_its_token_in_memory(tmp_path, served):
+    token_file = tmp_path / "state" / "quota-router" / "web-token"
+    token_file.parent.mkdir(parents=True)
+    token_file.write_text("live-token\n")
+    assert cli.main(["web", "--demo", "--port", "0"]) == 0
+    assert served["app"].demo and served["app"].token not in ("", "live-token")
+    assert token_file.read_text() == "live-token\n"
+    token_file.unlink()
+    assert cli.main(["web", "--demo", "--port", "0"]) == 0
+    assert not token_file.exists()
 
 
 def test_agent_cli_without_launchctl_writes_only_the_temp_dir(tmp_path, capsys):

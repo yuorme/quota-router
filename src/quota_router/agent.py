@@ -88,8 +88,9 @@ def _domain() -> str:
 def install(items: list[Agent], *, run: Launchctl | None, state_dir: Path | None = None) -> list[str]:
     """Write each plist (replacing a loaded one) and, with a runner, load it. Returns log lines."""
     state_dir = state_dir or default_state_dir()
-    logs = state_dir / "logs"
-    logs.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # mkdir's mode only applies to the last directory, so create the state directory itself 0700 first.
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (state_dir / "logs").mkdir(exist_ok=True, mode=0o700)
     lines = []
     for a in items:
         a.path.parent.mkdir(parents=True, exist_ok=True)

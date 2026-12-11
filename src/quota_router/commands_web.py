@@ -105,8 +105,11 @@ def cmd_web(args, config_path: Path | None, cfg: Config, sensors, paths) -> int:
     if not args.demo:
         with store.opened():  # create and migrate the database before the first request
             pass
-    save_token(token)
+    # Bind first: a second server that cannot bind must not replace the running server's token. The demo
+    # keeps its token in memory (the page gets it from index.html) and never touches the live token file.
     server = make_server(app, port, cfg.web_allowed_hosts)
+    if not args.demo:
+        save_token(token)
     bound = server.server_address[1]
     print(f"quota-router web{' (demo)' if args.demo else ''}: http://127.0.0.1:{bound}/", flush=True)
     try:
