@@ -521,7 +521,9 @@ globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
 globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
 globalThis.requestAnimationFrame = () => 0;
 globalThis.cancelAnimationFrame = () => {};
-globalThis.setInterval = () => 0; // no polling in tests
+// Timers never run on their own; a test fires the status poll with poll().
+const intervals = [];
+globalThis.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
 globalThis.setTimeout = () => 0; // the toast's auto-hide
 globalThis.clearTimeout = () => {};
 globalThis.FormData = class {
@@ -561,6 +563,7 @@ const held = () => {
 };
 const statusCalls = () => calls.filter((c) => c.method === "GET" && c.path === "/api/status").length;
 const loadPage = async () => { await import(MAIN_URL); await flush(); };
+const poll = () => intervals.find((i) => i.ms === 120000).fn(); // the page's status poll
 const out = {};
 """
 
@@ -663,6 +666,16 @@ def test_free_reset_changes_and_refresh_reload_the_plans(tmp_path: Path) -> None
         await flush();
         out.addAfter = plans.textContent;
 
+        // Add again, saved but without its audit row: a warning toast, and the change still reads as saved.
+        routes["POST /api/free-resets"] = () => ({ id: "fr-2", provider: "claude",
+          expires_at: "2026-12-21T18:00:00Z", note: null,
+          audit_error: "change saved, but its audit entry was not written (OperationalError)" });
+        add.elements.namedItem("provider").value = "claude";
+        add.elements.namedItem("expires_at").value = "2026-12-21T10:00:00";
+        await add.fire("submit");
+        await flush();
+        out.addWarnToast = [toast.textContent, toast.classList.contains("toast-warn")];
+
         // Use, twice in a row: the later status wins even when the earlier reply arrives last.
         const first = held();
         const second = held();
@@ -680,9 +693,13 @@ def test_free_reset_changes_and_refresh_reload_the_plans(tmp_path: Path) -> None
         await flush();
         out.useAfter = plans.textContent;
 
-        // Refresh: "updating…" until the refreshed status arrives.
+        // Refresh: "updating…" until the status read after the refresh arrives. Like the server, the POST
+        // records the new reading, which later status reads return.
         const refreshed = held();
-        routes["POST /api/refresh"] = () => refreshed.promise.then(() => plan("run", "codex"));
+        routes["POST /api/refresh"] = () => refreshed.promise.then(() => {
+          reply = () => plan("run", "codex");
+          return plan("run", "codex");
+        });
         byId("refresh-btn").fire("click");
         await flush();
         out.refreshDuring = plans.textContent;
@@ -693,10 +710,51 @@ def test_free_reset_changes_and_refresh_reload_the_plans(tmp_path: Path) -> None
     )
     assert out["addDuring"] == "coderupdating…" and out["addAfter"] == "coderrunClaude · gpt-6.2-sol · high"
     assert out["addToast"] == ["Added a Claude free reset.", False]
+    assert out["addWarnToast"][1]
+    assert out["addWarnToast"][0].startswith("Added a Claude free reset. Warning: change saved")
     assert out["useDuring"] == "coderupdating…"
     assert out["useToast"][1] and out["useToast"][0].startswith("Used a Claude free reset. Warning: change saved")
     assert out["useAfter"] == "coderveto"
     assert out["refreshDuring"] == "coderupdating…" and out["refreshAfter"] == "coderrunCodex · gpt-6.2-sol · high"
+
+
+def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + """
+        let reply = () => plan("run", "codex");
+        routes["GET /api/status"] = () => reply();
+        await loadPage();
+        const plans = byId("plans");
+        out.before = plans.textContent;
+
+        // Hold the refresh's collection; the poll fires meanwhile and reads the old recorded "run".
+        const collecting = held();
+        routes["POST /api/refresh"] = () => collecting.promise.then(() => {
+          reply = () => plan("veto", null); // what the refresh recorded
+          calls.push({ method: "DONE", path: "/api/refresh" });
+          return plan("veto", null);
+        });
+        byId("refresh-btn").fire("click");
+        await flush();
+        out.collecting = plans.textContent;
+        poll();
+        await flush();
+        out.afterPoll = plans.textContent;
+        collecting.release();
+        await flush();
+        out.after = plans.textContent;
+        out.toast = byId("toast").textContent;
+        const done = calls.findIndex((c) => c.method === "DONE");
+        out.readAfterPost = calls.slice(done + 1).some((c) => c.method === "GET" && c.path === "/api/status");
+        """,
+    )
+    assert out["before"] == "coderrunCodex · gpt-6.2-sol · high"
+    assert out["collecting"] == "coderupdating…"
+    assert out["afterPoll"] == "coderupdating…"  # a read that started during collection can't clear it
+    assert out["after"] == "coderveto" and out["toast"] == "Readings refreshed."
+    assert out["readAfterPost"]  # a status read started after the POST completed
 
 
 def test_ledger_edit_dialog_patches_only_what_the_user_changed(tmp_path: Path) -> None:

@@ -12,6 +12,8 @@ import { makeCommit, renderAudit, renderSettings } from "./settings.js";
 const state = { status: null, settings: null, history: null, range: "7d", updating: false };
 // Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
 let statusSeq = 0;
+// Refreshes whose POST (the collection) hasn't completed yet.
+let refreshing = 0;
 
 function report(section, err) {
   toast(`${section}: ${err.message}`, true);
@@ -28,9 +30,10 @@ function setUpdated() {
   node.title = s?.now ? localDateTime(s.now) : "";
 }
 
-function applyStatus(status) {
+// `settles`: this status may clear "updating" (false for a read that started while a refresh was collecting).
+function applyStatus(status, settles = true) {
   state.status = status;
-  state.updating = false;
+  if (settles) state.updating = false;
   syncClock(status.now);
   setUpdated();
   drawNow();
@@ -38,9 +41,11 @@ function applyStatus(status) {
 
 async function loadStatus() {
   const mine = ++statusSeq;
+  // A read that starts before a refresh's POST completes can't show what that refresh records.
+  const settles = refreshing === 0;
   try {
     const status = await api.status();
-    if (mine === statusSeq) applyStatus(status);
+    if (mine === statusSeq) applyStatus(status, settles);
   } catch (e) {
     if (mine !== statusSeq) return;
     document.getElementById("updated").textContent = "Status unavailable";
@@ -108,22 +113,26 @@ async function refresh() {
   const btn = document.getElementById("refresh-btn");
   btn.disabled = true;
   btn.textContent = "Refreshing…";
+  // Plans stay "updating" through the whole collection: polls that start meanwhile can't clear it.
   state.updating = true;
   drawNow();
-  const mine = ++statusSeq; // a poll that started earlier must not replace the refreshed status
+  refreshing += 1;
+  let ok = false;
   try {
-    const fresh = await api.refresh();
-    // The demo server echoes the request body; fall back to the recorded status.
-    if (fresh && Array.isArray(fresh.providers)) {
-      if (mine === statusSeq) applyStatus(fresh);
-    } else {
-      await loadStatus();
-    }
-    await Promise.all([loadHistory(), loadResets()]);
-    toast("Readings refreshed.");
+    await api.refresh();
+    ok = true;
   } catch (e) {
     report("Refresh", e);
-    await loadStatus(); // nothing new was recorded: show the recorded status again
+  } finally {
+    refreshing -= 1;
+  }
+  try {
+    // Started after the POST completed, so it reads what the refresh recorded (or, if it failed, what's there).
+    await loadStatus();
+    if (ok) {
+      await Promise.all([loadHistory(), loadResets()]);
+      toast("Readings refreshed.");
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = "Refresh";
