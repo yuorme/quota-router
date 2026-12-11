@@ -534,20 +534,23 @@ floor or the credit veto.
 For every `weekly`, `seven_day` and `five_hour` window of an `ok` reading, pace reads the history that
 `quota-router record` keeps (read-only: it never creates, migrates or writes the database) and fits the same
 least-squares line as the dashboard's projection, **unclamped**, over the readings of the current window since
-its last reset. Then:
+its last reset: the latest run of readings whose reset time is the live one (within an hour), so readings of a
+week ended early by a free reset never count, even when no drop in used% was recorded. Then:
 
-- `projected` = the live used% + slope × hours until the reset;
+- `projected` = the live used% + slope × hours until the reset, but never below the live used% (usage never
+  falls within a window, so a window already at its target is never cold);
 - `target` = the window's `stop_at` (or `100 - reserve` when the orchestrator floor on that window is lower),
   plus 100 for each free reset expiring after now and before that reset (weekly windows only, counted as
   urgency counts them);
 - **hot** when `projected >= target + margin`: "reached ~X h early", the hours before the reset at which the
   window reaches its target at this pace;
-- **cold** when `projected <= target - margin`: "~Y pts unused", that is `target - max(projected, used)`;
+- **cold** when `projected <= target - margin`: "~Y pts unused", that is `target - projected`;
 - **on pace** otherwise.
 
 **Thin data means no pace**, never a hold: fewer than 3 recorded readings of the current window, readings
-spanning less than `min_hours` (12 h for weekly windows, 1 h for five-hour), recorded readings that belong to an
-earlier window (their reset time differs from the live one by more than an hour), no usable slope, no history
+spanning less than `min_hours` (12 h for weekly windows, 1 h for five-hour; the dashboard's 30-minute floor does
+not apply to pace), recorded readings that belong to an earlier window (their reset time differs from the live
+one by more than an hour), no usable slope, no history
 database, a database of another schema version, or any error reading it. The plan is then exactly what the gates
 and urgency give.
 
@@ -584,8 +587,8 @@ nearest `.quota-router.toml`, or `--project`), it adds **suggestions** from each
 - a candidate whose pool is **cold** and that no role lists first: "promote `<provider/model>` in role `<R>`",
   for each role listing it.
 
-`advise` always exits 0; a usage or configuration error (including the project, the free-reset inventory and
-the job log) exits 2. With `--json` (`schema_version` 1):
+`advise` always exits 0; a usage or configuration error (including the project, a candidate missing a required
+`group` as in `plan`, the free-reset inventory and the job log) exits 2. With `--json` (`schema_version` 1):
 
 ```json
 {

@@ -368,6 +368,45 @@ def test_project_error_is_reported_not_raised(env, client):
     assert status == 200 and doc["plans"] == [] and "candidates" in doc["plans_error"]
 
 
+def test_role_pace_reads_the_app_database_once_per_request(env, client, monkeypatch):
+    """The page's database (`App.db_path`) is not beside the jobs file; pace must read it, once for all roles."""
+    from quota_router import pace
+
+    assert client.app.db_path.parent != client.app.paths.jobs.parent
+    roles = (
+        "candidates = [\n"
+        '  { provider = "claude", model = "opus", effort = "high" },\n'
+        '  { provider = "codex", model = "sol", effort = "high", group = "codex" },\n]\n'
+    )
+    (env / ".quota-router.toml").write_text(f"[roles.a]\n{roles}[roles.b]\n{roles}")
+    with store.opened(client.app.db_path) as conn:
+        # Codex: 10% at a steady rate 24 h into its week, resets in 144 h -> 70% projected vs 99: cold.
+        for i in range(13):
+            at = NOW - timedelta(hours=24 - 2 * i)
+            w = Window("weekly", 10 * i / 12, NOW + timedelta(hours=144), "file:test", at, group="codex")
+            rep = ProviderReport(
+                "codex",
+                Status.OK,
+                "file:test",
+                observed_at=at,
+                windows=(w,),
+                details={"ordinary_usage_allowed": True},
+            )
+            store.record(conn, [rep], at)
+        store.record(conn, [claude_ok(None, NOW)], NOW)  # Claude is more urgent but has no pace
+    reads = []
+    real = pace.read_points
+    monkeypatch.setattr(pace, "read_points", lambda path, now: reads.append(path) or real(path, now))
+    _, _, doc = client.get("/api/status")
+    assert reads == [client.app.db_path]
+    assert [(p["role"], p["model"]) for p in doc["plans"]] == [("a", "sol"), ("b", "sol")]
+    assert any(r.startswith("pace cold") for r in doc["plans"][0]["reasons"])
+    with (env / "config.toml").open("a") as f:
+        f.write("[pace]\nenabled = false\n")
+    _, _, doc = client.get("/api/status")
+    assert [(p["role"], p["model"]) for p in doc["plans"]] == [("a", "opus"), ("b", "opus")]
+
+
 def test_config_error_is_500_json(env, client):
     (env / "config.toml").write_text("nope = 1\n")
     status, _, doc = client.get("/api/settings")

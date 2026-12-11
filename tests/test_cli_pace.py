@@ -117,6 +117,28 @@ def test_thin_history_is_the_plan_without_pace(capsys, paths, tmp_path):
     assert (code, doc) == disabled_doc(capsys, paths, tmp_path)
 
 
+def test_an_early_free_reset_is_the_plan_without_pace(capsys, paths, tmp_path):
+    # Sol's scenario: Claude's old week (reset NOW + 48 h) read 10% and 20%; a free reset at NOW - 2 h started a
+    # new week (reset NOW + 166 h) read once, at 25%. Live: Claude 26% (urgency 0.44 pts/h), Codex 35% resetting
+    # in 160 h (0.40 pts/h). Fitting the old readings made Claude hot (~130%) and routed to Codex.
+    (tmp_path / ".quota-router.toml").write_text(FLIP)
+    paths.db.parent.mkdir(parents=True)
+    with store.opened(paths.db) as conn:
+        for at, used, reset_in in [(-25, 10, 48), (-13, 20, 48), (-1, 25, 166)]:
+            store.record(conn, [claude(used, reset_in, h(at))], h(at))
+    sensors = {
+        "claude": lambda c, n: claude(26, 166),
+        "codex": lambda c, n: codex(35, 160),
+        "gemini": gemini_unknown,
+    }
+    code, out = run(capsys, ["plan", "--role", "c", "--json"], paths, sensors)
+    doc = json.loads(out.out)
+    assert code == 0 and doc["model"] == "opus" and [c["pace"] for c in doc["considered"]] == [None, None]
+    (tmp_path / "off.toml").write_text("[pace]\nenabled = false\n")
+    off_code, off = run(capsys, ["--config", "off.toml", "plan", "--role", "c", "--json"], paths, sensors)
+    assert (code, doc) == (off_code, json.loads(off.out))
+
+
 def test_status_shows_a_pace_line_per_provider(capsys, paths, tmp_path):
     record(paths, codex, 10, 24, 144)
     code, out = run(capsys, ["status"], paths, SENSORS)
@@ -239,6 +261,21 @@ def test_advise_configuration_errors_exit_2(capsys, paths, tmp_path, argv, files
         (tmp_path / name).write_text(text)
     code, out = run(capsys, argv, paths, ADVISE_SENSORS)
     assert code == 2 and message in out.err and out.out == ""
+
+
+def test_advise_fails_like_plan_on_a_missing_group(capsys, paths, tmp_path):
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.g]\ncandidates = [{ provider = "gemini", model = "pro", effort = "high" }]\n'
+    )
+    pooled = Window("daily", 10, h(20), "test", NOW, group="pro")
+    sensors = {
+        **ADVISE_SENSORS,
+        "gemini": lambda c, n: ProviderReport("gemini", Status.OK, "test", observed_at=NOW, windows=(pooled,)),
+    }
+    plan_code, plan_out = run(capsys, ["plan", "--role", "g"], paths, sensors)
+    code, out = run(capsys, ["advise"], paths, sensors)
+    assert plan_code == code == 2 and out.out == ""
+    assert "roles.g.candidates[0].group is required" in out.err and out.err == plan_out.err
 
 
 def test_advise_with_pace_disabled(capsys, paths, tmp_path):

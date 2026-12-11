@@ -1,7 +1,8 @@
 """Planner commands: `plan`, `advise`, `log-job`, `jobs`, `free-resets`, and the planner part of `status`.
 
 Exit codes for `plan`: 0 run, 4 wait, 3 hold, 5 every candidate vetoed, 2 usage or configuration error.
-`advise` is advisory: 0 always, 2 on a usage or configuration error.
+`advise` is advisory: 0 always, 2 on a usage or configuration error (including a candidate missing a required
+group, as in `plan`).
 """
 
 from __future__ import annotations
@@ -594,9 +595,8 @@ def cmd_advise(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -
         by_key = pacing.pace_map(assessed)
         plans = []
         for name, role in project.roles.items():
-            p, _ = _plan_role(
-                project, name, [], cfg, now, None, paths, by_provider, check_groups=False, pace_by_key=by_key
-            )
+            # A candidate missing its required group is a configuration error here, as in `plan` (exit 2).
+            p, _ = _plan_role(project, name, [], cfg, now, None, paths, by_provider, pace_by_key=by_key)
             plans.append((role, p))
         suggestions = suggest(plans)
     if args.json:
