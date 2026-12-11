@@ -1,0 +1,393 @@
+"""History store: $XDG_STATE_HOME/quota-router/quota.db (SQLite, WAL), written by `quota-router record`.
+
+Each `record` saves every provider's reading as one `snapshots` row (the full status object in `report_json`,
+so `/api/status` can rebuild it) and one `snapshot_windows` row per window (for history queries). The ledger and
+the audit trail live in the same file.
+
+Every write runs in a `BEGIN IMMEDIATE` transaction with a busy timeout, so concurrent `record` runs, the web
+server and the ledger CLI serialize instead of failing or corrupting the file. Migrations are forward-only and
+run inside the same kind of transaction, re-reading the schema version once the write lock is held. The
+database file and its directory are created with modes 0600 and 0700.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .config import default_state_dir
+from .model import Credits, ProviderReport, Status, Window, report_to_dict, unknown
+
+DB_FILE = "quota.db"
+BUSY_TIMEOUT_MS = 30_000
+
+MIGRATIONS: tuple[str, ...] = (
+    # 1: snapshots, windows, ledger, audit.
+    """
+    CREATE TABLE snapshots (
+        id INTEGER PRIMARY KEY,
+        observed_at TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ok', 'stale', 'unknown')),
+        reason TEXT,
+        source TEXT NOT NULL,
+        credits_json TEXT,
+        details_json TEXT,
+        report_json TEXT NOT NULL
+    );
+    CREATE INDEX snapshots_provider_observed ON snapshots (provider, observed_at);
+    CREATE INDEX snapshots_provider_recorded ON snapshots (provider, recorded_at);
+    CREATE TABLE snapshot_windows (
+        snapshot_id INTEGER NOT NULL REFERENCES snapshots (id) ON DELETE CASCADE,
+        grp TEXT,
+        name TEXT NOT NULL,
+        used_percent REAL NOT NULL,
+        resets_at TEXT,
+        observed_at TEXT NOT NULL
+    );
+    CREATE INDEX snapshot_windows_snapshot ON snapshot_windows (snapshot_id);
+    CREATE TABLE ledger (
+        id INTEGER PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        pr INTEGER,
+        issue INTEGER,
+        kind TEXT NOT NULL CHECK (kind IN ('code', 'fix', 'review', 'plan', 'data', 'other')),
+        round INTEGER,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        effort TEXT,
+        tokens INTEGER,
+        started_at TEXT,
+        ended_at TEXT,
+        usd_estimate REAL,
+        verdict TEXT CHECK (verdict IS NULL OR verdict IN ('approve', 'request_changes')),
+        blockers INTEGER,
+        note TEXT,
+        deleted INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX ledger_repo_pr ON ledger (repo, pr);
+    CREATE TABLE audit (
+        id INTEGER PRIMARY KEY,
+        at TEXT NOT NULL,
+        actor TEXT NOT NULL CHECK (actor IN ('web', 'cli')),
+        action TEXT NOT NULL,
+        target TEXT,
+        old_json TEXT,
+        new_json TEXT
+    );
+    """,
+)
+SCHEMA_VERSION = len(MIGRATIONS)
+
+
+class StoreError(RuntimeError):
+    pass
+
+
+def default_db_path() -> Path:
+    return default_state_dir() / DB_FILE
+
+
+def db_time(dt: datetime) -> str:
+    """Fixed-width UTC text, so string order is time order in SQL comparisons."""
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_db_time(text: str | None) -> datetime | None:
+    return None if text is None else datetime.fromisoformat(text)
+
+
+def _private_file(path: Path) -> None:
+    """Create the directory (0700) and the database file (0600) before SQLite opens it; its -wal and -shm
+    files take the database file's mode."""
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    os.close(fd)
+
+
+def connect(path: Path | None = None) -> sqlite3.Connection:
+    """Open (creating if needed) and migrate the store. Autocommit mode: writes go through `transaction`."""
+    path = (path or default_db_path()).expanduser()
+    _private_file(path)
+    conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA foreign_keys = ON")
+        _migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def opened(path: Path | None = None) -> Iterator[sqlite3.Connection]:
+    conn = connect(path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """BEGIN IMMEDIATE ... COMMIT, rolled back on any exception."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    if current == SCHEMA_VERSION:
+        return
+    with transaction(conn):
+        current = conn.execute("PRAGMA user_version").fetchone()[0]  # re-read under the write lock
+        if current > SCHEMA_VERSION:
+            raise StoreError(
+                f"database schema version {current} is newer than this quota-router ({SCHEMA_VERSION})"
+            )
+        for version in range(current, SCHEMA_VERSION):
+            for statement in MIGRATIONS[version].split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+# --- snapshots -------------------------------------------------------------------------------------------
+
+
+def record(conn: sqlite3.Connection, reports: list[ProviderReport], recorded_at: datetime) -> list[int]:
+    """Save one collection (every report) in one transaction. Returns the snapshot ids."""
+    ids = []
+    with transaction(conn):
+        for r in reports:
+            doc = report_to_dict(r)
+            cur = conn.execute(
+                "INSERT INTO snapshots (observed_at, recorded_at, provider, status, reason, source, credits_json,"
+                " details_json, report_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    db_time(r.observed_at or recorded_at),
+                    db_time(recorded_at),
+                    r.provider,
+                    str(r.status),
+                    r.reason,
+                    r.source,
+                    None if doc["credits"] is None else json.dumps(doc["credits"]),
+                    json.dumps(doc["details"]) if doc["details"] else None,
+                    json.dumps(doc),
+                ),
+            )
+            ids.append(cur.lastrowid)
+            conn.executemany(
+                "INSERT INTO snapshot_windows (snapshot_id, grp, name, used_percent, resets_at, observed_at)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        cur.lastrowid,
+                        w.group,
+                        w.name,
+                        w.used_percent,
+                        None if w.resets_at is None else db_time(w.resets_at),
+                        db_time(w.observed_at),
+                    )
+                    for w in r.windows
+                ],
+            )
+    return ids
+
+
+def _time(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("time must be a string")
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        raise ValueError("time has no offset")
+    return dt.astimezone(UTC)
+
+
+def report_from_dict(doc: dict) -> ProviderReport:
+    """Rebuild a report saved by `record` (our own report_to_dict output). Raises on any malformed field."""
+    windows = tuple(
+        Window(
+            name=str(w["name"]),
+            used_percent=float(w["used_percent"]),
+            resets_at=_time(w["resets_at"]),
+            source=str(w["source"]),
+            observed_at=_time(w["observed_at"]),
+            group=w["group"],
+            window_minutes=w["window_minutes"],
+        )
+        for w in doc["windows"]
+    )
+    credits = doc["credits"]
+    return ProviderReport(
+        provider=str(doc["provider"]),
+        status=Status(doc["status"]),
+        source=str(doc["source"]),
+        reason=doc["reason"],
+        observed_at=_time(doc["observed_at"]),
+        windows=windows,
+        credits=None
+        if credits is None
+        else Credits(bool(credits["has_credits"]), bool(credits["unlimited"]), credits["balance"]),
+        details=dict(doc["details"]),
+    )
+
+
+@dataclass(frozen=True)
+class Recorded:
+    report: ProviderReport
+    recorded_at: datetime
+
+
+def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict[str, Recorded]:
+    """Each provider's most recently recorded report, as recorded (callers re-finalize it against now).
+    An unreadable row becomes an `unknown` report rather than an error."""
+    out = {}
+    for provider in providers:
+        row = conn.execute(
+            "SELECT report_json, recorded_at FROM snapshots WHERE provider = ? ORDER BY recorded_at DESC, id DESC"
+            " LIMIT 1",
+            (provider,),
+        ).fetchone()
+        if row is None:
+            continue
+        try:
+            report = report_from_dict(json.loads(row["report_json"]))
+        except (ValueError, KeyError, TypeError):
+            report = unknown(provider, "store", "recorded snapshot is unreadable")
+        out[provider] = Recorded(report, parse_db_time(row["recorded_at"]))
+    return out
+
+
+@dataclass(frozen=True)
+class Point:
+    provider: str
+    group: str | None
+    window: str
+    at: datetime
+    used_percent: float
+    resets_at: datetime | None
+
+
+def window_points(conn: sqlite3.Connection, since: datetime, until: datetime) -> list[Point]:
+    """Every recorded window reading (from non-unknown snapshots) observed in [since, until], oldest first."""
+    rows = conn.execute(
+        "SELECT s.provider, w.grp, w.name, w.observed_at, w.used_percent, w.resets_at FROM snapshot_windows w"
+        " JOIN snapshots s ON s.id = w.snapshot_id"
+        " WHERE s.status != 'unknown' AND w.observed_at >= ? AND w.observed_at <= ?"
+        " ORDER BY w.observed_at, s.id",
+        (db_time(since), db_time(until)),
+    ).fetchall()
+    return [
+        Point(
+            r["provider"],
+            r["grp"],
+            r["name"],
+            parse_db_time(r["observed_at"]),
+            r["used_percent"],
+            parse_db_time(r["resets_at"]),
+        )
+        for r in rows
+    ]
+
+
+def credit_points(conn: sqlite3.Connection, since: datetime, until: datetime) -> list[tuple[str, datetime, str]]:
+    """(provider, observed_at, balance string) for every recorded credit balance in [since, until]."""
+    rows = conn.execute(
+        "SELECT provider, observed_at, credits_json FROM snapshots WHERE credits_json IS NOT NULL"
+        " AND status != 'unknown' AND observed_at >= ? AND observed_at <= ? ORDER BY observed_at, id",
+        (db_time(since), db_time(until)),
+    ).fetchall()
+    out = []
+    for r in rows:
+        try:
+            balance = json.loads(r["credits_json"]).get("balance")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(balance, str):
+            out.append((r["provider"], parse_db_time(r["observed_at"]), balance))
+    return out
+
+
+def nearest_windows(
+    conn: sqlite3.Connection, provider: str, at: datetime, *, before: bool, max_gap_seconds: float
+) -> list[sqlite3.Row] | None:
+    """The windows of the provider's non-unknown snapshot nearest `at` (at or before it, or at or after it),
+    within `max_gap_seconds`; None when there is none."""
+    op, order = ("<=", "DESC") if before else (">=", "ASC")
+    row = conn.execute(
+        f"SELECT id, observed_at FROM snapshots WHERE provider = ? AND status != 'unknown' AND observed_at {op} ?"
+        f" ORDER BY observed_at {order}, id {order} LIMIT 1",
+        (provider, db_time(at)),
+    ).fetchone()
+    if row is None:
+        return None
+    gap = abs((parse_db_time(row["observed_at"]) - at).total_seconds())
+    if gap > max_gap_seconds:
+        return None
+    return conn.execute(
+        "SELECT grp, name, used_percent, resets_at FROM snapshot_windows WHERE snapshot_id = ? ORDER BY rowid",
+        (row["id"],),
+    ).fetchall()
+
+
+# --- audit -----------------------------------------------------------------------------------------------
+
+
+def add_audit(
+    conn: sqlite3.Connection,
+    *,
+    at: datetime,
+    actor: str,
+    action: str,
+    target: str | None,
+    old: object,
+    new: object,
+) -> None:
+    """Append one audit row. Call inside the transaction that makes the change when there is one."""
+    conn.execute(
+        "INSERT INTO audit (at, actor, action, target, old_json, new_json) VALUES (?, ?, ?, ?, ?, ?)",
+        (db_time(at), actor, action, target, json.dumps(old), json.dumps(new)),
+    )
+
+
+def list_audit(conn: sqlite3.Connection, limit: int) -> list[dict]:
+    from .model import iso
+
+    rows = conn.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "at": iso(parse_db_time(r["at"]).replace(microsecond=0)),
+            "actor": r["actor"],
+            "action": r["action"],
+            "target": r["target"],
+            "old": json.loads(r["old_json"]) if r["old_json"] is not None else None,
+            "new": json.loads(r["new_json"]) if r["new_json"] is not None else None,
+        }
+        for r in rows
+    ]

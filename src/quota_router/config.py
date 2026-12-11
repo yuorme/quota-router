@@ -20,6 +20,18 @@ binary = "agy"
 timeout_seconds = 20
 
 [providers.<name>]             # planning limits per provider; see policy.py
+
+[web]                          # `quota-router web`
+port = 8787                    # binds 127.0.0.1 only
+allowed_hosts = []             # extra Host header values, e.g. the `tailscale serve` name
+project = "~/repo/.quota-router.toml"   # optional: show this project's role plans
+
+[prices."gpt-6.2-sol"]         # ledger: blended API-equivalent price per million tokens
+usd_per_mtok = 4.0
+estimated = true
+source = "https://..."
+
+overrides.json beside the config file is layered on top (see overrides.py).
 """
 
 from __future__ import annotations
@@ -31,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ._checks import finite_number
+from .overrides import OverrideError, overrides_path_for, read_overrides, validate
 from .policy import PolicyError, ProviderPolicy, parse_providers
 
 DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml")
@@ -38,6 +51,15 @@ DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml")
 
 class ConfigError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class Price:
+    """A blended API-equivalent price per million tokens, for the ledger's usd_estimate (display only)."""
+
+    usd_per_mtok: float
+    estimated: bool = True
+    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,6 +79,12 @@ class Config:
     gemini_binary: str = "agy"
     gemini_timeout_seconds: float = 20.0
     providers: dict[str, ProviderPolicy] = field(default_factory=dict)
+    web_port: int = 8787
+    web_allowed_hosts: tuple[str, ...] = ()
+    web_project: Path | None = None
+    prices: dict[str, Price] = field(default_factory=dict)
+    # Keys set by overrides.json (after validation), for `status` to mark them.
+    overrides: dict[str, object] = field(default_factory=dict)
 
 
 def default_state_dir() -> Path:
@@ -100,7 +128,7 @@ def _text(value: object, key: str) -> str:
 def parse_config(data: dict) -> Config:
     """Build a Config from parsed TOML. Unknown keys are rejected so typos don't silently fall back."""
     allowed = {
-        "": {"max_age_seconds", "claude", "codex", "gemini", "providers"},
+        "": {"max_age_seconds", "claude", "codex", "gemini", "providers", "web", "prices"},
         "claude": {
             "rate_limits_file",
             "probe",
@@ -142,7 +170,61 @@ def parse_config(data: dict) -> Config:
             kwargs["providers"] = parse_providers(data["providers"])
         except PolicyError as e:
             raise ConfigError(str(e)) from e
+    if "web" in data:
+        kwargs.update(_web_section(data["web"]))
+    if "prices" in data:
+        kwargs["prices"] = _prices(data["prices"])
     return Config(**{**cfg.__dict__, **kwargs})
+
+
+def _web_section(section: object) -> dict[str, object]:
+    if not isinstance(section, dict):
+        raise ConfigError("[web] must be a table")
+    for key in section:
+        if key not in {"port", "allowed_hosts", "project"}:
+            raise ConfigError(f"unknown key web.{key}")
+    kwargs: dict[str, object] = {}
+    if "port" in section:
+        port = section["port"]
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ConfigError(f"web.port must be a whole number from 1 to 65535, got {port!r}")
+        kwargs["web_port"] = port
+    if "allowed_hosts" in section:
+        hosts = section["allowed_hosts"]
+        if not isinstance(hosts, list):
+            raise ConfigError("web.allowed_hosts must be a list of host names")
+        for i, host in enumerate(hosts):
+            if not isinstance(host, str) or not host or any(c.isspace() or c in "/@" for c in host):
+                raise ConfigError(f"web.allowed_hosts[{i}] must be a host name (optionally :port), got {host!r}")
+        kwargs["web_allowed_hosts"] = tuple(h.lower() for h in hosts)
+    if "project" in section:
+        kwargs["web_project"] = Path(_text(section["project"], "web.project")).expanduser()
+    return kwargs
+
+
+def _prices(table: object) -> dict[str, Price]:
+    if not isinstance(table, dict):
+        raise ConfigError('[prices] must be a table of [prices."<model id>"] tables')
+    prices = {}
+    for model, entry in table.items():
+        key = f"prices.{model!r}"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"[{key}] must be a table")
+        for k in entry:
+            if k not in {"usd_per_mtok", "estimated", "source"}:
+                raise ConfigError(f"unknown key {key}.{k}")
+        if "usd_per_mtok" not in entry:
+            raise ConfigError(f"{key} is missing usd_per_mtok")
+        price = finite_number(entry["usd_per_mtok"])
+        if price is None or price < 0:
+            got = entry["usd_per_mtok"]
+            raise ConfigError(f"{key}.usd_per_mtok must be a finite number of at least 0, got {got!r}")
+        estimated = entry.get("estimated", True)
+        if not isinstance(estimated, bool):
+            raise ConfigError(f"{key}.estimated must be true or false, got {estimated!r}")
+        source = _text(entry["source"], f"{key}.source") if "source" in entry else None
+        prices[model] = Price(usd_per_mtok=price, estimated=estimated, source=source)
+    return prices
 
 
 def _claude_section(section: dict) -> dict[str, object]:
@@ -163,19 +245,46 @@ def _claude_section(section: dict) -> dict[str, object]:
     return kwargs
 
 
-def load_config(path: Path | None = None) -> Config:
-    """Load the user config. A missing default file means defaults; a missing explicit file is an error."""
+@dataclass(frozen=True)
+class Layers:
+    """The parsed config.toml, the overrides layered on it, and the effective Config."""
+
+    config_path: Path
+    overrides_path: Path
+    raw: dict
+    overrides: dict[str, object]
+    config: Config
+
+
+def load_layers(path: Path | None = None) -> Layers:
+    """Load config.toml, then overrides.json beside it. A missing default config file means defaults; a missing
+    explicit one is an error. A missing overrides file means no overrides; an invalid one is an error naming the
+    file and the key."""
     explicit = path is not None
     path = (path or DEFAULT_CONFIG_PATH).expanduser()
-    if not path.exists():
-        if explicit:
-            raise ConfigError(f"{path}: not found")
-        return Config()
+    data: dict = {}
+    if path.exists():
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            raise ConfigError(f"{path}: {e}") from e
+    elif explicit:
+        raise ConfigError(f"{path}: not found")
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        raise ConfigError(f"{path}: {e}") from e
-    try:
-        return parse_config(data)
+        base = parse_config(data)
     except ConfigError as e:
         raise ConfigError(f"{path}: {e}") from e
+    opath = overrides_path_for(path)
+    try:
+        values = read_overrides(opath)
+        cfg = validate(data, values, parse_config, str(opath)) if values else base
+    except OverrideError as e:
+        raise ConfigError(str(e)) from e
+    if values:
+        cfg = Config(**{**cfg.__dict__, "overrides": dict(values)})
+    return Layers(config_path=path, overrides_path=opath, raw=data, overrides=dict(values), config=cfg)
+
+
+def load_config(path: Path | None = None) -> Config:
+    """The effective config: config.toml with overrides.json applied (see load_layers)."""
+    return load_layers(path).config
