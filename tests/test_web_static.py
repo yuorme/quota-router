@@ -581,6 +581,33 @@ const plan = (decision, provider) => ({ now: NOW, schema_version: 1, providers: 
 """
 
 
+def test_now_card_shows_the_project_error_instead_of_no_roles(tmp_path: Path) -> None:
+    # #9 r1 B5: an empty role makes /api/status (v1) return no plans plus plans_error; the card shows that error
+    # as text, not "The project defines no roles."
+    out = run_page(
+        tmp_path,
+        """
+        const error = "/p/.quota-router.toml: roles.reviewer.candidates must be a non-empty list <b>x</b>";
+        let reply = { now: NOW, schema_version: 1, providers: [], plans: [], plans_error: error };
+        routes["GET /api/status"] = () => reply;
+        await loadPage();
+        const plans = byId("plans");
+        out.withError = plans.textContent;
+        out.items = plans.querySelectorAll("li").length;
+        out.markup = plans.querySelectorAll("b").length;
+        reply = { now: NOW, schema_version: 1, providers: [], plans: [] };
+        poll();
+        await flush();
+        out.withoutError = plans.textContent;
+        """,
+    )
+    assert out["withError"] == (
+        "Project error: /p/.quota-router.toml: roles.reviewer.candidates must be a non-empty list <b>x</b>"
+    )
+    assert out["items"] == 1 and out["markup"] == 0  # one text item; the error is never parsed as markup
+    assert out["withoutError"] == "The project defines no roles."
+
+
 def test_setting_change_marks_plans_updating_and_reloads_status(tmp_path: Path) -> None:
     out = run_page(
         tmp_path,

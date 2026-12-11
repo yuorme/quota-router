@@ -20,8 +20,8 @@ Claude Code prints a `rate_limit_event` whose `rate_limit_info.unifiedWindows.<f
 
 Assumptions (from Claude Code 2.1.326 stream-json output on 2026-12-10), enforced so changes show as unknown:
 - every stdout line is a JSON object; the stream ends with a `result` whose `is_error` is false;
-- the last `rate_limit_event` wins; every `unifiedWindows` entry needs `utilization` in [0, 1] and an integer
-  `resetsAt`;
+- every `rate_limit_event` is validated (one malformed event makes the stream unknown) and the last one wins;
+  every `unifiedWindows` entry needs `utilization` in [0, 1] and an integer `resetsAt`;
 - `status`, `overageStatus`, `overageEnabled`, `isUsingOverage` and `overageDisabledReason` are optional and
   reported as typed details when present.
 """
@@ -163,7 +163,12 @@ def parse_stream(stdout: bytes, *, now: datetime, max_age_seconds: float) -> tup
     events = [m for m in messages if m.get("type") == "rate_limit_event"]
     if not events:
         return unknown(PROVIDER, SOURCE, "probe output has no rate_limit_event"), None
-    event = events[-1]
+    # Every event is validated on its own first: one malformed or empty event makes the whole stream unknown.
+    for i, e in enumerate(events):
+        checked = parse_event(e, source=SOURCE, observed_at=now, now=now, max_age_seconds=max_age_seconds)
+        if checked.status is Status.UNKNOWN:
+            return replace(checked, reason=f"rate_limit_event {i}: {checked.reason}"), None
+    event = events[-1]  # the last valid event decides the windows
     # Overage reported by ANY event in the stream is kept: a later partial event can't clear it.
     overage = [
         boolean(e["rate_limit_info"]["isUsingOverage"], "event.rate_limit_info.isUsingOverage")

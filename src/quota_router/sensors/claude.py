@@ -107,6 +107,27 @@ def overage_live(r: ProviderReport, now: datetime) -> bool:
     return not resets or max(resets) > now
 
 
+def _lapsed_extra_windows(
+    usable: list[ProviderReport], chosen: dict[str, Window], now: datetime, max_age: float
+) -> int:
+    """Extra windows (not five_hour or seven_day, which `missing` covers) read within max_age whose reset has
+    passed, with no fresh reading of the same window. The reading predates the reset, so what the window holds
+    now is unknown until a new reading arrives; the merge must not drop it into an ok result. Older windows are
+    left out: their source is stale anyway, and a status line file that is no longer written would otherwise
+    keep the probe from ever being ok."""
+    names = {
+        w.name
+        for r in usable
+        for w in r.windows
+        if w.name not in chosen
+        and w.name not in REQUIRED_WINDOWS
+        and w.resets_at is not None
+        and w.resets_at <= now
+        and (now - w.observed_at).total_seconds() <= max_age
+    }
+    return len(names)
+
+
 def _merge_details(fresh: list[ProviderReport], usable: list[ProviderReport], now: datetime) -> dict:
     details: dict[str, str | int | bool | None] = {}
     # is_using_overage: the newest relevant reading wins (ties go to true); a true reading stays relevant
@@ -136,6 +157,7 @@ def select(reports: list[ProviderReport], now: datetime, max_age_seconds: float)
     - Billing flags: `is_using_overage` from the newest relevant reading (a true one stays relevant until its
       earliest reset); `overage_enabled` OR-ed over fresh sources; text flags from the newest fresh source.
     - ok only when both five_hour and seven_day are covered; otherwise stale, naming the missing windows.
+      An extra window read within max_age whose reset has passed, with no fresh reading of it, is also stale.
       With no candidate window at all: the freshest stale reading, or unknown.
     """
     checked = [finalize(r, now, max_age_seconds) for r in reports]
@@ -153,11 +175,16 @@ def select(reports: list[ProviderReport], now: datetime, max_age_seconds: float)
     if chosen:
         windows = tuple(chosen[name] for name in sorted(chosen))
         missing = [name for name in REQUIRED_WINDOWS if name not in chosen]
+        gaps = [f"no fresh {', '.join(missing)} window"] if missing else []
+        lapsed = _lapsed_extra_windows(usable, chosen, now, max_age_seconds)
+        if lapsed:
+            # Vendor window names are never echoed in a reason; only the count.
+            gaps.append(f"{lapsed} extra window(s) reset after the last reading, with no fresh reading since")
         report = ProviderReport(
             provider=PROVIDER,
-            status=Status.STALE if missing else Status.OK,
+            status=Status.STALE if gaps else Status.OK,
             source=" + ".join(sorted({w.source for w in windows})),
-            reason="; ".join([f"no fresh {', '.join(missing)} window", *reasons]) if missing else None,
+            reason="; ".join([*gaps, *reasons]) if gaps else None,
             observed_at=min(w.observed_at for w in windows),
             windows=windows,
             details=_merge_details(fresh, usable, now),

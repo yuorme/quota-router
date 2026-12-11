@@ -19,6 +19,11 @@ from .project import Candidate, Role
 
 WEEKLY_NAMES = ("weekly", "seven_day")
 
+# `plan --json` has its own schema version (`status --json` stays at model.SCHEMA_VERSION). Version 2 replaced
+# version 1's `urgency.budget` (weekly remainder plus every counted free reset) with `urgency.at_risk` (the quota
+# expiring unused by the highest-scoring deadline).
+PLAN_SCHEMA_VERSION = 2
+
 
 class Decision(StrEnum):
     RUN = "run"
@@ -271,8 +276,6 @@ def plan(
         considered[best_pos] = Considered(best.candidate, Verdict.RUN, (chosen,), None, best.urgency)
         return finish(Decision.RUN, best.candidate, None, [chosen])
 
-    if not role.candidates:
-        return finish(Decision.HOLD, None, None, [f"role {role.name} has no candidates"])
     if all(item.verdict is Verdict.EXCLUDED for item in considered):
         return finish(Decision.HOLD, None, None, ["every candidate is excluded"])
 

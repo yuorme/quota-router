@@ -6,6 +6,8 @@ import pytest
 from conftest import MAX_AGE, fixture_bytes
 from quota_router.config import Config
 from quota_router.model import ProviderReport, Status, Window, unknown
+from quota_router.planner import Decision, plan
+from quota_router.project import Candidate, Role
 from quota_router.sensors import claude, claude_probe, read_claude
 from quota_router.sensors._proc import RunResult
 
@@ -450,3 +452,100 @@ def test_overage_from_any_event_in_the_stream_is_kept():  # R3-3
     report, _ = stream("probe_overage_then_partial.jsonl")
     assert report.status is Status.OK
     assert report.details["is_using_overage"] is True
+
+
+_LIVE_LINES = LIVE.splitlines()
+(_EVENT_LINE,) = [n for n, line in enumerate(_LIVE_LINES) if b'"rate_limit_event"' in line]
+
+
+def live_event(windows: dict | None = None) -> dict:
+    """The live rate_limit_event, optionally with `windows` (name -> {utilization, resetsAt}) as unifiedWindows."""
+    event = json.loads(_LIVE_LINES[_EVENT_LINE])
+    if windows is not None:
+        event["rate_limit_info"]["unifiedWindows"] = windows
+    return event
+
+
+def live_stream(*events: dict) -> bytes:
+    """The live probe output with its rate_limit_event replaced by `events`, in order."""
+    encoded = [json.dumps(e).encode() for e in events]
+    return b"\n".join([*_LIVE_LINES[:_EVENT_LINE], *encoded, *_LIVE_LINES[_EVENT_LINE + 1 :]])
+
+
+def at(hours: float) -> int:
+    return int((NOW + timedelta(hours=hours)).timestamp())
+
+
+def claude_plan(report):
+    merged = claude.select([report], NOW, MAX_AGE)
+    return plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": merged}, {}, [], {}, NOW)
+
+
+def test_last_event_decides_and_a_stream_overage_veto_survives(tmp_path, monkeypatch):  # #9 r3, as on main
+    # At T a probe's first event has the healthy required windows, an extra window at 100% whose reset passed
+    # 120 s ago and isUsingOverage false; its last event has only the required windows and isUsingOverage true.
+    # The last event decides the windows, so the overage flag stays live until those windows reset. At T+901 s
+    # (cache older than max_age) a fresh status line file covers both required windows: the provider keeps the
+    # flag, the planner vetoes, and a forced refresh doesn't run a probe.
+    required = {
+        "five_hour": {"utilization": 0.1, "resetsAt": at(2)},
+        "seven_day": {"utilization": 0.2, "resetsAt": at(48)},
+    }
+    first = live_event({**required, "secret_extra": {"utilization": 1.0, "resetsAt": at(-120 / 3600)}})
+    first["rate_limit_info"]["isUsingOverage"] = False
+    last = live_event(required)
+    last["rate_limit_info"]["isUsingOverage"] = True
+    run = FakeRunner(RunResult(0, live_stream(first, last), b""))
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path, claude_probe=True, max_age_seconds=900)
+    at_t = read_claude(cfg, NOW)  # no status line file yet, so the probe runs
+    assert len(run.calls) == 1 and at_t.status is Status.OK
+    assert {w.name for w in at_t.windows} == {"five_hour", "seven_day"}
+    assert at_t.details["is_using_overage"] is True
+
+    later = NOW + timedelta(seconds=901)
+    src = int(later.timestamp()) - 5
+    fresh = {
+        "five_hour": {"used_percentage": 10, "resets_at": at(2), "source_at": src},
+        "seven_day": {"used_percentage": 20, "resets_at": at(48), "source_at": src},
+    }
+    (tmp_path / "rl.json").write_text(json.dumps(fresh))
+    r = read_claude(cfg, later)
+    assert r.status is Status.OK and r.details["is_using_overage"] is True
+    p = plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": r}, {}, [], {}, later)
+    assert p.decision is Decision.VETO
+    assert p.reasons == ("claude/opus: vendor reports usage is drawing on overage credits",)
+    force_cfg = make_cfg(tmp_path, claude_probe=True, max_age_seconds=900, claude_probe_force=True)
+    forced = read_claude(force_cfg, later)
+    assert len(run.calls) == 1  # the overage veto keeps the forced refresh from probing
+    assert forced.details["is_using_overage"] is True
+
+
+HEALTHY = {
+    "five_hour": {"utilization": 0.1, "resetsAt": at(1)},
+    "seven_day": {"utilization": 0.2, "resetsAt": at(1)},
+}
+
+
+@pytest.mark.parametrize(
+    ("events", "needle"),
+    [
+        # #9 r2: a healthy event, then one with no windows.
+        ([live_event(HEALTHY), live_event({})], "rate_limit_event 1: rate_limit_event has no windows"),
+        # #9 r2: a malformed seven_day (string utilization), then a valid event with only seven_day.
+        (
+            [
+                live_event({**HEALTHY, "seven_day": {"utilization": "0.2", "resetsAt": at(100)}}),
+                live_event({"seven_day": {"utilization": 0.2, "resetsAt": at(100)}}),
+            ],
+            "rate_limit_event 0: event.rate_limit_info.unifiedWindows.seven_day.utilization",
+        ),
+    ],
+    ids=["empty-windows", "string-utilization-then-valid"],
+)
+def test_a_malformed_event_makes_the_whole_stream_unknown(tmp_path, events, needle):
+    report = probe(tmp_path, FakeRunner(RunResult(0, live_stream(*events), b"")))
+    assert report.status is Status.UNKNOWN and report.windows == ()
+    assert needle in report.reason
+    assert not (tmp_path / "state" / "claude-probe.json").exists()  # nothing cached
+    assert claude_plan(report).decision is Decision.HOLD

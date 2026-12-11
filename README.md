@@ -70,9 +70,9 @@ Out of scope, given that model:
 - Codex output after a complete reply is not drained or checked.
 - A FIFO at the config path or at the snippet's output path can block that command.
 - A reset that passed moments before a reading is used is not a wrong reading: a reset can only lower real
-  usage. This covers a window that expires during collection or planning, and an extra Claude window that
-  just reset. In particular, `plan` decides at the time `collect_at()` read the clock, even if it then waits
-  for the job-log lock.
+  usage. This covers a window that expires during collection or planning. In particular, `plan` decides at the
+  time `collect_at()` read the clock, even if it then waits for the job-log lock. (An extra Claude window whose
+  reset has passed when the sources are merged is still `stale`; see [Claude](#claude).)
 - Malformed or duplicate-key status line input from Claude Code itself is out of scope. So is a null
   `rate_limits`, which leaves the previous reading to age out normally.
 - Precision beyond the range of a float (for example a remaining fraction like 0.99999999999999999) is out
@@ -133,7 +133,24 @@ leaves the other window's time alone, and nothing is written when that time can'
 transcript. The reader requires a per-window `source_at`; a file without one (older snippets) is `unknown`.
 
 The `claude` provider is `ok` only when both `five_hour` and `seven_day` are covered by fresh readings.
-Otherwise it is `stale`, and `reason` names the missing windows.
+Otherwise it is `stale`, and `reason` names the missing windows. When a legitimate report carries only one
+vendor-reported window:
+
+- If a status line refresh carries one window, the file keeps the other one's earlier reading with its own
+  `source_at`. The provider stays `ok` until that retained reading is older than `max_age_seconds` (15 minutes
+  by default) or its reset passes. It is `stale` from then until a reading of that window arrives.
+- If there is no earlier reading of the other window (Claude Code has only ever reported one), the provider is
+  `stale` from the first reading. It stays `stale`, and `plan` holds its candidates, until the status line or
+  the probe reports the other window.
+
+An extra window (any window other than these two) that was read within `max_age_seconds` and whose reset time
+has passed also makes the provider `stale` until a fresh reading of that window arrives. Its current value is
+unknown. The reason counts such windows without naming them.
+The cutoff is the observation's age alone: this lasts until the extra window's reading is more than
+`max_age_seconds` old (a reading exactly that old still counts). After that the merge ignores the reading,
+like any other old one. Within one probe run, every `rate_limit_event` must be well-formed on its own (one
+malformed or empty event makes the probe reading `unknown`). The last event then decides the windows, and
+`is_using_overage` is `true` if any event in the run reported it.
 
 #### Probe (opt-in)
 
@@ -170,7 +187,9 @@ Guards on spending:
 
 Readings are merged per window. Each window takes the highest of its fresh readings across sources. A
 window at 100% whose reset hasn't passed is kept even when its reading is old, which makes the result
-`stale`. `is_using_overage` comes from the newest relevant reading. A `true` stays relevant until the limit
+`stale`. An extra window read within `max_age_seconds` whose reset has passed, with no fresh reading from
+either source, makes the result `stale` too. An older reading of it doesn't, so a status line file that is
+no longer written doesn't keep the probe's reading from being `ok`. `is_using_overage` comes from the newest relevant reading. A `true` stays relevant until the limit
 that caused it resets, even when the rest of that reading is stale. The cache stores only the normalized
 windows and billing flags (no session or event ids), with mode 0600.
 
@@ -257,9 +276,10 @@ quota-router status [--json] [--refresh] [--provider claude|codex|gemini ...]
 `--refresh` runs a fresh Claude probe even when the cache or the status line file is recent (probe enabled
 only; at most one attempt per 60 seconds).
 
-`--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal or
-change of meaning bumps it. Version 1 (for `status` and `plan`) is unreleased until the first tag and may still
-change until then.
+`--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal,
+rename or change of meaning bumps it. Each command's document has its own version: `status` is at version 1,
+and `plan` at version 2 (see [`quota-router plan`](#quota-router-plan)). Neither is released until the first
+tag.
 
 ```json
 {
@@ -448,11 +468,11 @@ and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6
 quota-router plan --role NAME [--exclude MODEL]... [--json] [--project PATH]
 ```
 
-Prints one assignment. With `--json`:
+Prints one assignment. With `--json` (`schema_version` 2):
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "generated_at": "2026-12-10T22:53:14Z",
   "role": "coder",
   "decision": "hold",
@@ -475,6 +495,11 @@ Prints one assignment. With `--json`:
 candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, `veto` or `excluded`, plus its
 reasons and, for candidates that could run, `urgency` (`per_hour`, the highest deadline score; `at_risk`, the
 quota expiring by that `deadline`).
+
+Schema versions of the `plan` document: version 2 replaced version 1's `urgency.budget` (the weekly remainder
+plus 100 per counted free reset) with `urgency.at_risk` (the quota expiring unused by the highest-scoring
+deadline). Version 2's `deadline` and `per_hour` describe that highest-scoring deadline, where version 1 used
+the earliest one.
 
 Inside a project, `status` also prints the free-reset inventory and each role's candidates with their current
 decision. `status --json` is unchanged.

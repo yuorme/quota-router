@@ -48,6 +48,11 @@ class Role:
     allow_wait: bool = False
     description: str | None = None
 
+    def __post_init__(self) -> None:
+        # An empty role is a configuration error (exit 2), never a silent hold: a role always has a candidate.
+        if not self.candidates:
+            raise ProjectError(f"roles.{self.name}.candidates must be a non-empty list")
+
 
 @dataclass(frozen=True)
 class Project:

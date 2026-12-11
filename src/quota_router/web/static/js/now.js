@@ -214,7 +214,12 @@ export function renderNow(status, settings, updating = false) {
   const project = plans.find((p) => p.project)?.project;
   projectEl.textContent = project ? `Project: ${project}` : "";
   plansEl.replaceChildren(...plans.map((p) => planItem(p, updating)));
-  if (!plans.length) plansEl.append(el("li", { class: "empty", text: "The project defines no roles." }));
+  // A project error (for example an empty role) is shown as text first; "no roles" would hide it.
+  if (status.plans_error) {
+    plansEl.append(el("li", { class: "empty plans-error", text: `Project error: ${status.plans_error}` }));
+  } else if (!plans.length) {
+    plansEl.append(el("li", { class: "empty", text: "The project defines no roles." }));
+  }
 }
 
 // Re-render countdown text in place, without rebuilding the card.
