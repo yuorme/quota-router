@@ -18,6 +18,18 @@ def report(now, used=10.0, provider="codex", credits=None, status=Status.OK):
     return ProviderReport(provider, status, "src", observed_at=now, windows=windows, credits=credits)
 
 
+def test_db_time_is_fixed_width_on_every_platform():
+    # glibc's strftime("%Y") gives "1" for year 1, which fromisoformat then rejects.
+    first = datetime(1, 1, 1, tzinfo=UTC)
+    assert store.db_time(first).startswith("0001-")
+    assert store.db_time(first) == "0001-01-01T00:00:00.000000Z"
+    assert store.db_time(T0) == "2026-12-10T12:00:00.000000Z"
+    top = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+    assert store.db_time(top) == store.DB_TIME_CEILING
+    for dt in (first, T0, top):
+        assert store.parse_db_time(store.db_time(dt)) == dt
+
+
 def test_creates_private_file_and_directory(tmp_path):
     path = tmp_path / "new" / "quota.db"
     with store.opened(path) as conn:

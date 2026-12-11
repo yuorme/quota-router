@@ -115,7 +115,8 @@ def default_db_path() -> Path:
 
 def db_time(dt: datetime) -> str:
     """Fixed-width UTC text, so string order is time order in SQL comparisons."""
-    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    # isoformat always pads the year to four digits; strftime("%Y") doesn't under glibc (year 1 is "1").
+    return dt.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 # Bounds for a search interval that runs past datetime's range: every stored time sorts inside them.

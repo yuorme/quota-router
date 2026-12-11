@@ -568,6 +568,37 @@ def test_history_hides_the_projection_when_the_latest_report_has_no_windows(env,
         assert projection() is None
 
 
+def test_history_reads_one_snapshot(env, client, monkeypatch):
+    """A record batch committed between /api/history's queries is not half-seen."""
+    with store.opened(client.app.db_path) as conn:
+        for i in range(4):
+            at = NOW - timedelta(minutes=60 - 10 * i)
+            w = Window("five_hour", 10 + i, NOW + timedelta(hours=3), "s", at, group="codex")
+            store.record(conn, [ProviderReport("codex", Status.OK, "s", observed_at=at, windows=(w,))], at)
+    real_credit_points = store.credit_points
+    committed = []
+
+    def credit_points_then_commit(conn, since, until):
+        out = real_credit_points(conn, since, until)
+        if not committed:  # once: a credits-only batch lands after the points were read
+            at = NOW - timedelta(minutes=5)
+            report = ProviderReport("codex", Status.OK, "s", observed_at=at, credits=Credits(True, False, "3"))
+            with store.opened(client.app.db_path) as other:
+                store.record(other, [report], at)
+            committed.append(at)
+        return out
+
+    monkeypatch.setattr(store, "credit_points", credit_points_then_commit)
+    status, _, doc = client.get("/api/history?range=5h")
+    assert status == 200 and committed
+    # Points, credits and membership all predate the batch: the five-hour window is still the latest's.
+    (s,) = [s for s in doc["series"] if s["provider"] == "codex"]
+    assert s["projection"] is not None and doc["credits"] == []
+    # The next read sees the batch.
+    (s,) = [s for s in client.get("/api/history?range=5h")[2]["series"] if s["provider"] == "codex"]
+    assert s["projection"] is None
+
+
 def test_delete_needs_token(client):
     assert client.request("DELETE", "/api/ledger/1", token=None)[0] == 403
 

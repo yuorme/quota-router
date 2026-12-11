@@ -120,6 +120,15 @@ def test_projection_drops_readings_before_a_passed_deadline():
     assert proj["basis_hours"] == 1.0  # 13:10 to 14:10, not from 12:30
 
 
+def test_projection_uses_the_latest_of_several_passed_deadlines():
+    # 12:00 resets at 13:30, then 12:10 at 13:00: the later deadline (13:30) bounds the fit, not the last one seen.
+    cut1, cut2 = T0 + timedelta(minutes=90), T0 + timedelta(minutes=60)
+    after = [pt(m, u, RESET2) for m, u in ((65, 53), (85, 54), (105, 55), (120, 56))]  # 13:05 to 14:00
+    pts = [pt(0, 50, cut1), pt(10, 52, cut2), *after]
+    # Only 13:45 and 14:00 are after 13:30: too few readings, so no projection.
+    assert history.projection(pts, T0 + timedelta(minutes=120)) is None
+
+
 def test_projection_reset_boundaries_are_inclusive():
     # A reading taken exactly at an earlier reading's reset time is in the new window: the old readings go.
     old = [pt(0, 10, RESET1), pt(20, 12, RESET1), pt(40, 14, RESET1)]
