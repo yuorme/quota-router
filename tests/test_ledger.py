@@ -172,6 +172,24 @@ def test_quota_delta_uses_the_jobs_full_precision_times(conn):
     assert listed == edited == ledger.get(conn, e["id"])["quota_delta"]
 
 
+def test_job_times_at_the_ends_of_the_time_range_stay_readable(conn):
+    """Times at the edges of the ISO range were always accepted; their 30-minute search must not overflow."""
+    w = Window("weekly", 4, T0 + timedelta(days=2), "s", T0, group="codex")
+    store.record(conn, [ProviderReport("codex", Status.OK, "s", observed_at=T0, windows=(w,))], T0)
+    e = ledger.add(
+        conn,
+        entry(started_at="2026-12-10T12:00:00Z", ended_at="9999-12-31T23:59:59Z"),
+        prices=PRICES,
+        now=T0,
+        actor="cli",
+    )
+    assert e["ended_at"] == "9999-12-31T23:59:59Z" and e["quota_delta"] is None
+    assert ledger.get(conn, e["id"])["quota_delta"] is None
+    early = entry(started_at="0001-01-01T00:10:00Z", ended_at="0001-01-01T00:20:00Z")
+    assert ledger.add(conn, early, prices=PRICES, now=T0, actor="cli")["quota_delta"] is None
+    assert len(ledger.entries(conn)) == 2
+
+
 def test_rollup(conn):
     add = lambda **kw: ledger.add(conn, entry(**kw), prices=PRICES, now=T0, actor="cli")  # noqa: E731
     add(round=1, started_at="2026-12-10T10:00:00Z", ended_at="2026-12-10T11:00:00Z")  # $2 coder

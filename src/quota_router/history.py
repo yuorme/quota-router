@@ -3,16 +3,16 @@
 Pure functions over recorded points. The projection is for display only: the planner never reads it, and it is
 labelled as the pace so far, not a vendor number. It is a least-squares line over the current window's readings
 since its last reset, extended to the window's reset time and clamped to 0-100. The readings used start after
-the last reset marker and after the last reading whose own reset time had passed by the latest reading (a reset
-hidden by a recording gap). Fewer than PROJECTION_MIN_POINTS readings, or readings spanning less than
-PROJECTION_MIN_SPAN, give no projection, and neither does a window missing from its provider's latest recorded
-snapshot.
+the last reset marker, after the last reading whose own reset time had passed by the latest reading, and at or
+after the latest such reset time (a reset hidden by a recording gap). Fewer than PROJECTION_MIN_POINTS readings,
+or readings spanning less than PROJECTION_MIN_SPAN, give no projection, and neither does a window missing from
+its provider's latest recorded snapshot.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping
 from datetime import datetime, timedelta
 
 from ._checks import finite_number
@@ -72,13 +72,16 @@ def resets(points: list[Point]) -> list[tuple[int, datetime]]:
 def current_window(points: list[Point]) -> list[Point]:
     """The readings that belong to the latest reading's window. A reading whose own reset time is at or before
     the latest reading was taken in an earlier window, and so was every reading before it, even when no reset
-    marker shows it (a recording gap can hide the drop in used%)."""
+    marker shows it (a recording gap can hide the drop in used%). So was any reading taken before the latest
+    such passed reset time, even one that reports no reset time of its own; a reading at that instant is
+    after the reset."""
     last = points[-1]
-    start = 0
+    start, deadline = 0, None
     for i, p in enumerate(points):
         if p.resets_at is not None and p.resets_at <= last.at:
             start = i + 1
-    return points[start:]
+            deadline = p.resets_at if deadline is None else max(deadline, p.resets_at)
+    return [p for p in points[start:] if deadline is None or p.at >= deadline]
 
 
 def projection(points: list[Point], now: datetime) -> dict | None:
@@ -116,17 +119,20 @@ def projection(points: list[Point], now: datetime) -> dict | None:
     }
 
 
-def series(points: Iterable[Point], start: datetime, now: datetime) -> list[dict]:
+def series(
+    points: Iterable[Point],
+    start: datetime,
+    now: datetime,
+    latest: Mapping[str, Collection[tuple[str | None, str]]] | None = None,
+) -> list[dict]:
     """One series per (provider, group, window): points and resets inside [start, now], the current reset time
     and the projection. `points` may reach back before `start` (LOOKBACK) so the projection sees the whole
-    current window. A window missing from its provider's latest recorded snapshot (among `points`) has
-    vanished, so it gets no projection."""
+    current window. `latest` (from `store.latest_window_keys`) gives the (group, name) of each provider's
+    windows in its latest snapshot: a window not among them has vanished (or its provider's latest report is
+    unknown or carries no windows), so it gets no projection. Without `latest`, every window is projected."""
     by_key: dict[tuple[str, str | None, str], list[Point]] = defaultdict(list)
-    latest: dict[str, datetime] = {}
     for p in points:
         by_key[(p.provider, p.group, p.window)].append(p)
-        if p.recorded_at is not None and (p.provider not in latest or p.recorded_at > latest[p.provider]):
-            latest[p.provider] = p.recorded_at
     out = []
     for (provider, group, window), raw in sorted(
         by_key.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2])
@@ -137,8 +143,7 @@ def series(points: Iterable[Point], start: datetime, now: datetime) -> list[dict
         in_range = [p for p in pts if p.at >= start]
         if not in_range:
             continue
-        seen = [p.recorded_at for p in raw if p.recorded_at is not None]
-        present = provider not in latest or (bool(seen) and max(seen) == latest[provider])
+        present = latest is None or (group, window) in latest.get(provider, ())
         out.append(
             {
                 "provider": provider,

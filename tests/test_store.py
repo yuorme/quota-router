@@ -248,11 +248,125 @@ def test_nearest_windows_compare_at_full_precision(tmp_path):
         assert near(late, True)[0]["used_percent"] == near(early, False)[0]["used_percent"] == 7
 
 
-def test_window_points_carry_their_snapshot_time(tmp_path):
+def test_nearest_windows_walk_the_window_time_index(tmp_path):
     with store.opened(tmp_path / "q.db") as conn:
-        store.record(conn, [report(T0, 5)], T0 + timedelta(minutes=3))
-        (p,) = store.window_points(conn, T0, T0 + timedelta(hours=1))
-    assert p.at == T0 and p.recorded_at == T0 + timedelta(minutes=3)
+        store.record(conn, [report(T0, 5)], T0)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        store.nearest_windows(conn, "codex", T0, before=True, max_gap_seconds=1800)
+        conn.set_trace_callback(None)
+        (select,) = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+        plan = _plan(conn, select)
+    # The window-time range drives the loop; each snapshot is found by id. No scan of the provider's history.
+    assert "SCAN" not in plan, plan
+    assert "USING INDEX snapshot_windows_observed (observed_at>? AND observed_at<?)" in plan, plan
+    assert "USING INTEGER PRIMARY KEY" in plan and "snapshots_provider" not in plan, plan
+
+
+def _steps(conn, fn) -> int:
+    """SQLite virtual machine steps taken by fn(): a measure of work that doesn't depend on timing."""
+    count = [0]
+
+    def tick():
+        count[0] += 1
+        return 0
+
+    conn.set_progress_handler(tick, 1)
+    try:
+        fn()
+    finally:
+        conn.set_progress_handler(None, 1)
+    return count[0]
+
+
+def test_nearest_windows_cost_does_not_grow_with_history(tmp_path):
+    with store.opened(tmp_path / "q.db") as conn:
+
+        def history(days_back: int, count: int) -> None:
+            start = T0 - timedelta(days=days_back)
+            store.record(conn, [report(start + timedelta(minutes=10 * i), 1) for i in range(count)], start)
+
+        def lookup():
+            found = store.nearest_windows(conn, "codex", T0, before=True, max_gap_seconds=1800)
+            assert found[0]["used_percent"] == 5
+
+        store.record(conn, [report(T0, 5)], T0)
+        history(40, 2000)
+        lookup()  # compile and cache the statement first
+        small = _steps(conn, lookup)
+        history(80, 4000)  # three times the history, all outside the searched interval
+        lookup()
+        big = _steps(conn, lookup)
+        # A scan of the provider's history would cost thousands of steps more; allow only page-level noise.
+        assert small < 200 and big <= small + 20, (small, big)
+
+
+def test_nearest_windows_saturate_at_the_representable_times(tmp_path):
+    with store.opened(tmp_path / "q.db") as conn:
+        store.record(conn, [report(T0, 5)], T0)
+        far = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
+        assert store.nearest_windows(conn, "codex", far, before=False, max_gap_seconds=1800) is None
+        assert store.nearest_windows(conn, "codex", far, before=True, max_gap_seconds=1800) is None
+        first = datetime(1, 1, 1, 0, 10, tzinfo=UTC)
+        assert store.nearest_windows(conn, "codex", first, before=True, max_gap_seconds=1800) is None
+        # A gap that itself runs past the range still finds the readings inside it.
+        found = store.nearest_windows(conn, "codex", far, before=True, max_gap_seconds=10**12)
+        assert found[0]["used_percent"] == 5
+
+
+def test_latest_window_keys_come_from_the_latest_snapshot(tmp_path):
+    def two(at):
+        windows = (
+            Window("five_hour", 1, at + timedelta(hours=2), "s", at, group="codex"),
+            Window("weekly", 2, at + timedelta(days=2), "s", at, group="codex"),
+        )
+        return ProviderReport("codex", Status.OK, "s", observed_at=at, windows=windows)
+
+    both = frozenset({("codex", "five_hour"), ("codex", "weekly")})
+    with store.opened(tmp_path / "q.db") as conn:
+        assert store.latest_window_keys(conn, ("codex",)) == {}
+        store.record(conn, [two(T0), report(T0, provider="gemini")], T0)
+        assert store.latest_window_keys(conn, ("codex", "gemini", "claude")) == {
+            "codex": both,
+            "gemini": frozenset({("codex", "weekly")}),  # report() names its group "codex"
+        }
+        # A later credits-only report (no windows) is the latest: nothing is present.
+        later = T0 + timedelta(minutes=10)
+        credits_only = ProviderReport(
+            "codex", Status.OK, "s", observed_at=later, credits=Credits(True, False, "5")
+        )
+        store.record(conn, [credits_only], later)
+        assert store.latest_window_keys(conn, ("codex",)) == {"codex": frozenset()}
+        # Same recorded_at: the higher id is the latest, whatever its status.
+        store.record(conn, [two(later)], later)
+        assert store.latest_window_keys(conn, ("codex",)) == {"codex": both}
+        store.record(conn, [unknown("codex", "x", "y")], later)
+        assert store.latest_window_keys(conn, ("codex",)) == {"codex": frozenset()}
+        assert store.latest_window_keys(conn, ()) == {}
+
+
+def test_read_view_reads_one_snapshot(tmp_path):
+    path = tmp_path / "q.db"
+    with store.opened(path) as conn, store.opened(path) as writer:
+        store.record(conn, [report(T0, 5)], T0)
+        later = T0 + timedelta(minutes=10)
+        selects: list[str] = []
+
+        def commit_before_the_second_read(statement: str) -> None:
+            if statement.lstrip().upper().startswith("SELECT"):
+                selects.append(statement)
+                if len(selects) == 2:
+                    store.record(writer, [unknown("codex", "x", "y")], later)
+
+        conn.set_trace_callback(commit_before_the_second_read)
+        with store.read_view(conn):
+            points = store.window_points(conn, T0, later)
+            keys = store.latest_window_keys(conn, ("codex",))
+        conn.set_trace_callback(None)
+        assert len(selects) == 2
+        # The second read still sees the snapshot of the first: the codex window is the latest one.
+        assert [p.used_percent for p in points] == [5] and keys == {"codex": frozenset({("codex", "weekly")})}
+        assert store.latest_window_keys(conn, ("codex",)) == {"codex": frozenset()}  # visible afterwards
 
 
 def test_stored_json_uses_the_strict_decoder(tmp_path):

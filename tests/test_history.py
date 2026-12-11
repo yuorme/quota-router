@@ -109,28 +109,50 @@ def test_projection_keeps_readings_whose_reset_has_not_passed():
     assert history.projection(pts, T0 + timedelta(hours=1))["basis_hours"] == 1.0
 
 
-def rpt(minutes, used, reset, window, recorded):
-    return Point("codex", "codex", window, T0 + timedelta(minutes=minutes), used, reset, recorded)
+def test_projection_drops_readings_before_a_passed_deadline():
+    # The review's example: a 12:00 reading whose window resets at 13:00, two 0% readings at 12:30 and 12:40
+    # that report no reset time, then readings after the reset. Nothing before 13:00 belongs to the window.
+    pre = [pt(0, 50, RESET1), pt(30, 0, None), pt(40, 0, None)]
+    post = [pt(70, 3, RESET2), pt(100, 6, RESET2)]
+    now = T0 + timedelta(minutes=100)
+    assert history.projection(pre + post, now) is None  # only two readings are left
+    proj = history.projection([*pre, *post, pt(130, 9, RESET2)], T0 + timedelta(minutes=130))
+    assert proj["basis_hours"] == 1.0  # 13:10 to 14:10, not from 12:30
 
 
-def test_series_does_not_project_a_window_that_vanished():
-    rec = lambda m: T0 + timedelta(minutes=m)  # noqa: E731
+def test_projection_reset_boundaries_are_inclusive():
+    # A reading taken exactly at an earlier reading's reset time is in the new window: the old readings go.
+    old = [pt(0, 10, RESET1), pt(20, 12, RESET1), pt(40, 14, RESET1)]
+    assert history.projection([*old, pt(60, 20, RESET2)], T0 + timedelta(minutes=60)) is None
+    # ...and that reading itself, at the deadline, is kept.
+    kept = [pt(0, 10, RESET1), pt(60, 1, RESET2), pt(80, 3, RESET2), pt(100, 5, RESET2)]
+    assert history.projection(kept, T0 + timedelta(minutes=100))["basis_hours"] == round(40 / 60, 2)
+
+
+def cpt(minutes, used, reset, window):
+    return Point("codex", "codex", window, T0 + timedelta(minutes=minutes), used, reset)
+
+
+def test_series_does_not_project_a_window_missing_from_the_latest_snapshot():
     week = T0 + timedelta(days=3)
-    five = [rpt(m, 10 + m / 10, RESET2, "five_hour", rec(m)) for m in (0, 20, 40)]
-    weekly = [rpt(m, 30 + m / 100, week, "weekly", rec(m)) for m in (0, 20, 40, 60)]
+    pts = [cpt(m, 10 + m / 10, RESET2, "five_hour") for m in (0, 20, 40)]
+    pts += [cpt(m, 30 + m / 100, week, "weekly") for m in (0, 20, 40, 60)]
     now = T0 + timedelta(minutes=60)
-    # The 60-minute snapshot has the weekly window only: the five-hour window has vanished.
-    by = {s["window"]: s for s in history.series(five + weekly, T0, now)}
-    assert by["five_hour"]["projection"] is None and by["weekly"]["projection"] is not None
-    assert [p[1] for p in by["five_hour"]["points"]] == [10, 12, 14]  # its readings are still shown
-    # Present in the latest snapshot again: projected.
-    back = [*five, rpt(60, 16, RESET2, "five_hour", rec(60))]
-    by = {s["window"]: s for s in history.series(back + weekly, T0, now)}
-    assert by["five_hour"]["projection"] is not None
-    # A stale window re-recorded with its old observation time is still present.
-    stale = [*five, rpt(40, 14, RESET2, "five_hour", rec(60))]
-    by = {s["window"]: s for s in history.series(stale + weekly, T0, now)}
-    assert by["five_hour"]["projection"] is not None
+
+    def projected(latest):
+        return {s["window"]: s["projection"] is not None for s in history.series(pts, T0, now, latest)}
+
+    both = {("codex", "five_hour"), ("codex", "weekly")}
+    assert projected({"codex": both}) == {"five_hour": True, "weekly": True}
+    # The latest snapshot has the weekly window only: the five-hour window has vanished.
+    assert projected({"codex": {("codex", "weekly")}}) == {"five_hour": False, "weekly": True}
+    # A credits-only or unknown latest report has no windows at all.
+    assert projected({"codex": set()}) == {"five_hour": False, "weekly": False}
+    assert projected({}) == {"five_hour": False, "weekly": False}
+    # Without membership (pure callers), every window is projected; the readings are always shown.
+    assert projected(None) == {"five_hour": True, "weekly": True}
+    (five,) = [s for s in history.series(pts, T0, now, {}) if s["window"] == "five_hour"]
+    assert [p[1] for p in five["points"]] == [10, 12, 14]
 
 
 def test_series_omits_windows_without_points_in_range():

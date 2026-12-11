@@ -118,6 +118,19 @@ def db_time(dt: datetime) -> str:
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+# Bounds for a search interval that runs past datetime's range: every stored time sorts inside them.
+DB_TIME_FLOOR = ""
+DB_TIME_CEILING = "9999-12-31T23:59:59.999999Z"
+
+
+def _shifted(at: datetime, seconds: float) -> str:
+    """db_time(at + seconds), saturated at the representable range."""
+    try:
+        return db_time(at + timedelta(seconds=seconds))
+    except OverflowError:
+        return DB_TIME_CEILING if seconds > 0 else DB_TIME_FLOOR
+
+
 def parse_db_time(text: str | None) -> datetime | None:
     return None if text is None else datetime.fromisoformat(text)
 
@@ -171,6 +184,17 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("ROLLBACK")
         raise
     conn.execute("COMMIT")
+
+
+@contextmanager
+def read_view(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """A read transaction: every statement inside sees the same database snapshot (WAL readers don't block
+    writers, and a batch committed meanwhile stays invisible until the view ends)."""
+    conn.execute("BEGIN DEFERRED")
+    try:
+        yield conn
+    finally:
+        conn.execute("ROLLBACK")
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -321,14 +345,36 @@ class Point:
     at: datetime
     used_percent: float
     resets_at: datetime | None
-    # When the snapshot holding this reading was recorded (None when unknown, e.g. in pure tests).
-    recorded_at: datetime | None = None
+
+
+def latest_window_keys(
+    conn: sqlite3.Connection, providers: tuple[str, ...]
+) -> dict[str, frozenset[tuple[str | None, str]]]:
+    """The (group, name) of every window in each provider's latest snapshot, by (recorded_at, id), whatever its
+    status: an unknown or credits-only latest report has none. Providers never recorded are absent."""
+    if not providers:
+        return {}
+    one = (
+        "SELECT * FROM (SELECT id, provider FROM snapshots WHERE provider = ?"
+        " ORDER BY recorded_at DESC, id DESC LIMIT 1)"
+    )
+    rows = conn.execute(
+        f"SELECT l.provider, w.grp, w.name FROM ({' UNION ALL '.join([one] * len(providers))}) AS l"
+        " LEFT JOIN snapshot_windows w ON w.snapshot_id = l.id",
+        providers,
+    ).fetchall()
+    keys: dict[str, set[tuple[str | None, str]]] = {}
+    for r in rows:
+        found = keys.setdefault(r["provider"], set())
+        if r["name"] is not None:
+            found.add((r["grp"], r["name"]))
+    return {p: frozenset(k) for p, k in keys.items()}
 
 
 def window_points(conn: sqlite3.Connection, since: datetime, until: datetime) -> list[Point]:
     """Every recorded window reading (from non-unknown snapshots) observed in [since, until], oldest first."""
     rows = conn.execute(
-        "SELECT s.provider, w.grp, w.name, w.observed_at, w.used_percent, w.resets_at, s.recorded_at"
+        "SELECT s.provider, w.grp, w.name, w.observed_at, w.used_percent, w.resets_at"
         " FROM snapshot_windows w JOIN snapshots s ON s.id = w.snapshot_id"
         " WHERE s.status != 'unknown' AND w.observed_at >= ? AND w.observed_at <= ?"
         " ORDER BY w.observed_at, s.id",
@@ -342,7 +388,6 @@ def window_points(conn: sqlite3.Connection, since: datetime, until: datetime) ->
             parse_db_time(r["observed_at"]),
             r["used_percent"],
             parse_db_time(r["resets_at"]),
-            parse_db_time(r["recorded_at"]),
         )
         for r in rows
     ]
@@ -372,20 +417,26 @@ def nearest_windows(
     """For each of the provider's windows (group and name), its reading nearest `at` by that window's own
     observation time: at or before `at`, or at or after it, and within `max_gap_seconds`, from non-unknown
     snapshots. Ordered by group and name; None when no window has such a reading. Times compare at full
-    precision."""
-    gap = timedelta(seconds=max_gap_seconds)
-    low, high = (at - gap, at) if before else (at, at + gap)
-    order = "DESC" if before else "ASC"
+    precision. An interval reaching past the representable times is cut at them, so any stored job time works.
+
+    The search walks the window-time index over the interval only (CROSS JOIN fixes the loop order), then looks
+    each reading's snapshot up by id: its cost follows the readings in the interval, not the provider's history.
+    """
+    at_text = db_time(at)
+    low, high = (_shifted(at, -max_gap_seconds), at_text) if before else (at_text, _shifted(at, max_gap_seconds))
     rows = conn.execute(
-        "SELECT w.grp, w.name, w.used_percent, w.resets_at, w.observed_at FROM snapshot_windows w"
-        " JOIN snapshots s ON s.id = w.snapshot_id"
-        " WHERE s.provider = ? AND s.status != 'unknown' AND w.observed_at >= ? AND w.observed_at <= ?"
-        f" ORDER BY w.observed_at {order}, s.id {order}",
-        (provider, db_time(low), db_time(high)),
+        "SELECT w.grp, w.name, w.used_percent, w.resets_at, w.observed_at, s.id AS sid"
+        " FROM snapshot_windows AS w INDEXED BY snapshot_windows_observed"
+        " CROSS JOIN snapshots AS s ON s.id = w.snapshot_id"
+        " WHERE w.observed_at >= ? AND w.observed_at <= ? AND s.provider = ? AND s.status != 'unknown'",
+        (low, high, provider),
     ).fetchall()
     nearest: dict[tuple[str | None, str], sqlite3.Row] = {}
     for r in rows:
-        nearest.setdefault((r["grp"], r["name"]), r)
+        key, rank = (r["grp"], r["name"]), (r["observed_at"], r["sid"])
+        best = nearest.get(key)
+        if best is None or (rank > (best["observed_at"], best["sid"])) == before:
+            nearest[key] = r
     if not nearest:
         return None
     return [nearest[k] for k in sorted(nearest, key=lambda k: (k[0] is not None, k[0] or "", k[1]))]

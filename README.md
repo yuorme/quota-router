@@ -87,6 +87,10 @@ quota-router doctor       # check each sensor
 quota-router status
 ```
 
+**Upgrading.** A new version may migrate the history database the first time any command opens it (the `record`
+agent does within 10 minutes), and a `web` server still running the old version then fails its requests. After
+upgrading, restart the agents with `quota-router agent install` (or restart `quota-router web` yourself).
+
 Development:
 
 ```sh
@@ -552,16 +556,18 @@ Never use `tailscale funnel` or another public tunnel: the page has no login of 
 saves each provider's reading to `$XDG_STATE_HOME/quota-router/quota.db` (SQLite in WAL mode, mode 0600). It exits
 as `status` does. Concurrent runs are safe: every write is one `BEGIN IMMEDIATE` transaction with a busy timeout,
 and first-time setup runs under a file lock. In the same transaction, `record` deletes snapshots recorded more than
-`[web] keep_days` (default 90) days earlier; a ledger entry older than that loses its `quota_delta`.
+`[web] keep_days` (default 90) days earlier, with their readings (see the ledger's `quota_delta` below).
 
 The page reads the **latest recorded** reading (`/api/status`), re-checked against the current time, so a reading
 older than `max_age_seconds` shows as `stale`; **Refresh** runs a live collection and records it. In the history
 chart a **reset** is a drop in used% together with a later reset time. The **projection** is a least-squares line
 over the current window's readings since its last reset (at least 3 readings spanning 30 minutes), extended to the
 window's reset and clamped to 0-100%: the pace so far, for display only. The fit also drops every reading up to the
-last one whose own reset time had passed by the latest reading, so a reset hidden by a gap in the recordings
-(no drop seen) is not fitted across. A window missing from its provider's latest recorded snapshot (for example a
-Codex five-hour window that is no longer reported) gets no projection. The planner never reads the history.
+last one whose own reset time had passed by the latest reading, and every reading taken before the latest such
+reset time, so a reset hidden by a gap in the recordings (no drop seen) is not fitted across. A window missing
+from its provider's latest recorded snapshot (for example a Codex five-hour window that is no longer reported, or
+any window when the latest report is `unknown` or carries credits only) gets no projection. The planner never
+reads the history.
 
 ### Overrides
 
@@ -604,7 +610,11 @@ source = "how the figure was derived"
 The ledger also shows each job's `quota_delta`: for each of the provider's windows, its recorded reading nearest
 before `started_at` and nearest after `ended_at`, matched on that window's own observation time and compared at
 full precision (each within 30 minutes; a window with no reading on one side shows `null` there, and the whole
-delta is null when one side has no reading at all). The rollup per PR gives rounds,
+delta is null when one side has no reading at all). It is computed whenever the entry is shown, from the
+snapshots still in the history: it is available while a snapshot holding a reading within 30 minutes before the
+start, and one holding a reading within 30 minutes after the end, are both kept. Retention removes snapshots by
+when they were recorded (`keep_days`), not by job age, so a delta can disappear once its nearest snapshots age
+out, and a stale reading recorded again later can keep one longer. The rollup per PR gives rounds,
 jobs, tokens, `coder_usd` (every job that isn't a review), `review_usd`, blockers and `usd_per_blocker`
 (`review_usd / blockers`).
 
