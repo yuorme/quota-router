@@ -9,6 +9,11 @@ See README.md for the commands, sensors and JSON schema.
 - The user's own processes may run at the same time: status lines in several sessions, and several
   `quota-router` calls.
 - There is no local attacker planting FIFOs, rolling clocks back or crafting hostile JSON.
+- Web dashboard: other sites in the user's browser may send requests to the local server (including via DNS
+  rebinding). The server binds 127.0.0.1 only; checks `Host` against the allowed set; requires `X-QR-Token` and a
+  same-origin `Origin` (when present) on every POST, PATCH and DELETE; accepts only `application/json` bodies up to
+  64 KiB; sends no CORS headers; and sets CSP, `nosniff` and `no-store` on every response. Keep every check, with a
+  positive and a negative test. Remote access is `tailscale serve` plus `[web] allowed_hosts`, never a public port.
 - Bar: anything that can make the planner act on a wrong reading, or spend more than about $1 of credits, is
   material. A self-healing glitch that lasts one status line refresh is not. README.md lists what is out of
   scope.
@@ -40,6 +45,12 @@ See README.md for the commands, sensors and JSON schema.
 - **Tests required.** Every parser change is tested against fixtures; CLI tests stub the sensors (no vendor
   subprocesses). The JSON schema and exit codes are tested; changing them needs a `schema_version` bump and a
   README update.
+
+- **Dashboard data is display-only.** History, projections, the ledger and its prices never feed `plan()`.
+  Settings change only through `overrides.json`, validated like `config.toml`, and every change is audited.
+- **The store is shared.** Every SQLite write is one `BEGIN IMMEDIATE` transaction; schema changes are new
+  forward-only entries in `store.MIGRATIONS`. Tests never write outside temp dirs (`agent` tests pass `--dir`
+  and a fake `launchctl`).
 
 ## Checks
 ```sh

@@ -1,0 +1,83 @@
+{
+ "settings": [
+  {
+   "key": "claude.probe",
+   "value": true,
+   "source": "override",
+   "type": "bool"
+  },
+  {
+   "key": "providers.claude.allow_credits",
+   "value": false,
+   "source": "default",
+   "type": "bool"
+  },
+  {
+   "key": "providers.codex.allow_credits",
+   "value": false,
+   "source": "default",
+   "type": "bool"
+  },
+  {
+   "key": "providers.gemini.allow_credits",
+   "value": false,
+   "source": "default",
+   "type": "bool"
+  },
+  {
+   "key": "providers.claude.stop_at.five_hour",
+   "value": 90.0,
+   "source": "config",
+   "type": "percent"
+  },
+  {
+   "key": "providers.claude.stop_at.seven_day",
+   "value": 99.0,
+   "source": "default",
+   "type": "percent"
+  },
+  {
+   "key": "providers.codex.stop_at.weekly",
+   "value": 99.0,
+   "source": "default",
+   "type": "percent"
+  },
+  {
+   "key": "providers.gemini.stop_at.five_hour",
+   "value": 95.0,
+   "source": "default",
+   "type": "percent"
+  },
+  {
+   "key": "providers.gemini.stop_at.weekly",
+   "value": 97.0,
+   "source": "override",
+   "type": "percent"
+  },
+  {
+   "key": "providers.claude.orchestrator_floor.reserve",
+   "value": 20.0,
+   "source": "config",
+   "type": "percent"
+  },
+  {
+   "key": "providers.claude.max_concurrent",
+   "value": 2,
+   "source": "config",
+   "type": "int"
+  },
+  {
+   "key": "providers.codex.max_concurrent",
+   "value": 3,
+   "source": "override",
+   "type": "int"
+  },
+  {
+   "key": "providers.gemini.max_concurrent",
+   "value": 1,
+   "source": "config",
+   "type": "int"
+  }
+ ],
+ "overrides_path": "~/.config/quota-router/overrides.json"
+}

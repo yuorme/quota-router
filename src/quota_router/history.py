@@ -1,0 +1,146 @@
+"""Usage history for the web page: series per window, observed resets and a display-only projection.
+
+Pure functions over recorded points. The projection is for display only: the planner never reads it, and it is
+labelled as the pace so far, not a vendor number. It is a least-squares line over the current window's readings
+since its last reset, extended to the window's reset time and clamped to 0-100. Fewer than
+PROJECTION_MIN_POINTS readings, or readings spanning less than PROJECTION_MIN_SPAN, give no projection.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable
+from datetime import datetime, timedelta
+
+from ._checks import finite_number
+from .model import iso
+from .store import Point
+
+RANGES = {"5h": timedelta(hours=5), "24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30)}
+# Windows last at most a week; the projection needs the readings since the current window's last reset.
+LOOKBACK = timedelta(days=8)
+PROJECTION_MIN_POINTS = 3
+PROJECTION_MIN_SPAN = timedelta(minutes=30)
+
+
+def t(dt: datetime) -> str:
+    return iso(dt.replace(microsecond=0))
+
+
+def dedupe(points: list[Point]) -> list[Point]:
+    """One point per observation second (the output's resolution): a stale source recorded again and again is a
+    single reading."""
+    out: list[Point] = []
+    for p in points:
+        if out and t(out[-1].at) == t(p.at):
+            out[-1] = p
+        else:
+            out.append(p)
+    return out
+
+
+def is_reset(prev: Point, cur: Point) -> bool:
+    """A drop in used% together with a later reset time."""
+    return (
+        cur.used_percent < prev.used_percent
+        and prev.resets_at is not None
+        and cur.resets_at is not None
+        and cur.resets_at > prev.resets_at
+    )
+
+
+def reset_instant(prev: Point, cur: Point) -> datetime:
+    """When the window reset: the earlier reading's reset time when it falls between the two readings,
+    otherwise the later reading's time."""
+    if prev.resets_at is not None and prev.at < prev.resets_at <= cur.at:
+        return prev.resets_at
+    return cur.at
+
+
+def resets(points: list[Point]) -> list[tuple[int, datetime]]:
+    """(index of the first reading after the reset, reset instant) for each observed reset."""
+    return [
+        (i, reset_instant(points[i - 1], points[i]))
+        for i in range(1, len(points))
+        if is_reset(points[i - 1], points[i])
+    ]
+
+
+def projection(points: list[Point], now: datetime) -> dict | None:
+    """Least-squares line over `points` (the readings since the last reset), extended to the latest reading's
+    reset time. None when the reset time is unknown or passed, or the readings are too few or too short."""
+    if len(points) < PROJECTION_MIN_POINTS:
+        return None
+    first, last = points[0], points[-1]
+    reset = last.resets_at
+    if reset is None or reset <= max(now, last.at):
+        return None
+    if last.at - first.at < PROJECTION_MIN_SPAN:
+        return None
+    xs = [(p.at - first.at).total_seconds() / 3600 for p in points]
+    ys = [p.used_percent for p in points]
+    n = len(points)
+    mean_x, mean_y = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mean_x) ** 2 for x in xs)
+    if sxx == 0:
+        return None
+    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True)) / sxx
+    hours_left = (reset - last.at).total_seconds() / 3600
+    projected = finite_number(last.used_percent + slope * hours_left)
+    if projected is None:
+        return None
+    return {
+        "from": [t(last.at), last.used_percent],
+        "to": [t(reset), round(min(100.0, max(0.0, projected)), 2)],
+        "basis_hours": round(xs[-1], 2),
+    }
+
+
+def series(points: Iterable[Point], start: datetime, now: datetime) -> list[dict]:
+    """One series per (provider, group, window): points and resets inside [start, now], the current reset time
+    and the projection. `points` may reach back before `start` (LOOKBACK) so the projection sees the whole
+    current window."""
+    by_key: dict[tuple[str, str | None, str], list[Point]] = defaultdict(list)
+    for p in points:
+        by_key[(p.provider, p.group, p.window)].append(p)
+    out = []
+    for (provider, group, window), pts in sorted(
+        by_key.items(), key=lambda kv: (kv[0][0], kv[0][1] or "", kv[0][2])
+    ):
+        pts = dedupe(sorted(pts, key=lambda p: p.at))
+        found = resets(pts)
+        since = found[-1][0] if found else 0
+        in_range = [p for p in pts if p.at >= start]
+        if not in_range:
+            continue
+        out.append(
+            {
+                "provider": provider,
+                "group": group,
+                "window": window,
+                "points": [[t(p.at), p.used_percent] for p in in_range],
+                "resets": [t(at) for _, at in found if start <= at <= now],
+                "current_reset": None if pts[-1].resets_at is None else t(pts[-1].resets_at),
+                "projection": projection(pts[since:], now),
+            }
+        )
+    return out
+
+
+def credit_series(rows: Iterable[tuple[str, datetime, str]], start: datetime) -> list[dict]:
+    """Codex credit balances as numbers, for the chart only (the status object keeps the vendor's string)."""
+    by_provider: dict[str, list] = defaultdict(list)
+    for provider, at, balance in rows:
+        if at < start:
+            continue
+        try:
+            value = finite_number(float(balance))
+        except ValueError:
+            value = None
+        if value is not None:
+            points = by_provider[provider]
+            if points and points[-1][0] == t(at):
+                points[-1] = [t(at), value]
+            else:
+                points.append([t(at), value])
+    return [{"provider": p, "points": pts} for p, pts in sorted(by_provider.items())]

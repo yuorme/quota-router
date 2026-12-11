@@ -18,7 +18,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import __version__, commands
+from . import __version__, commands, commands_web
 from .config import ConfigError, load_config
 from .doctor import format_checks, run_doctor
 from .model import ProviderReport, Status, status_document
@@ -47,6 +47,7 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
     commands.add_parsers(sub)
+    commands_web.add_parsers(sub)
     return parser
 
 
@@ -103,8 +104,10 @@ def main(
     sensors: dict[str, Sensor] | None = None,
     resolve: Callable[[str], str | None] | None = None,
     paths: commands.Paths | None = None,
+    db_path: Path | None = None,
 ) -> int:
-    """Entry point. `now`, `sensors`, `resolve` and `paths` exist so tests run without real subprocesses."""
+    """Entry point. `now`, `sensors`, `resolve`, `paths` and `db_path` exist so tests run without real
+    subprocesses or the user's files."""
     args = _build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -113,6 +116,14 @@ def main(
         return EXIT_USAGE
     paths = paths or commands.Paths.default()
     try:
+        if args.command == "record":
+            return commands_web.cmd_record(cfg, now, sensors, db_path)
+        if args.command == "web":
+            return commands_web.cmd_web(args, args.config, cfg, sensors, paths)
+        if args.command == "agent":
+            return commands_web.cmd_agent(args, args.config, cfg)
+        if args.command == "ledger":
+            return commands_web.cmd_ledger(args, cfg, now, db_path)
         return _dispatch(args, cfg, now, sensors, resolve, paths)
     except (commands.UsageError, *commands.PLANNER_ERRORS) as e:
         print(f"quota-router: {e}", file=sys.stderr)
@@ -137,6 +148,9 @@ def _dispatch(args, cfg, now: datetime | None, sensors, resolve, paths) -> int:
             print(json.dumps(status_document(reports, now), indent=2))
         else:
             extras = commands.status_extras(reports, cfg, now, paths, args.project, not args.provider)
+            extras += [
+                f"override: {key} = {json.dumps(value)} (overrides.json)" for key, value in cfg.overrides.items()
+            ]
             print("\n".join([format_table(reports, now), *(["", *extras] if extras else [])]))
         return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
 

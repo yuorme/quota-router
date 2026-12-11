@@ -55,14 +55,37 @@ def _no_constants(name: str) -> object:
     raise ParseError("not valid JSON")  # NaN, Infinity and -Infinity are not JSON
 
 
+# A valid surrogate pair decodes to one code point, so any surrogate left in a decoded string is unpaired.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _no_lone_surrogates(value: object) -> None:
+    """An unpaired surrogate (e.g. a lone "\\ud800" escape) can't be encoded as UTF-8, so it would fail later,
+    far from the parser (SQLite, output). Reject it here, in keys and strings alike."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if _SURROGATE.search(v):
+                raise ParseError("JSON string has an unpaired surrogate")
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+
+
 def loads(raw: bytes | str) -> object:
-    """The one JSON decoder for vendor output and our own state: rejects invalid JSON and duplicate keys."""
+    """The one JSON decoder for vendor output and our own state: rejects invalid JSON, duplicate keys and
+    unpaired surrogates."""
     try:
-        return json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
+        value = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
     except ParseError:
         raise
     except (ValueError, UnicodeDecodeError, RecursionError):
         raise ParseError("not valid JSON") from None
+    _no_lone_surrogates(value)
+    return value
 
 
 def _kind(value: object) -> str:

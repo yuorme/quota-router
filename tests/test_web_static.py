@@ -1,0 +1,829 @@
+"""Static checks for the web page and its demo fixtures (no server, no browser)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+
+WEB = Path(__file__).resolve().parent.parent / "src" / "quota_router" / "web"
+STATIC = WEB / "static"
+DEMO = WEB / "demo"
+
+# Each GET endpoint's fixture and the top-level keys the contract gives its response.
+FIXTURES = {
+    "status.json": {"now", "schema_version", "providers", "plans"},
+    "history-5h.json": {"now", "series", "credits"},
+    "history-24h.json": {"now", "series", "credits"},
+    "history-7d.json": {"now", "series", "credits"},
+    "history-30d.json": {"now", "series", "credits"},
+    "resets.json": {"now", "windows", "free_resets"},
+    "settings.json": {"settings", "overrides_path"},
+    "audit.json": {"entries"},
+    "ledger.json": {"entries"},
+    "ledger-rollup.json": {"prs"},
+}
+
+ISO_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+def load(name: str) -> dict:
+    return json.loads((DEMO / name).read_text(encoding="utf-8"))
+
+
+class PageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.refs: list[str] = []
+        self.style_attrs: list[str] = []
+        self.inline_scripts: list[str] = []
+        self.style_tags = 0
+        self.handlers: list[str] = []
+        self.metas: dict[str, str] = {}
+        self._in_script = False
+        self._script_has_src = False
+        self._script_body: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = dict(attrs)
+        if "style" in a:
+            self.style_attrs.append(tag)
+        self.handlers.extend(k for k in a if k.startswith("on"))
+        if tag == "style":
+            self.style_tags += 1
+        if tag == "meta" and a.get("name"):
+            self.metas[a["name"]] = a.get("content") or ""
+        if tag == "script":
+            self._in_script = True
+            self._script_has_src = bool(a.get("src"))
+            self._script_body = []
+            if a.get("src"):
+                self.refs.append(a["src"])
+        if tag == "link" and a.get("href"):
+            self.refs.append(a["href"])
+        if tag == "img" and a.get("src"):
+            self.refs.append(a["src"])
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            body = "".join(self._script_body).strip()
+            if body or not self._script_has_src:
+                self.inline_scripts.append(body)
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self._script_body.append(data)
+
+
+@pytest.fixture(scope="module")
+def page() -> PageParser:
+    parser = PageParser()
+    parser.feed((STATIC / "index.html").read_text(encoding="utf-8"))
+    return parser
+
+
+@pytest.mark.parametrize("name", sorted(FIXTURES))
+def test_fixture_is_valid_json_with_contract_keys(name: str) -> None:
+    data = load(name)
+    assert isinstance(data, dict)
+    assert FIXTURES[name] <= set(data), f"{name} lacks {FIXTURES[name] - set(data)}"
+    if "now" in data:
+        assert ISO_Z.match(data["now"])
+
+
+def test_demo_dir_has_exactly_the_listed_fixtures() -> None:
+    assert {p.name for p in DEMO.glob("*.json")} == set(FIXTURES)
+    readme = (DEMO / "README.md").read_text(encoding="utf-8")
+    for name in FIXTURES:
+        assert f"`{name}`" in readme
+
+
+def test_status_fixture_shape() -> None:
+    status = load("status.json")
+    assert status["schema_version"] == 1
+    assert {p["provider"] for p in status["providers"]} == {"claude", "codex", "gemini"}
+    for p in status["providers"]:
+        assert p["status"] in {"ok", "stale", "unknown"}
+        for w in p["windows"]:
+            assert 0 <= w["used_percent"] <= 100
+            assert w["resets_at"] is None or ISO_Z.match(w["resets_at"])
+    for plan in status["plans"]:
+        assert plan["decision"] in {"run", "wait", "hold", "veto"}
+        assert isinstance(plan["reasons"], list)
+
+
+@pytest.mark.parametrize("name", [n for n in FIXTURES if n.startswith("history-")])
+def test_history_fixture_shape(name: str) -> None:
+    data = load(name)
+    projections = 0
+    for s in data["series"]:
+        assert {"provider", "group", "window", "points", "resets", "current_reset", "projection"} <= set(s)
+        times = [t for t, _ in s["points"]]
+        assert times == sorted(times)
+        assert all(ISO_Z.match(t) and 0 <= v <= 100 for t, v in s["points"])
+        if s["projection"] is not None:
+            projections += 1
+            assert {"from", "to", "basis_hours"} <= set(s["projection"])
+    assert projections == 1
+    assert data["credits"] and all(isinstance(v, float | int) for _, v in data["credits"][0]["points"])
+
+
+def test_ledger_and_rollup_agree() -> None:
+    entries = load("ledger.json")["entries"]
+    kinds = {"code", "fix", "review", "plan", "data", "other"}
+    assert all(e["kind"] in kinds and "quota_delta" in e for e in entries)
+    for r in load("ledger-rollup.json")["prs"]:
+        mine = [e for e in entries if e["repo"] == r["repo"] and e["pr"] == r["pr"]]
+        assert r["jobs"] == len(mine)
+        assert r["tokens"] == sum(e["tokens"] or 0 for e in mine)
+        assert r["blockers"] == sum(e["blockers"] or 0 for e in mine)
+        assert abs(r["usd_estimate"] - (r["coder_usd"] + r["review_usd"])) < 0.011
+
+
+def test_settings_fixture_types() -> None:
+    data = load("settings.json")
+    for s in data["settings"]:
+        assert s["source"] in {"default", "config", "override"}
+        assert s["type"] in {"bool", "percent", "int"}
+
+
+def test_index_has_token_placeholder(page: PageParser) -> None:
+    assert page.metas.get("qr-token") == "{{QR_TOKEN}}"
+
+
+def test_index_has_no_inline_scripts_or_styles(page: PageParser) -> None:
+    assert page.inline_scripts == []
+    assert page.style_attrs == []
+    assert page.style_tags == 0
+    assert page.handlers == []
+
+
+def test_index_references_exist(page: PageParser) -> None:
+    assert page.refs
+    for ref in page.refs:
+        assert not re.match(r"^[a-z]+:|^//", ref), f"external reference {ref}"
+        assert (STATIC / ref).is_file(), ref
+
+
+def test_js_modules_resolve_and_avoid_inline_style_attributes() -> None:
+    for js in (STATIC / "js").glob("*.js"):
+        text = js.read_text(encoding="utf-8")
+        for target in re.findall(r"""from\s+["'](\.[^"']+)["']""", text):
+            assert (js.parent / target).resolve().is_file(), f"{js.name} imports missing {target}"
+        # Under style-src 'self', style attributes and innerHTML markup are blocked; CSSOM is fine.
+        assert 'setAttribute("style"' not in text and "innerHTML" not in text, js.name
+
+
+def test_uplot_is_vendored_with_license() -> None:
+    vendor = STATIC / "vendor"
+    assert (vendor / "LICENSE").read_text(encoding="utf-8").startswith("The MIT License")
+    head = (vendor / "uPlot.iife.min.js").read_text(encoding="utf-8")[:80]
+    assert "uPlot (v1.6.32)" in head
+    assert "1.6.32" in (vendor / "README.md").read_text(encoding="utf-8")
+
+
+# --- behavior of the page's pure modules, run under Node when it is installed ------------------------------
+
+NODE = shutil.which("node")
+JS = STATIC / "js"
+
+
+def run_node(tmp_path: Path, body: str) -> dict:
+    """Run an ES module that imports the page's modules and prints one JSON result."""
+    imports = "\n".join(
+        f'import * as {name} from "{(JS / f"{name}.js").as_uri()}";' for name in ("fmt", "forms", "audit", "api")
+    )
+    return _run_script(tmp_path, f"{imports}\nconst out = {{}};\n{body}\nconsole.log(JSON.stringify(out));\n")
+
+
+def _run_script(tmp_path: Path, source: str) -> dict:
+    if NODE is None:
+        pytest.skip("node is not installed")
+    script = tmp_path / "check.mjs"
+    script.write_text(source, encoding="utf-8")
+    proc = subprocess.run(
+        [NODE, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "TZ": "America/Los_Angeles", "LANG": "en_US.UTF-8"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_ledger_edit_patches_only_changed_fields_and_keeps_seconds(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const entry = { repo: "example/app", pr: "731", kind: "review", round: "1", provider: "codex",
+          model: "gpt-6.2-sol", tokens: "182000", usd_estimate: "0.0123", note: "old",
+          started_at: fmt.toLocalInput("2026-12-10T12:00:43Z"),
+          ended_at: fmt.toLocalInput("2026-12-10T12:03:19Z") };
+        out.local = entry.started_at;
+        out.roundTrip = fmt.fromLocalInput(entry.started_at);
+        out.noteOnly = forms.ledgerPatch(entry, { ...entry, note: "new" });
+        out.untouched = forms.ledgerPatch(entry, { ...entry });
+        out.endedMoved = forms.ledgerPatch(entry, { ...entry, ended_at: "2026-12-10T04:05:06" });
+        """,
+    )
+    assert out["local"] == "2026-12-10T04:00:43"
+    assert out["roundTrip"] == "2026-12-10T12:00:43Z"
+    assert out["noteOnly"] == {"patch": {"note": "new"}, "errors": []}
+    assert out["untouched"] == {"patch": {}, "errors": []}
+    assert out["endedMoved"]["patch"] == {"ended_at": "2026-12-10T12:05:06Z"}
+
+
+def test_ledger_counts_use_safe_integers_and_prices_accept_any_value(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const c = (raw, min) => forms.parseCount(raw, min);
+        out.counts = ["1e3", "42", " 7 ", "", "1.5", "12abc", "9007199254740993", "-1"].map((r) => c(r, 0));
+        out.prZero = c("0", 1);
+        out.money = ["0.0123", "1e-3", "12", "-0.5", "abc"].map(forms.parseMoney);
+        out.create = forms.ledgerCreate({ repo: "example/app", kind: "code", provider: "claude", model: "opus",
+          tokens: "1e3", usd_estimate: "" });
+        out.bad = forms.ledgerPatch({ tokens: "5" }, { tokens: "1.5" });
+        """,
+    )
+    assert [c.get("value", "error") for c in out["counts"]] == [
+        1000,
+        42,
+        7,
+        None,
+        "error",
+        "error",
+        "error",
+        "error",
+    ]
+    assert "error" in out["prZero"]
+    assert [m.get("value", "error") for m in out["money"]] == [0.0123, 0.001, 12, "error", "error"]
+    assert out["create"]["body"] == {
+        "repo": "example/app",
+        "kind": "code",
+        "provider": "claude",
+        "model": "opus",
+        "tokens": 1000,
+    }
+    assert out["bad"]["patch"] == {} and out["bad"]["errors"] == ["tokens must be a whole number"]
+
+
+def test_ledger_dialog_controls_allow_seconds_and_any_price() -> None:
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert re.search(r'name="usd_estimate"[^>]*step="any"', html)
+    for name in ("started_at", "ended_at"):
+        assert re.search(rf'type="datetime-local" name="{name}"[^>]*step="1"', html), name
+    ledger = (JS / "ledger.js").read_text(encoding="utf-8")
+    assert "parseInt" not in ledger and "ledgerPatch(initial, current)" in ledger
+
+
+def test_audit_entries_render_as_readable_lines(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const t = () => "T";
+        const row = (action, target, old, nw) => ({ at: "2026-12-10T20:08:00Z", actor: "web", action, target,
+          old_json: old === undefined ? null : JSON.stringify(old),
+          new_json: nw === undefined ? null : JSON.stringify(nw) });
+        const job = { id: 2, kind: "review", round: 1, model: "gpt-6.2-sol", note: "a", tokens: 10,
+          updated_at: "x" };
+        out.lines = [
+          row("settings.set", "providers.claude.allow_credits", { value: false, source: "default" },
+              { value: true, source: "override" }),
+          row("settings.clear", "providers.codex.max_concurrent", { value: 3, source: "override" },
+              { value: 5, source: "config" }),
+          row("ledger.add", "ledger/2", undefined, job),
+          row("ledger.edit", "ledger/2", job, { ...job, note: "b", updated_at: "y" }),
+          row("ledger.delete", "ledger/2", job, undefined),
+          row("free_resets.add", "free_resets/fr-1", undefined,
+              { id: "fr-1", provider: "claude", expires_at: "2026-12-15T00:00:00Z", note: "promo" }),
+          row("free_resets.use", "free_resets/fr-1", { id: "fr-1", provider: "gemini" }, undefined),
+        ].map((e) => audit.auditLine(e, t));
+        out.fixture = FIXTURE.entries.map((e) => audit.auditLine(e, t));
+        out.json = audit.auditJson(row("settings.set", "k", { value: 1 }, { value: 2 }));
+        """.replace("FIXTURE", (DEMO / "audit.json").read_text(encoding="utf-8")),
+    )
+    assert out["lines"] == [
+        "T · web · settings · providers.claude.allow_credits: false → true",
+        "T · web · settings · providers.codex.max_concurrent: 3 → 5 (override removed)",
+        "T · web · ledger add #2 (review r1, gpt-6.2-sol)",
+        "T · web · ledger edit #2 (review r1, gpt-6.2-sol): note a → b",
+        "T · web · ledger delete #2 (review r1, gpt-6.2-sol)",
+        "T · web · free reset added · Claude, expires T, “promo”",
+        "T · web · free reset used · Gemini",
+    ]
+    # No raw JSON objects in any line built from the demo audit fixture; the JSON stays in the expander.
+    assert out["fixture"] and not any("{" in line or '"' in line for line in out["fixture"])
+    assert '"value": 1' in out["json"] and '"value": 2' in out["json"]
+
+
+def test_every_mutation_sends_json_content_type_and_object_body(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const calls = [];
+        globalThis.document = { querySelector: () => ({ content: "tok" }) };
+        globalThis.fetch = async (url, init) => {
+          calls.push({ url, method: init.method, headers: init.headers, body: init.body ?? null });
+          return { ok: true, status: 200, text: async () => "{}" };
+        };
+        await api.api.refresh();
+        await api.api.addFreeReset({ provider: "claude", expires_at: "2027-01-01T00:00:00Z" });
+        await api.api.useFreeReset("claude");
+        await api.api.patchSetting("claude.probe", null);
+        await api.api.addLedger({ repo: "r", kind: "code", provider: "claude", model: "opus" });
+        await api.api.patchLedger(3, { note: "x" });
+        await api.api.deleteLedger(3);
+        await api.api.status();
+        out.calls = calls;
+        out.methods = Object.keys(api.api).length;
+        out.empty = api.mutationBody(undefined);
+        out.rejects = [[], "x", 3].map((b) => {
+          try { api.mutationBody(b); return false; } catch { return true; }
+        });
+        """,
+    )
+    mutations = [c for c in out["calls"] if c["method"] != "GET"]
+    assert {c["method"] for c in mutations} == {"POST", "PATCH", "DELETE"} and len(mutations) == 7
+    for c in mutations:
+        assert c["headers"]["Content-Type"] == "application/json", c
+        assert c["headers"]["X-QR-Token"] == "tok", c
+        assert isinstance(json.loads(c["body"]), dict), c
+    get = next(c for c in out["calls"] if c["method"] == "GET")
+    assert get["body"] is None and "X-QR-Token" not in get["headers"]
+    assert out["empty"] == "{}" and out["rejects"] == [True, True, True]
+
+
+# --- the whole page (main.js and its sections) on a small fake DOM, with fetch answered per route ------------
+
+# Just enough DOM for the page's modules: elements, text, attributes, classes, events, forms by control name,
+# and attribute selectors. getElementById creates a plain element for ids the test didn't build.
+PAGE_PRELUDE = r"""
+class FakeNode {
+  constructor() { this.childNodes = []; this.parentNode = null; }
+  get textContent() { return this.childNodes.map((c) => c.textContent).join(""); }
+  set textContent(v) {
+    this.replaceChildren();
+    if (v !== null && v !== undefined && v !== "") this.append(String(v));
+  }
+  append(...nodes) {
+    for (const n of nodes.flat()) {
+      const node = n instanceof FakeNode ? n : new FakeText(String(n));
+      if (node.parentNode) node.parentNode.childNodes = node.parentNode.childNodes.filter((c) => c !== node);
+      node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+}
+class FakeText extends FakeNode {
+  constructor(text) { super(); this.data = text; }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = String(v); }
+}
+function descendants(root) {
+  const out = [];
+  const walk = (n) => { for (const c of n.childNodes) if (c instanceof FakeElement) { out.push(c); walk(c); } };
+  walk(root);
+  return out;
+}
+function matches(e, selector) {
+  // The last compound selector only (descendant combinators are ignored); brackets may hold spaces.
+  const last = /((?:\[[^\]]*\]|[^\s[])+)$/.exec(selector.trim())[1];
+  if (last.startsWith("#")) return e.id === last.slice(1);
+  const m = /^([a-z]*)((?:\[[^\]]+\])*)$/i.exec(last);
+  if (!m) return false;
+  if (m[1] && e.localName !== m[1].toLowerCase()) return false;
+  for (const [, k, v] of m[2].matchAll(/\[([^=\]]+)(?:=["']?([^"'\]]*)["']?)?\]/g)) {
+    if (!e.hasAttribute(k)) return false;
+    if (v !== undefined && e.getAttribute(k) !== v) return false;
+  }
+  return true;
+}
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.localName = tag.toLowerCase();
+    this.attrs = new Map();
+    this.listeners = {};
+    this.className = "";
+    this.style = {};
+    this.dataset = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.open = false;
+    this.clientWidth = 320;
+  }
+  get id() { return this.getAttribute("id") ?? ""; }
+  setAttribute(k, v) {
+    v = String(v);
+    if (k === "class") this.className = v;
+    else this.attrs.set(k, v);
+    if (k === "checked") this.checked = true;
+    if (k === "value") this.value = v;
+  }
+  getAttribute(k) { return k === "class" ? this.className : (this.attrs.get(k) ?? null); }
+  hasAttribute(k) { return k === "class" ? this.className !== "" : this.attrs.has(k); }
+  removeAttribute(k) { this.attrs.delete(k); }
+  get classList() {
+    const self = this;
+    const list = () => self.className.split(/\s+/).filter(Boolean);
+    return {
+      contains: (c) => list().includes(c),
+      add: (...cs) => { self.className = [...new Set([...list(), ...cs])].join(" "); },
+      remove: (...cs) => { self.className = list().filter((c) => !cs.includes(c)).join(" "); },
+      toggle: (c, force) => {
+        const want = force === undefined ? !list().includes(c) : Boolean(force);
+        self.className = (want ? [...new Set([...list(), c])] : list().filter((x) => x !== c)).join(" ");
+        return want;
+      },
+    };
+  }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  removeEventListener() {}
+  // Fire an event; resolves once every (async) listener has finished.
+  fire(type) {
+    const ev = { type, target: this, currentTarget: this, preventDefault() {} };
+    return Promise.all((this.listeners[type] ?? []).map((fn) => fn(ev)));
+  }
+  get elements() {
+    return { namedItem: (n) => descendants(this).find((e) => e.getAttribute("name") === n) ?? null };
+  }
+  reset() { for (const e of descendants(this)) if (e.hasAttribute("name")) e.value = ""; }
+  querySelectorAll(selector) { return descendants(this).filter((e) => matches(e, selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const body = new FakeElement("body");
+function byId(id) {
+  let found = descendants(body).find((e) => e.id === id);
+  if (!found) {
+    found = new FakeElement("div");
+    found.setAttribute("id", id);
+    body.append(found);
+  }
+  return found;
+}
+function addForm(id, names, values = {}) {
+  const form = new FakeElement("form");
+  form.setAttribute("id", id);
+  for (const name of names) {
+    const input = new FakeElement("input");
+    input.setAttribute("name", name);
+    input.value = values[name] ?? "";
+    form.append(input);
+  }
+  const submit = new FakeElement("button");
+  submit.setAttribute("type", "submit");
+  form.append(submit);
+  body.append(form);
+  return form;
+}
+const LEDGER_NAMES = ["id", "repo", "pr", "issue", "kind", "round", "provider", "model", "effort", "tokens",
+  "usd_estimate", "verdict", "blockers", "started_at", "ended_at", "note"];
+addForm("ledger-form", LEDGER_NAMES);
+addForm("free-add-form", ["provider", "expires_at", "note"]);
+addForm("free-use-form", ["provider"], { provider: "claude" });
+
+globalThis.Node = FakeNode;
+globalThis.window = globalThis;
+globalThis.document = {
+  body,
+  documentElement: new FakeElement("html"),
+  visibilityState: "visible",
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  createTextNode: (text) => new FakeText(String(text)),
+  getElementById: byId,
+  querySelector: (s) => (s.startsWith("meta") ? { content: "tok" } : body.querySelector(s)),
+  querySelectorAll: (s) => body.querySelectorAll(s),
+  addEventListener() {},
+};
+globalThis.confirm = () => true;
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+globalThis.requestAnimationFrame = () => 0;
+globalThis.cancelAnimationFrame = () => {};
+// Timers never run on their own; a test fires the status poll with poll().
+const intervals = [];
+globalThis.setInterval = (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; };
+globalThis.setTimeout = () => 0; // the toast's auto-hide
+globalThis.clearTimeout = () => {};
+globalThis.FormData = class {
+  constructor(form) { this.form = form; }
+  get(n) { return this.form.elements.namedItem(n)?.value ?? null; }
+};
+
+// fetch, answered per "METHOD /path"; a route may return a promise to hold its reply.
+const NOW = "2026-12-10T20:00:00Z";
+const calls = [];
+const routes = {
+  "GET /api/status": () => ({ now: NOW, schema_version: 1, providers: [], plans: [] }),
+  "GET /api/settings": () => ({ settings: [], overrides_path: "/tmp/overrides.json" }),
+  "GET /api/history": () => ({ now: NOW, range: "7d", series: [], credits: [] }),
+  "GET /api/resets": () => ({ now: NOW, windows: [], free_resets: [] }),
+  "GET /api/audit": () => ({ entries: [] }),
+  "GET /api/ledger/rollup": () => ({ prs: [] }),
+  "GET /api/ledger": () => ({ entries: [] }),
+};
+globalThis.fetch = async (url, init = {}) => {
+  const method = init.method ?? "GET";
+  const path = String(url).split("?")[0];
+  calls.push({ method, path, body: init.body ?? null });
+  const route = routes[`${method} ${path}`];
+  if (!route) return { ok: false, status: 404, text: async () => JSON.stringify({ error: `no route ${path}` }) };
+  const data = await route(init);
+  if (data && data.httpStatus) {
+    return { ok: false, status: data.httpStatus, text: async () => JSON.stringify({ error: data.error }) };
+  }
+  return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+};
+const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+const held = () => {
+  let release;
+  const promise = new Promise((r) => { release = r; });
+  return { promise, release };
+};
+const statusCalls = () => calls.filter((c) => c.method === "GET" && c.path === "/api/status").length;
+const loadPage = async () => { await import(MAIN_URL); await flush(); };
+const poll = () => intervals.find((i) => i.ms === 120000).fn(); // the page's status poll
+const out = {};
+"""
+
+
+def run_page(tmp_path: Path, body: str) -> dict:
+    """Load the real page (main.js) on the fake DOM after `body`'s set-up; `body` drives it and fills `out`."""
+    prelude = PAGE_PRELUDE.replace("MAIN_URL", json.dumps((JS / "main.js").as_uri()))
+    return _run_script(tmp_path, f"{prelude}\n{body}\nconsole.log(JSON.stringify(out));\n")
+
+
+PLAN_STATUS = """
+const plan = (decision, provider) => ({ now: NOW, schema_version: 1, providers: [], plans: [{ project: "p",
+  role: "coder", decision, provider, model: provider ? "gpt-6.2-sol" : null, effort: provider ? "high" : null,
+  wait_until: null, reasons: [] }] });
+"""
+
+
+def test_setting_change_marks_plans_updating_and_reloads_status(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + """
+        let allow = true;
+        let reply = () => plan("run", "codex");
+        routes["GET /api/status"] = () => reply();
+        routes["GET /api/settings"] = () => ({ overrides_path: "/x", settings: [
+          { key: "providers.codex.allow_credits", value: allow, source: "override", type: "bool" }] });
+        routes["PATCH /api/settings"] = (init) => {
+          allow = JSON.parse(init.body).value;
+          return { key: "providers.codex.allow_credits", value: allow, source: "override", type: "bool",
+            audit_error: "change saved, but its audit entry was not written (OperationalError)" };
+        };
+        await loadPage();
+        const plans = byId("plans");
+        out.before = plans.textContent;
+        const box = byId("settings-list");
+        const checkbox = () => box.querySelector("input[type=checkbox]");
+
+        // Turn credits off; hold the status reply to see what the page shows meanwhile.
+        const gate = held();
+        reply = () => gate.promise.then(() => plan("veto", null));
+        const seen = statusCalls();
+        checkbox().checked = false;
+        checkbox().fire("change");
+        await flush();
+        out.during = plans.textContent;
+        out.reloaded = statusCalls() - seen;
+        out.toast = byId("toast").textContent;
+        out.toastWarn = byId("toast").classList.contains("toast-warn");
+        gate.release();
+        await flush();
+        out.after = plans.textContent;
+
+        // A refused change leaves the plans alone and doesn't reload the status.
+        routes["PATCH /api/settings"] = () => ({ httpStatus: 400, error: "nope" });
+        const before = statusCalls();
+        checkbox().checked = true;
+        checkbox().fire("change");
+        await flush();
+        out.refused = plans.textContent;
+        out.refusedReloads = statusCalls() - before;
+        """,
+    )
+    assert out["before"] == "coderrunCodex · gpt-6.2-sol · high"
+    assert out["reloaded"] == 1
+    assert out["during"] == "coderupdating…"  # never the old "run" while the new status is on its way
+    assert out["after"] == "coderveto"
+    assert out["toastWarn"]
+    assert out["toast"].startswith("providers.codex.allow_credits saved. Warning: change saved")
+    assert out["refused"] == "coderveto" and out["refusedReloads"] == 0
+
+
+def test_free_reset_changes_and_refresh_reload_the_plans(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + """
+        let reply = () => plan("wait", null);
+        routes["GET /api/status"] = () => reply();
+        routes["POST /api/free-resets"] = () => ({ id: "fr-1", provider: "claude",
+          expires_at: "2026-12-20T18:00:00Z", note: null });
+        routes["POST /api/free-resets/use"] = () => ({ id: "fr-1", provider: "claude",
+          expires_at: "2026-12-20T18:00:00Z", note: null,
+          audit_error: "change saved, but its audit entry was not written (OperationalError)" });
+        await loadPage();
+        const plans = byId("plans");
+        const toast = byId("toast");
+
+        // Add: plans go to "updating…" until the status returns; a clean save is a plain toast.
+        let gate = held();
+        reply = () => gate.promise.then(() => plan("run", "claude"));
+        const add = byId("free-add-form");
+        add.elements.namedItem("provider").value = "claude";
+        add.elements.namedItem("expires_at").value = "2026-12-20T10:00:00";
+        add.fire("submit");
+        await flush();
+        out.addDuring = plans.textContent;
+        out.addToast = [toast.textContent, toast.classList.contains("toast-warn")];
+        gate.release();
+        await flush();
+        out.addAfter = plans.textContent;
+
+        // Add again, saved but without its audit row: a warning toast, and the change still reads as saved.
+        routes["POST /api/free-resets"] = () => ({ id: "fr-2", provider: "claude",
+          expires_at: "2026-12-21T18:00:00Z", note: null,
+          audit_error: "change saved, but its audit entry was not written (OperationalError)" });
+        add.elements.namedItem("provider").value = "claude";
+        add.elements.namedItem("expires_at").value = "2026-12-21T10:00:00";
+        await add.fire("submit");
+        await flush();
+        out.addWarnToast = [toast.textContent, toast.classList.contains("toast-warn")];
+
+        // Use, twice in a row: the later status wins even when the earlier reply arrives last.
+        const first = held();
+        const second = held();
+        reply = () => first.promise.then(() => plan("run", "claude"));
+        byId("free-use-form").fire("submit");
+        await flush();
+        reply = () => second.promise.then(() => plan("veto", null));
+        byId("free-use-form").fire("submit");
+        await flush();
+        out.useDuring = plans.textContent;
+        out.useToast = [toast.textContent, toast.classList.contains("toast-warn")];
+        second.release();
+        await flush();
+        first.release();
+        await flush();
+        out.useAfter = plans.textContent;
+
+        // Refresh: "updating…" until the status read after the refresh arrives. Like the server, the POST
+        // records the new reading, which later status reads return.
+        const refreshed = held();
+        routes["POST /api/refresh"] = () => refreshed.promise.then(() => {
+          reply = () => plan("run", "codex");
+          return plan("run", "codex");
+        });
+        byId("refresh-btn").fire("click");
+        await flush();
+        out.refreshDuring = plans.textContent;
+        refreshed.release();
+        await flush();
+        out.refreshAfter = plans.textContent;
+        """,
+    )
+    assert out["addDuring"] == "coderupdating…" and out["addAfter"] == "coderrunClaude · gpt-6.2-sol · high"
+    assert out["addToast"] == ["Added a Claude free reset.", False]
+    assert out["addWarnToast"][1]
+    assert out["addWarnToast"][0].startswith("Added a Claude free reset. Warning: change saved")
+    assert out["useDuring"] == "coderupdating…"
+    assert out["useToast"][1] and out["useToast"][0].startswith("Used a Claude free reset. Warning: change saved")
+    assert out["useAfter"] == "coderveto"
+    assert out["refreshDuring"] == "coderupdating…" and out["refreshAfter"] == "coderrunCodex · gpt-6.2-sol · high"
+
+
+def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + """
+        let reply = () => plan("run", "codex");
+        routes["GET /api/status"] = () => reply();
+        await loadPage();
+        const plans = byId("plans");
+        out.before = plans.textContent;
+
+        // A poll starts before the click and is still in flight when Refresh is clicked.
+        const early = held();
+        reply = () => early.promise.then(() => plan("run", "codex"));
+        poll();
+        await flush();
+        reply = () => plan("run", "codex");
+
+        // Hold the refresh's collection; the early poll returns meanwhile, then another poll fires; both read
+        // the old recorded "run".
+        const collecting = held();
+        routes["POST /api/refresh"] = () => collecting.promise.then(() => {
+          reply = () => plan("veto", null); // what the refresh recorded
+          calls.push({ method: "DONE", path: "/api/refresh" });
+          return plan("veto", null);
+        });
+        byId("refresh-btn").fire("click");
+        await flush();
+        out.collecting = plans.textContent;
+        early.release();
+        await flush();
+        out.afterEarlyPoll = plans.textContent;
+        poll();
+        await flush();
+        out.afterPoll = plans.textContent;
+        collecting.release();
+        await flush();
+        out.after = plans.textContent;
+        out.toast = byId("toast").textContent;
+        const done = calls.findIndex((c) => c.method === "DONE");
+        out.readAfterPost = calls.slice(done + 1).some((c) => c.method === "GET" && c.path === "/api/status");
+        """,
+    )
+    assert out["before"] == "coderrunCodex · gpt-6.2-sol · high"
+    assert out["collecting"] == "coderupdating…"
+    assert out["afterEarlyPoll"] == "coderupdating…"  # a read from before the click is discarded
+    assert out["afterPoll"] == "coderupdating…"  # a read that started during collection can't clear it
+    assert out["after"] == "coderveto" and out["toast"] == "Readings refreshed."
+    assert out["readAfterPost"]  # a status read started after the POST completed
+
+
+def test_ledger_edit_dialog_patches_only_what_the_user_changed(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const entry = { id: 5, repo: "example/app", pr: null, issue: null, kind: "review", round: 1,
+          provider: "codex", model: "gpt-6.2-sol", effort: "xhigh", tokens: 182000, usd_estimate: 0.0123,
+          verdict: "approve", blockers: 0, started_at: "2026-12-10T12:00:43Z", ended_at: "2026-12-10T12:03:19Z",
+          note: "old", quota_delta: null };
+        routes["GET /api/ledger"] = () => ({ entries: [entry] });
+        routes["PATCH /api/ledger/5"] = (init) => ({ ...entry, ...JSON.parse(init.body) });
+        await loadPage();
+        const edit = byId("ledger-rollup").querySelector("button[aria-label='Edit entry 5']");
+        await edit.fire("click");
+        const form = byId("ledger-form");
+        out.opened = byId("ledger-dialog").open;
+        out.populated = ["started_at", "usd_estimate", "kind"].map((n) => form.elements.namedItem(n).value);
+        form.elements.namedItem("note").value = "new";
+        await form.fire("submit");
+        await flush();
+        out.patches = calls.filter((c) => c.method === "PATCH").map((c) => JSON.parse(c.body));
+        // Saving again without touching anything sends nothing.
+        await edit.fire("click");
+        await form.fire("submit");
+        await flush();
+        out.patchCount = calls.filter((c) => c.method === "PATCH").length;
+        """,
+    )
+    assert out["opened"] is True
+    assert out["populated"] == ["2026-12-10T04:00:43", "0.0123", "review"]
+    # Only the note: the populated controls are the baseline, so untouched times and the price aren't re-sent.
+    assert out["patches"] == [{"note": "new"}]
+    assert out["patchCount"] == 1
+
+
+def test_audit_list_shows_readable_lines_with_json_only_in_details(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        routes["GET /api/audit"] = () => ({ entries: [
+          { at: NOW, actor: "web", action: "settings.set", target: "providers.claude.allow_credits",
+            old_json: JSON.stringify({ value: false, source: "default" }),
+            new_json: JSON.stringify({ value: true, source: "override" }) },
+          { at: NOW, actor: "cli", action: "ledger.add", target: "ledger/2", old_json: null,
+            new_json: JSON.stringify({ id: 2, kind: "review", round: 1, model: "gpt-6.2-sol" }) },
+        ] });
+        await loadPage();
+        const items = byId("audit-list").childNodes;
+        out.lines = items.map((li) =>
+          li.childNodes.filter((c) => c.localName !== "details").map((c) => c.textContent).join(""));
+        out.details = items.map((li) => li.querySelector("pre")?.textContent ?? null);
+        """,
+    )
+    lines = out["lines"]
+    assert len(lines) == 2
+    assert lines[0].endswith(" · web · settings · providers.claude.allow_credits: false → true"), lines[0]
+    assert lines[1].endswith(" · cli · ledger add #2 (review r1, gpt-6.2-sol)"), lines[1]
+    assert not any("{" in line or '"' in line for line in lines)  # no raw JSON in the visible line
+    assert '"value": true' in out["details"][0] and '"model": "gpt-6.2-sol"' in out["details"][1]

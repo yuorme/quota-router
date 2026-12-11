@@ -382,9 +382,10 @@ def test_duplicate_toml_key_in_free_resets_exits_2(capsys, paths, project):
 def test_state_files_are_private(capsys, paths):
     run(capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r"], paths)
     run(capsys, ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-15T00:00:00Z"], paths)
-    for path in (paths.jobs, paths.free_resets, *paths.jobs.parent.glob("*.lock")):
+    for path in (paths.jobs, paths.free_resets, paths.db, *paths.jobs.parent.glob("*.lock")):
         assert path.stat().st_mode & 0o777 == 0o600, path
-    assert len(list(paths.jobs.parent.glob("*.lock"))) == 2
+    # jobs, free resets, and the audit database's first-time setup lock
+    assert len(list(paths.jobs.parent.glob("*.lock"))) == 3
 
 
 def test_failed_job_append_exits_2(capsys, paths, monkeypatch):

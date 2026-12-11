@@ -21,3 +21,39 @@ max_concurrent = 5
 
 [providers.gemini]
 max_concurrent = 1
+
+# Local dashboard (`quota-router web`). It binds 127.0.0.1 only; see README.md "Web dashboard".
+[web]
+port = 8787
+# Extra Host header values to accept, e.g. the name `tailscale serve` exposes (no scheme).
+allowed_hosts = []
+# project = "~/repos/my-project/.quota-router.toml"   # show this project's role plans on the page
+
+# Ledger prices: a blended API-equivalent USD price per million tokens (Codex and Claude report only total
+# tokens), used by `quota-router ledger add` when --usd is not given. Display only; never read by the planner.
+# These figures are PLACEHOLDERS, not published prices: replace each with your own blend of the vendor's
+# published input and output API prices (for example 3 parts input to 1 part output) and cite it in `source`.
+[prices."opus"]
+usd_per_mtok = 10.0
+estimated = true
+source = "placeholder: blend Anthropic's published Opus API input/output prices"
+
+[prices."sonnet"]
+usd_per_mtok = 6.0
+estimated = true
+source = "placeholder: blend Anthropic's published Sonnet API input/output prices"
+
+[prices."gpt-6.2-sol"]
+usd_per_mtok = 4.0
+estimated = true
+source = "placeholder: blend OpenAI's published API input/output prices for this model"
+
+[prices."gpt-6.2-astra"]
+usd_per_mtok = 8.0
+estimated = true
+source = "placeholder: blend OpenAI's published API input/output prices for this model"
+
+[prices."gemini-4-neon"]
+usd_per_mtok = 3.0
+estimated = true
+source = "placeholder: blend Google's published Gemini API input/output prices for this model"
