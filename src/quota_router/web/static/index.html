@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="qr-token" content="{{QR_TOKEN}}">
+<title>Quota Router</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="vendor/uPlot.min.css">
+<link rel="stylesheet" href="app.css">
+<script src="vendor/uPlot.iife.min.js" defer></script>
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <h1 class="brand">Quota Router</h1>
+    <p class="updated" id="updated" aria-live="polite">Loading…</p>
+    <button type="button" class="btn btn-primary" id="refresh-btn">Refresh</button>
+  </div>
+</header>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<main class="grid">
+<div class="col col-a">
+  <section class="card" id="now" aria-labelledby="now-title">
+    <div class="card-head">
+      <h2 id="now-title">Now</h2>
+      <span class="muted small" id="now-source"></span>
+    </div>
+    <div id="now-providers" class="providers"></div>
+    <h3 class="subhead">Plans</h3>
+    <p class="muted small" id="plans-project"></p>
+    <ul id="plans" class="plans"></ul>
+  </section>
+
+  <section class="card" id="history" aria-labelledby="history-title">
+    <div class="card-head">
+      <h2 id="history-title">Usage history</h2>
+    </div>
+    <div class="controls">
+      <div class="chips" id="history-providers" role="radiogroup" aria-label="Provider"></div>
+      <div class="segmented" id="history-ranges" role="radiogroup" aria-label="Range">
+        <button type="button" role="radio" data-range="5h" aria-checked="false">5h</button>
+        <button type="button" role="radio" data-range="24h" aria-checked="false">24h</button>
+        <button type="button" role="radio" data-range="7d" aria-checked="true">7d</button>
+        <button type="button" role="radio" data-range="30d" aria-checked="false">30d</button>
+      </div>
+    </div>
+    <figure class="chart-fig">
+      <div class="chart" id="history-chart" role="img" aria-label="Usage history chart"></div>
+      <figcaption class="small" id="history-caption"></figcaption>
+    </figure>
+    <figure class="chart-fig" id="credits-fig" hidden>
+      <h3 class="subhead">Codex credits balance</h3>
+      <div class="chart chart-small" id="credits-chart" role="img" aria-label="Codex credits balance chart"></div>
+      <figcaption class="small" id="credits-caption"></figcaption>
+    </figure>
+  </section>
+
+</div>
+<div class="col col-b">
+  <section class="card" id="resets" aria-labelledby="resets-title">
+    <div class="card-head">
+      <h2 id="resets-title">Resets, next 7 days</h2>
+    </div>
+    <div class="timeline" id="resets-timeline"></div>
+    <ul class="reset-list" id="resets-list"></ul>
+    <h3 class="subhead">Free resets</h3>
+    <ul class="reset-list" id="free-resets-list"></ul>
+    <details class="form-details">
+      <summary>Add a free reset</summary>
+      <form id="free-add-form" class="form">
+        <label>Provider
+          <select name="provider" required>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="gemini">Gemini</option>
+          </select>
+        </label>
+        <label>Expires (your local time)
+          <input type="datetime-local" name="expires_at" required>
+        </label>
+        <label>Note
+          <input type="text" name="note" maxlength="200" autocomplete="off">
+        </label>
+        <button type="submit" class="btn btn-primary">Add free reset</button>
+      </form>
+    </details>
+    <details class="form-details">
+      <summary>Use a free reset</summary>
+      <form id="free-use-form" class="form">
+        <p class="small muted">Removes the provider's soonest-expiring free reset. Do this after you reset in
+          the vendor's app.</p>
+        <label>Provider
+          <select name="provider" required>
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="gemini">Gemini</option>
+          </select>
+        </label>
+        <button type="submit" class="btn">Use one</button>
+      </form>
+    </details>
+  </section>
+
+
+  <section class="card" id="settings" aria-labelledby="settings-title">
+    <div class="card-head">
+      <h2 id="settings-title">Settings</h2>
+    </div>
+    <p class="small muted" id="settings-path"></p>
+    <div id="settings-list" class="settings"></div>
+    <h3 class="subhead">Recent changes</h3>
+    <ul id="audit-list" class="audit"></ul>
+  </section>
+</div>
+
+  <section class="card card-wide" id="ledger" aria-labelledby="ledger-title">
+    <div class="card-head">
+      <h2 id="ledger-title">Cost ledger</h2>
+      <button type="button" class="btn" id="ledger-add-btn">Add entry</button>
+    </div>
+    <p class="small muted">Dollar amounts are API-equivalent estimates from configured prices.</p>
+    <div id="ledger-rollup"></div>
+  </section>
+</main>
+
+<dialog id="ledger-dialog" class="dialog" aria-labelledby="ledger-dialog-title">
+  <form id="ledger-form" class="form" method="dialog">
+    <h2 id="ledger-dialog-title">Ledger entry</h2>
+    <input type="hidden" name="id">
+    <div class="form-grid">
+      <label>Repo <input type="text" name="repo" required autocomplete="off" placeholder="owner/name"></label>
+      <label>PR <input type="number" name="pr" min="1" step="1" inputmode="numeric"></label>
+      <label>Issue <input type="number" name="issue" min="1" step="1" inputmode="numeric"></label>
+      <label>Kind
+        <select name="kind" required>
+          <option value="code">code</option>
+          <option value="fix">fix</option>
+          <option value="review">review</option>
+          <option value="plan">plan</option>
+          <option value="data">data</option>
+          <option value="other">other</option>
+        </select>
+      </label>
+      <label>Round <input type="number" name="round" min="0" step="1" inputmode="numeric"></label>
+      <label>Provider
+        <select name="provider" required>
+          <option value="claude">claude</option>
+          <option value="codex">codex</option>
+          <option value="gemini">gemini</option>
+        </select>
+      </label>
+      <label>Model <input type="text" name="model" required autocomplete="off"></label>
+      <label>Effort <input type="text" name="effort" autocomplete="off"></label>
+      <label>Tokens <input type="number" name="tokens" min="0" step="1" inputmode="numeric"></label>
+      <label>USD estimate <input type="number" name="usd_estimate" min="0" step="0.01" inputmode="decimal"></label>
+      <label>Verdict
+        <select name="verdict">
+          <option value="">none</option>
+          <option value="approve">approve</option>
+          <option value="request_changes">request changes</option>
+        </select>
+      </label>
+      <label>Blockers <input type="number" name="blockers" min="0" step="1" inputmode="numeric"></label>
+      <label>Started (local) <input type="datetime-local" name="started_at"></label>
+      <label>Ended (local) <input type="datetime-local" name="ended_at"></label>
+      <label class="span-2">Note <input type="text" name="note" maxlength="500" autocomplete="off"></label>
+    </div>
+    <p class="small muted">Leave USD empty to have the server price it from the tokens.</p>
+    <div class="dialog-actions">
+      <button type="button" class="btn" id="ledger-cancel">Cancel</button>
+      <button type="submit" class="btn btn-primary" value="save">Save</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
