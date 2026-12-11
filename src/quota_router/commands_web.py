@@ -88,7 +88,7 @@ def cmd_record(cfg: Config, now: datetime | None, sensors: dict[str, Sensor] | N
     with store.opened(db_path) as conn:
         store.record(conn, reports, at)
     for r in reports:
-        print(f"{iso(at)} {r.provider} {r.status}" + (f": {r.reason}" if r.reason else ""))
+        print(f"{iso(at.replace(microsecond=0))} {r.provider} {r.status}" + (f": {r.reason}" if r.reason else ""))
     return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
 
 

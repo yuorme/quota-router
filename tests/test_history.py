@@ -95,3 +95,9 @@ def test_series_omits_windows_without_points_in_range():
 def test_credit_series():
     rows = [("codex", T0, "100.5"), ("codex", T0 + timedelta(minutes=10), "bad"), ("codex", T0, "99")]
     assert history.credit_series(rows, T0) == [{"provider": "codex", "points": [["2026-12-10T12:00:00Z", 99.0]]}]
+
+
+def test_dedupe_at_one_second_resolution():
+    a = pt(0, 5, RESET1)
+    b = Point("claude", None, "five_hour", a.at + timedelta(microseconds=500), 6, RESET1)
+    assert history.dedupe([a, b]) == [b]

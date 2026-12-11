@@ -28,10 +28,11 @@ def t(dt: datetime) -> str:
 
 
 def dedupe(points: list[Point]) -> list[Point]:
-    """One point per observation time: a stale source recorded again and again is a single reading."""
+    """One point per observation second (the output's resolution): a stale source recorded again and again is a
+    single reading."""
     out: list[Point] = []
     for p in points:
-        if out and out[-1].at == p.at:
+        if out and t(out[-1].at) == t(p.at):
             out[-1] = p
         else:
             out.append(p)
