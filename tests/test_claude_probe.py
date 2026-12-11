@@ -454,23 +454,79 @@ def test_overage_from_any_event_in_the_stream_is_kept():  # R3-3
     assert report.details["is_using_overage"] is True
 
 
+_LIVE_LINES = LIVE.splitlines()
+(_EVENT_LINE,) = [n for n, line in enumerate(_LIVE_LINES) if b'"rate_limit_event"' in line]
+
+
+def live_event(windows: dict | None = None) -> dict:
+    """The live rate_limit_event, optionally with `windows` (name -> {utilization, resetsAt}) as unifiedWindows."""
+    event = json.loads(_LIVE_LINES[_EVENT_LINE])
+    if windows is not None:
+        event["rate_limit_info"]["unifiedWindows"] = windows
+    return event
+
+
+def live_stream(*events: dict) -> bytes:
+    """The live probe output with its rate_limit_event replaced by `events`, in order."""
+    encoded = [json.dumps(e).encode() for e in events]
+    return b"\n".join([*_LIVE_LINES[:_EVENT_LINE], *encoded, *_LIVE_LINES[_EVENT_LINE + 1 :]])
+
+
+def at(hours: float) -> int:
+    return int((NOW + timedelta(hours=hours)).timestamp())
+
+
+def claude_plan(report):
+    merged = claude.select([report], NOW, MAX_AGE)
+    return plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": merged}, {}, [], {}, NOW)
+
+
 def test_a_later_partial_event_does_not_drop_a_window_from_the_stream(tmp_path):  # #9 r1 B4
-    # The first event reports an extra window at 100% with a future reset; a later event lists only the required
-    # windows. The merged reading keeps the extra window, so plan() vetoes instead of running.
-    lines = LIVE.splitlines()
-    (i,) = [n for n, line in enumerate(lines) if b'"rate_limit_event"' in line]
-    first = json.loads(lines[i])
-    reset = int((NOW + timedelta(days=2)).timestamp())
-    first["rate_limit_info"]["unifiedWindows"]["secret_extra"] = {"utilization": 1.0, "resetsAt": reset}
-    stdout = b"\n".join([*lines[:i], json.dumps(first).encode(), *lines[i:]])
-    run = FakeRunner(RunResult(0, stdout, b""))
+    # The first event reports an extra window at 100% with a future reset, and its own five_hour reading; a later
+    # event lists only the required windows. The merged reading keeps the extra window, takes five_hour from the
+    # later event (the later observation wins), and plan() vetoes instead of running.
+    first = live_event()
+    first["rate_limit_info"]["unifiedWindows"]["five_hour"] = {"utilization": 0.5, "resetsAt": at(1)}
+    first["rate_limit_info"]["unifiedWindows"]["secret_extra"] = {"utilization": 1.0, "resetsAt": at(48)}
+    run = FakeRunner(RunResult(0, live_stream(first, live_event()), b""))
     report = probe(tmp_path, run)
     got = {w.name: w for w in report.windows}
     assert set(got) == {"five_hour", "seven_day", "secret_extra"}
-    assert got["secret_extra"].used_percent == 100 and got["five_hour"].used_percent == 89
+    assert got["secret_extra"].used_percent == 100
+    assert got["five_hour"].used_percent == 89  # the later event's reading, not the earlier 50%
+    assert got["five_hour"].resets_at == datetime(2026, 12, 10, 22, 50, tzinfo=UTC)
     cached = json.loads((tmp_path / "state" / "claude-probe.json").read_text())
     assert "secret_extra" in json.dumps(cached)  # the cache keeps the merged reading
-    merged = claude.select([report], NOW, MAX_AGE)
-    p = plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": merged}, {}, [], {}, NOW)
+    p = claude_plan(report)
     assert p.decision is not Decision.RUN
     assert p.decision is Decision.VETO and "at 100%: further use draws on credits" in p.reasons[0]
+
+
+HEALTHY = {
+    "five_hour": {"utilization": 0.1, "resetsAt": at(1)},
+    "seven_day": {"utilization": 0.2, "resetsAt": at(1)},
+}
+
+
+@pytest.mark.parametrize(
+    ("events", "needle"),
+    [
+        # #9 r2: a healthy event, then one with no windows.
+        ([live_event(HEALTHY), live_event({})], "rate_limit_event 1: rate_limit_event has no windows"),
+        # #9 r2: a malformed seven_day (string utilization), then a valid event with only seven_day.
+        (
+            [
+                live_event({**HEALTHY, "seven_day": {"utilization": "0.2", "resetsAt": at(100)}}),
+                live_event({"seven_day": {"utilization": 0.2, "resetsAt": at(100)}}),
+            ],
+            "rate_limit_event 0: event.rate_limit_info.unifiedWindows.seven_day.utilization",
+        ),
+    ],
+    ids=["empty-windows", "string-utilization-then-valid"],
+)
+def test_a_malformed_event_makes_the_whole_stream_unknown(tmp_path, events, needle):
+    report = probe(tmp_path, FakeRunner(RunResult(0, live_stream(*events), b"")))
+    assert report.status is Status.UNKNOWN and report.windows == ()
+    assert needle in report.reason
+    assert not (tmp_path / "state" / "claude-probe.json").exists()  # nothing cached
+    assert claude_plan(report).decision is Decision.HOLD

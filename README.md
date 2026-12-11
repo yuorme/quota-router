@@ -142,10 +142,12 @@ vendor-reported window:
 An extra window (any window other than these two) that was read within `max_age_seconds` and whose reset has
 since passed also makes the provider `stale` until a fresh reading of that window arrives. Its earlier reading
 predates the reset, so its current value is unknown. The reason counts such windows without naming them.
-This lasts at most until the extra window's reading is `max_age_seconds` old, counted inclusively. That is
-never more than `max_age_seconds` after its reset. After that the merge ignores the reading, like any other
-old one. Within one probe run, windows from every `rate_limit_event` are merged, so a later event that lists
-fewer windows doesn't drop one.
+The cutoff is the observation's age alone: this lasts until the extra window's reading is more than
+`max_age_seconds` old (a reading exactly that old still counts). After that the merge ignores the reading,
+like any other old one. Within one probe run, every `rate_limit_event` must be well-formed on its own (one
+malformed or empty event makes the probe reading `unknown`). Their windows are then merged in stream order:
+a later event's reading of a window replaces an earlier one, and a later event that lists fewer windows
+doesn't drop one.
 
 #### Probe (opt-in)
 
