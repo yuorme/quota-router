@@ -538,7 +538,11 @@ and add the name the browser will send as `Host` to the config, then restart `we
 port = 8787
 allowed_hosts = ["mac.tail1234.ts.net"]    # exactly as in the URL, without https://
 project = "~/repos/my-project/.quota-router.toml"   # optional: show this project's role plans
+keep_days = 90                             # history kept by `record` (1 to 36500 days; default 90)
 ```
+
+If the port is already in use (for example by a running `web` agent), `web` prints one line naming the address
+and exits 2.
 
 Never use `tailscale funnel` or another public tunnel: the page has no login of its own.
 
@@ -547,13 +551,17 @@ Never use `tailscale funnel` or another public tunnel: the page has no login of 
 `quota-router record` runs every sensor once (as `status` does, so the Claude probe follows its usual guards) and
 saves each provider's reading to `$XDG_STATE_HOME/quota-router/quota.db` (SQLite in WAL mode, mode 0600). It exits
 as `status` does. Concurrent runs are safe: every write is one `BEGIN IMMEDIATE` transaction with a busy timeout,
-and first-time setup runs under a file lock.
+and first-time setup runs under a file lock. In the same transaction, `record` deletes snapshots recorded more than
+`[web] keep_days` (default 90) days earlier; a ledger entry older than that loses its `quota_delta`.
 
 The page reads the **latest recorded** reading (`/api/status`), re-checked against the current time, so a reading
 older than `max_age_seconds` shows as `stale`; **Refresh** runs a live collection and records it. In the history
 chart a **reset** is a drop in used% together with a later reset time. The **projection** is a least-squares line
 over the current window's readings since its last reset (at least 3 readings spanning 30 minutes), extended to the
-window's reset and clamped to 0-100%: the pace so far, for display only. The planner never reads the history.
+window's reset and clamped to 0-100%: the pace so far, for display only. The fit also drops every reading up to the
+last one whose own reset time had passed by the latest reading, so a reset hidden by a gap in the recordings
+(no drop seen) is not fitted across. A window missing from its provider's latest recorded snapshot (for example a
+Codex five-hour window that is no longer reported) gets no projection. The planner never reads the history.
 
 ### Overrides
 
@@ -568,7 +576,8 @@ Editable keys: `claude.probe`, and per provider `allow_credits`, `stop_at.<windo
 `config.toml` sets an `orchestrator_floor`, `orchestrator_floor.reserve`. Each override is checked exactly like
 the same value in `config.toml`; an invalid file, an unknown key or a bad value is a configuration error (exit 2)
 naming the file and the key. `status` lists the values that are overridden. Every change from the page, every
-free-reset change and every ledger change is recorded in the `audit` table.
+free-reset change and every ledger change is recorded in the `audit` table. Free-reset changes, from the CLI or the
+page, name their target `free_resets/<provider>`.
 
 ### Cost ledger
 
@@ -592,8 +601,10 @@ estimated = true
 source = "how the figure was derived"
 ```
 
-The ledger also shows each job's `quota_delta`: the provider's windows in the recorded reading nearest before
-`started_at` and nearest after `ended_at` (each within 30 minutes; otherwise null). The rollup per PR gives rounds,
+The ledger also shows each job's `quota_delta`: for each of the provider's windows, its recorded reading nearest
+before `started_at` and nearest after `ended_at`, matched on that window's own observation time and compared at
+full precision (each within 30 minutes; a window with no reading on one side shows `null` there, and the whole
+delta is null when one side has no reading at all). The rollup per PR gives rounds,
 jobs, tokens, `coder_usd` (every job that isn't a review), `review_usd`, blockers and `usd_per_blocker`
 (`review_usd / blockers`).
 
