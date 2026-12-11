@@ -3,10 +3,10 @@
 The pure core is `assess()`. It takes the recorded history points, the live reports, the provider policies,
 the free-reset inventory, the `[pace]` settings and `now`, and returns one Assessment per window it can pace:
 `weekly`, `seven_day` and `five_hour` windows of `ok` reports. The fit is `history.fit` (the dashboard's
-projection, unclamped) over the recorded readings of the live window since its last reset, and it is projected
-from the live reading:
+projection, unclamped above) over the recorded readings of the live window since its last reset (the latest
+readings whose reset time is the live one's, within RESET_MATCH), and it is projected from the live reading:
 
-    projected = used + slope * hours until the reset
+    projected = max(used, used + slope * hours until the reset)
     target    = stop_at for the window (or 100 - reserve when the orchestrator floor is lower)
                 + 100 * free resets expiring after now and before the reset (weekly windows only)
     hot       projected >= target + margin
@@ -43,8 +43,9 @@ from .store import Point
 # The planner's WEEKLY_NAMES (a test keeps them equal; the planner imports this module, not the reverse).
 WEEKLY_NAMES = ("weekly", "seven_day")
 FIVE_HOUR = "five_hour"
-# The recorded readings belong to the live window when their latest reset time is within this of the live one.
-# Consecutive windows reset at least five hours apart, so a passed window never matches.
+# A recorded reading belongs to the live window when its reset time is within this of the live one (vendors
+# report the same reset with a little jitter). Consecutive windows reset at least five hours apart, and an early
+# free reset moves the reset later by however long the old window had run.
 RESET_MATCH = timedelta(hours=1)
 STORE_TIMEOUT_SECONDS = 2.0
 
@@ -123,6 +124,19 @@ def target_for(
     return target + 100.0 * counted, counted
 
 
+def same_reset(points: list[Point], resets_at: datetime) -> list[Point]:
+    """The contiguous suffix of `points` (oldest first) whose reset time is the live window's, within
+    RESET_MATCH. A free reset can end a window early with no recorded drop in used% (the drop and the rise
+    happen between two records), so a reading of the old window counts as one only by its reset time."""
+    start = len(points)
+    while start > 0:
+        r = points[start - 1].resets_at
+        if r is None or abs(r - resets_at) > RESET_MATCH:
+            break
+        start -= 1
+    return points[start:]
+
+
 def _assess_window(
     report: ProviderReport,
     w: Window,
@@ -142,10 +156,10 @@ def _assess_window(
     points = history.since_last_reset(raw)
     if not points:
         return none("no recorded readings")
-    last = points[-1]
-    if last.resets_at is None or abs(last.resets_at - w.resets_at) > RESET_MATCH:
+    points = same_reset(points, w.resets_at)
+    points = history.current_window(points) if points else []
+    if not points:
         return none("no recorded readings of the current window")
-    points = history.current_window(points)
     need = history.PROJECTION_MIN_POINTS
     if len(points) < need:
         return none(f"{len(points)} recorded reading(s) since the last reset; pace needs {need}")
@@ -153,11 +167,14 @@ def _assess_window(
     span = (points[-1].at - points[0].at).total_seconds() / 3600
     if span < min_hours:
         return none(f"readings since the last reset span {span:.1f}h; pace needs {min_hours:g}h")
-    f = history.fit(points, now)
+    f = history.fit(points, now, min_span=timedelta(0))  # `min_hours` above is the span rule for pace
     hours_left = (w.resets_at - now).total_seconds() / 3600
     projected = None if f is None else finite_number(w.used_percent + f.slope * hours_left)
     if f is None or projected is None:
         return none("no usable slope")
+    # Usage never falls within a window: a falling fit projects the live reading, so a window already at or
+    # above its target is never cold and never has negative points unused.
+    projected = max(projected, w.used_percent)
     target, counted = target_for(report.provider, w, policy, free_resets, now)
     margin = settings.margin_points
     early = unused = None
@@ -168,7 +185,7 @@ def _assess_window(
         early = max(0.0, hours_left - reach)
     elif projected <= target - margin:
         state = PaceState.COLD
-        unused = target - max(projected, w.used_percent)  # usage never falls within a window
+        unused = target - projected  # >= margin >= 0: projected >= used
     else:
         state = PaceState.ON_PACE
     pace = WindowPace(

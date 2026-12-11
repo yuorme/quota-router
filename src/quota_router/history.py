@@ -110,10 +110,11 @@ class Fit:
         return (self.last.at - self.first.at).total_seconds() / 3600
 
 
-def fit(points: list[Point], now: datetime) -> Fit | None:
+def fit(points: list[Point], now: datetime, min_span: timedelta = PROJECTION_MIN_SPAN) -> Fit | None:
     """Least-squares line over `points` (the readings since the last reset marker, bounded further by
     `current_window`), extended to the latest reading's reset time. None when the reset time is unknown or
-    passed, or the readings are too few or too short. `projection` clamps it for display; pace does not."""
+    passed, or the readings are too few or span less than `min_span`. `projection` uses the default span and
+    clamps the line for display; pace passes its own `[pace] min_hours` and does not clamp."""
     if len(points) < PROJECTION_MIN_POINTS:
         return None
     last = points[-1]
@@ -124,7 +125,7 @@ def fit(points: list[Point], now: datetime) -> Fit | None:
     if len(points) < PROJECTION_MIN_POINTS:
         return None
     first = points[0]
-    if last.at - first.at < PROJECTION_MIN_SPAN:
+    if last.at - first.at < min_span:
         return None
     xs = [(p.at - first.at).total_seconds() / 3600 for p in points]
     ys = [p.used_percent for p in points]

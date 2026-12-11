@@ -1,12 +1,13 @@
 """The advisory pace signal (pace.py): worked examples, thresholds, targets, thin data and the read-only store."""
 
 import sqlite3
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
 
 from conftest import NOW
-from quota_router import pace, planner, store
+from quota_router import history, pace, planner, store
 from quota_router.config import ConfigError, PaceSettings, parse_config
 from quota_router.free_resets import FreeReset
 from quota_router.model import ProviderReport, Status, Window
@@ -86,6 +87,23 @@ def test_cold_needs_target_minus_margin(margin, state):
     assert p.state is state
 
 
+def exact(used, reset_in):
+    """Readings 0, 1, ..., 48% an hour apart: the fitted slope is exactly 1 pt/h, so used + reset_in is exact."""
+    return readings(48, 48, reset_in), report(used, reset_in)
+
+
+def test_projection_exactly_at_target_plus_margin_is_hot():
+    pts, rep = exact(48, 66)  # 48 + 66 = 114 = 99 + 15
+    p = assess_one(pts, rep).pace
+    assert (p.projected, p.state) == (114.0, PaceState.HOT)
+
+
+def test_projection_exactly_at_target_minus_margin_is_cold():
+    pts, rep = exact(48, 36)  # 48 + 36 = 84 = 99 - 15
+    p = assess_one(pts, rep).pace
+    assert (p.projected, p.state, p.points_unused) == (84.0, PaceState.COLD, 15.0)
+
+
 def test_margin_zero_is_inclusive_on_both_sides():
     # With no margin a projection is hot at or above the target and cold at or below it: never on pace.
     p = assess_one(readings(60, 72, 96), report(60, 96), settings=PaceSettings(margin_points=0)).pace
@@ -96,6 +114,24 @@ def test_projection_is_unclamped_and_from_the_live_reading():
     # History says 60% at day 3, but the live reading is 70%: projected = 70 + slope * 96.
     p = assess_one(readings(60, 72, 96), report(70, 96)).pace
     assert p.projected == pytest.approx(70 + 60 / 72 * 96) and p.projected > 100
+
+
+def falling():
+    """Readings falling from 100% to 80% over the last 24 h (a vendor correction, say)."""
+    return [Point("claude", None, "seven_day", h(-24 + i * 12), 100 - 10 * i, h(96)) for i in range(3)]
+
+
+def test_a_live_reading_at_or_above_target_is_never_cold():
+    # Unclamped, 100 - (20 / 24) * 96 = 20% would be cold with 99 - 100 = -1 point unused.
+    p = assess_one(falling(), report(100, 96)).pace
+    assert p.per_hour < 0 and p.projected == 100 and p.state is PaceState.ON_PACE and p.points_unused is None
+    p = assess_one(falling(), report(100, 96), settings=PaceSettings(margin_points=0)).pace
+    assert p.state is PaceState.HOT and p.hours_early == 96
+
+
+def test_a_falling_fit_projects_the_live_reading():
+    p = assess_one(falling(), report(10, 96)).pace
+    assert (p.projected, p.state, p.points_unused) == (10, PaceState.COLD, 89)
 
 
 def test_target_is_the_lower_of_stop_at_and_the_orchestrator_floor():
@@ -150,6 +186,46 @@ def test_readings_of_a_passed_window_are_no_pace():
     old = readings(80, 72, -1)
     a = assess_one(old, report(2, 167))
     assert a.pace is None and a.note == "no recorded readings of the current window"
+
+
+def early_reset_history():
+    """Sol's scenario: the old week (reset at NOW + 48 h) read 10% and 20%; a free reset at NOW - 2 h started a
+    new week (reset at NOW + 166 h) that read 25% at NOW - 1 h. Usage dropped and rose again between records,
+    so no reset marker shows it."""
+    old, new = h(48), h(166)
+    return [
+        Point("claude", None, "seven_day", h(-25), 10, old),
+        Point("claude", None, "seven_day", h(-13), 20, old),
+        Point("claude", None, "seven_day", h(-1), 25, new),
+    ]
+
+
+def test_an_early_free_reset_keeps_the_old_window_out_of_the_fit():
+    a = assess_one(early_reset_history(), report(26, 166))
+    assert a.pace is None and a.note == "1 recorded reading(s) since the last reset; pace needs 3"
+
+
+def test_count_and_span_apply_to_the_live_window_only():
+    # Three readings of the new window spanning 10 h, after two of the old one: the 12 h span is not met.
+    new = [Point("claude", None, "seven_day", h(-11 + 5 * i), 20 + i, h(150)) for i in range(3)]
+    a = assess_one(early_reset_history()[:2] + new, report(23, 150))
+    assert a.pace is None and a.note == "readings since the last reset span 10.0h; pace needs 12h"
+    a = assess_one(early_reset_history()[:2] + new, report(23, 150), settings=PaceSettings(min_hours_weekly=10))
+    assert a.pace.readings == 3 and a.pace.basis_hours == 10
+
+
+def test_reset_jitter_within_an_hour_is_the_same_window():
+    jitter = [timedelta(minutes=50 * (i % 2)) for i in range(73)]
+    pts = [replace(p, resets_at=p.resets_at + d) for p, d in zip(readings(40, 72, 96), jitter, strict=True)]
+    assert assess_one(pts, report(40, 96)).pace.readings == len(pts)
+
+
+def test_a_configured_min_hours_below_the_web_floor_applies():
+    # Three readings over 15 minutes: the web projection's 30-minute floor refuses them, [pace] min_hours does not.
+    pts = readings(20, 0.25, 3, window="five_hour", every=0.125)
+    assert history.fit(pts, NOW) is None
+    a = assess_one(pts, report(20, 3, window="five_hour"), settings=PaceSettings(min_hours_five_hour=0.1))
+    assert a.pace is not None and a.pace.basis_hours == 0.25
 
 
 def test_no_readings_and_non_ok_readings_are_no_pace():
