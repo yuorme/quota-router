@@ -339,7 +339,8 @@ SUGGEST_REPORTS = {**REPORTS, "claude": rep("claude", CLAUDE_W)}
 def suggestions(roles, pace):
     from quota_router.commands import suggest
 
-    return [(s.kind, s.role, s.candidate, s.to) for s in suggest([(r, run(r, SUGGEST_REPORTS, pace)) for r in roles])]
+    plans = [(r, run(r, SUGGEST_REPORTS, pace)) for r in roles]
+    return [(s.kind, s.role, s.candidate, s.to) for s in suggest(plans)]
 
 
 def test_suggest_routes_to_a_cold_alternative_before_an_on_pace_one():
