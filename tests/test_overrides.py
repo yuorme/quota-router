@@ -46,6 +46,8 @@ def test_web_and_prices_config(config):
     cfg = load_config(config)
     assert cfg.web_port == 9000 and cfg.web_allowed_hosts == ("mac.tail1234.ts.net",) and cfg.web_project is None
     assert cfg.prices == {"gpt-6.2-sol": Price(4.5, True, "estimate")}
+    assert cfg.web_keep_days == 90  # the default
+    assert parse_config({"web": {"keep_days": 7}}).web_keep_days == 7
 
 
 @pytest.mark.parametrize(
@@ -56,6 +58,10 @@ def test_web_and_prices_config(config):
         ({"web": {"allowed_hosts": ["a b"]}}, r"allowed_hosts\[0\]"),
         ({"web": {"allowed_hosts": "x"}}, "list"),
         ({"web": {"x": 1}}, "unknown key web.x"),
+        ({"web": {"keep_days": 0}}, "web.keep_days"),
+        ({"web": {"keep_days": 1.5}}, "web.keep_days"),
+        ({"web": {"keep_days": True}}, "web.keep_days"),
+        ({"web": {"keep_days": 36501}}, "web.keep_days"),
         ({"prices": {"m": {"usd_per_mtok": float("nan")}}}, "usd_per_mtok"),
         ({"prices": {"m": {"usd_per_mtok": -1}}}, "usd_per_mtok"),
         ({"prices": {"m": {}}}, "missing usd_per_mtok"),

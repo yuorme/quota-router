@@ -4,6 +4,8 @@ Each `record` saves every provider's reading as one `snapshots` row (the full st
 so `/api/status` can rebuild it) and one `snapshot_windows` row per window (for history queries). The ledger and
 the audit trail live in the same file.
 
+`record` can prune snapshots older than `[web] keep_days` (default 90) in the same transaction.
+
 Every write runs in a `BEGIN IMMEDIATE` transaction with a busy timeout, so concurrent `record` runs, the web
 server and the ledger CLI serialize instead of failing or corrupting the file. Migrations are forward-only and
 run inside the same kind of transaction, re-reading the schema version once the write lock is held. The
@@ -19,7 +21,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ._lock import locked
@@ -93,6 +95,11 @@ MIGRATIONS: tuple[str, ...] = (
     """
     ALTER TABLE ledger ADD COLUMN usd_explicit INTEGER NOT NULL DEFAULT 0;
     UPDATE ledger SET usd_explicit = 1 WHERE usd_estimate IS NOT NULL;
+    """,
+    # 3: retention prunes by recorded_at; history and the ledger's per-window lookup search window times.
+    """
+    CREATE INDEX snapshots_recorded ON snapshots (recorded_at);
+    CREATE INDEX snapshot_windows_observed ON snapshot_windows (observed_at);
     """,
 )
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -190,10 +197,17 @@ def schema_version(conn: sqlite3.Connection) -> int:
 # --- snapshots -------------------------------------------------------------------------------------------
 
 
-def record(conn: sqlite3.Connection, reports: list[ProviderReport], recorded_at: datetime) -> list[int]:
-    """Save one collection (every report) in one transaction. Returns the snapshot ids."""
+def record(
+    conn: sqlite3.Connection, reports: list[ProviderReport], recorded_at: datetime, *, keep_days: int | None = None
+) -> list[int]:
+    """Save one collection (every report) in one transaction. Returns the snapshot ids. With `keep_days`, the
+    same transaction deletes snapshots (and their windows) recorded more than that many days before
+    `recorded_at`; the rows just saved are always kept."""
     ids = []
     with transaction(conn):
+        if keep_days is not None:
+            cutoff = recorded_at - timedelta(days=keep_days)
+            conn.execute("DELETE FROM snapshots WHERE recorded_at < ?", (db_time(cutoff),))
         for r in reports:
             doc = report_to_dict(r)
             cur = conn.execute(
@@ -279,16 +293,18 @@ class Recorded:
 def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict[str, Recorded]:
     """Each provider's most recently recorded report, as recorded (callers re-finalize it against now).
     An unreadable row becomes an `unknown` report rather than an error."""
-    # One statement, so one SQLite snapshot: a `record` batch committed meanwhile can't be half-seen.
-    rows = conn.execute(
-        "SELECT provider, report_json, recorded_at FROM (SELECT provider, report_json, recorded_at, ROW_NUMBER()"
-        " OVER (PARTITION BY provider ORDER BY recorded_at DESC, id DESC) AS rn FROM snapshots) WHERE rn = 1"
-    ).fetchall()
+    if not providers:
+        return {}
+    # One statement, so one SQLite snapshot: a `record` batch committed meanwhile can't be half-seen. Each
+    # provider's newest row is one step down the (provider, recorded_at) index, never a scan of the table.
+    one = (
+        "SELECT * FROM (SELECT provider, report_json, recorded_at FROM snapshots WHERE provider = ?"
+        " ORDER BY recorded_at DESC, id DESC LIMIT 1)"
+    )
+    rows = conn.execute(" UNION ALL ".join([one] * len(providers)), providers).fetchall()
     out = {}
     for row in rows:
         provider = row["provider"]
-        if provider not in providers:
-            continue
         try:
             report = report_from_dict(loads(row["report_json"]))
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -305,13 +321,15 @@ class Point:
     at: datetime
     used_percent: float
     resets_at: datetime | None
+    # When the snapshot holding this reading was recorded (None when unknown, e.g. in pure tests).
+    recorded_at: datetime | None = None
 
 
 def window_points(conn: sqlite3.Connection, since: datetime, until: datetime) -> list[Point]:
     """Every recorded window reading (from non-unknown snapshots) observed in [since, until], oldest first."""
     rows = conn.execute(
-        "SELECT s.provider, w.grp, w.name, w.observed_at, w.used_percent, w.resets_at FROM snapshot_windows w"
-        " JOIN snapshots s ON s.id = w.snapshot_id"
+        "SELECT s.provider, w.grp, w.name, w.observed_at, w.used_percent, w.resets_at, s.recorded_at"
+        " FROM snapshot_windows w JOIN snapshots s ON s.id = w.snapshot_id"
         " WHERE s.status != 'unknown' AND w.observed_at >= ? AND w.observed_at <= ?"
         " ORDER BY w.observed_at, s.id",
         (db_time(since), db_time(until)),
@@ -324,6 +342,7 @@ def window_points(conn: sqlite3.Connection, since: datetime, until: datetime) ->
             parse_db_time(r["observed_at"]),
             r["used_percent"],
             parse_db_time(r["resets_at"]),
+            parse_db_time(r["recorded_at"]),
         )
         for r in rows
     ]
@@ -350,23 +369,26 @@ def credit_points(conn: sqlite3.Connection, since: datetime, until: datetime) ->
 def nearest_windows(
     conn: sqlite3.Connection, provider: str, at: datetime, *, before: bool, max_gap_seconds: float
 ) -> list[sqlite3.Row] | None:
-    """The windows of the provider's non-unknown snapshot nearest `at` (at or before it, or at or after it),
-    within `max_gap_seconds`; None when there is none."""
-    op, order = ("<=", "DESC") if before else (">=", "ASC")
-    row = conn.execute(
-        f"SELECT id, observed_at FROM snapshots WHERE provider = ? AND status != 'unknown' AND observed_at {op} ?"
-        f" ORDER BY observed_at {order}, id {order} LIMIT 1",
-        (provider, db_time(at)),
-    ).fetchone()
-    if row is None:
-        return None
-    gap = abs((parse_db_time(row["observed_at"]) - at).total_seconds())
-    if gap > max_gap_seconds:
-        return None
-    return conn.execute(
-        "SELECT grp, name, used_percent, resets_at FROM snapshot_windows WHERE snapshot_id = ? ORDER BY rowid",
-        (row["id"],),
+    """For each of the provider's windows (group and name), its reading nearest `at` by that window's own
+    observation time: at or before `at`, or at or after it, and within `max_gap_seconds`, from non-unknown
+    snapshots. Ordered by group and name; None when no window has such a reading. Times compare at full
+    precision."""
+    gap = timedelta(seconds=max_gap_seconds)
+    low, high = (at - gap, at) if before else (at, at + gap)
+    order = "DESC" if before else "ASC"
+    rows = conn.execute(
+        "SELECT w.grp, w.name, w.used_percent, w.resets_at, w.observed_at FROM snapshot_windows w"
+        " JOIN snapshots s ON s.id = w.snapshot_id"
+        " WHERE s.provider = ? AND s.status != 'unknown' AND w.observed_at >= ? AND w.observed_at <= ?"
+        f" ORDER BY w.observed_at {order}, s.id {order}",
+        (provider, db_time(low), db_time(high)),
     ).fetchall()
+    nearest: dict[tuple[str | None, str], sqlite3.Row] = {}
+    for r in rows:
+        nearest.setdefault((r["grp"], r["name"]), r)
+    if not nearest:
+        return None
+    return [nearest[k] for k in sorted(nearest, key=lambda k: (k[0] is not None, k[0] or "", k[1]))]
 
 
 # --- audit -----------------------------------------------------------------------------------------------

@@ -82,9 +82,13 @@ class Config:
     web_port: int = 8787
     web_allowed_hosts: tuple[str, ...] = ()
     web_project: Path | None = None
+    web_keep_days: int = 90
     prices: dict[str, Price] = field(default_factory=dict)
     # Keys set by overrides.json (after validation), for `status` to mark them.
     overrides: dict[str, object] = field(default_factory=dict)
+
+
+MAX_KEEP_DAYS = 36500  # [web] keep_days: history older than this many days is pruned by `record`
 
 
 def default_state_dir() -> Path:
@@ -181,7 +185,7 @@ def _web_section(section: object) -> dict[str, object]:
     if not isinstance(section, dict):
         raise ConfigError("[web] must be a table")
     for key in section:
-        if key not in {"port", "allowed_hosts", "project"}:
+        if key not in {"port", "allowed_hosts", "project", "keep_days"}:
             raise ConfigError(f"unknown key web.{key}")
     kwargs: dict[str, object] = {}
     if "port" in section:
@@ -199,6 +203,11 @@ def _web_section(section: object) -> dict[str, object]:
         kwargs["web_allowed_hosts"] = tuple(h.lower() for h in hosts)
     if "project" in section:
         kwargs["web_project"] = Path(_text(section["project"], "web.project")).expanduser()
+    if "keep_days" in section:
+        days = section["keep_days"]
+        if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_KEEP_DAYS:
+            raise ConfigError(f"web.keep_days must be a whole number from 1 to {MAX_KEEP_DAYS}, got {days!r}")
+        kwargs["web_keep_days"] = days
     return kwargs
 
 

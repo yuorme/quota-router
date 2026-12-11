@@ -87,6 +87,52 @@ def test_series_uses_readings_since_last_reset_and_range():
     assert s["projection"]["to"] == ["2026-12-10T18:00:00Z", 30.0]
 
 
+def test_projection_skips_a_reset_hidden_by_a_recording_gap():
+    # No reading between 30 and 90 minutes: RESET1 (60 min) passed in the gap, and used% climbed back above
+    # the last pre-reset reading, so there is no reset marker. Only the readings after RESET1 are fitted.
+    pts = [pt(0, 50, RESET1), pt(30, 55, RESET1), pt(90, 60, RESET2), pt(110, 62, RESET2), pt(130, 64, RESET2)]
+    assert history.resets(pts) == []  # the documented marker rule is unchanged
+    proj = history.projection(pts, T0 + timedelta(minutes=130))
+    # 60 -> 64 over 40 minutes is 6 per hour; 14:10 to 18:00 is 23/6 h, so 64 + 23 = 87.
+    assert proj == {
+        "from": ["2026-12-10T14:10:00Z", 64],
+        "to": ["2026-12-10T18:00:00Z", 87.0],
+        "basis_hours": 0.67,
+    }
+    # Too few readings left after the hidden reset: no projection.
+    assert history.projection(pts[:4], T0 + timedelta(minutes=110)) is None
+
+
+def test_projection_keeps_readings_whose_reset_has_not_passed():
+    later = T0 + timedelta(hours=2)  # an earlier, still-future reset time does not cut the fit
+    pts = [pt(0, 10, later), pt(30, 15, RESET2), pt(60, 20, RESET2)]
+    assert history.projection(pts, T0 + timedelta(hours=1))["basis_hours"] == 1.0
+
+
+def rpt(minutes, used, reset, window, recorded):
+    return Point("codex", "codex", window, T0 + timedelta(minutes=minutes), used, reset, recorded)
+
+
+def test_series_does_not_project_a_window_that_vanished():
+    rec = lambda m: T0 + timedelta(minutes=m)  # noqa: E731
+    week = T0 + timedelta(days=3)
+    five = [rpt(m, 10 + m / 10, RESET2, "five_hour", rec(m)) for m in (0, 20, 40)]
+    weekly = [rpt(m, 30 + m / 100, week, "weekly", rec(m)) for m in (0, 20, 40, 60)]
+    now = T0 + timedelta(minutes=60)
+    # The 60-minute snapshot has the weekly window only: the five-hour window has vanished.
+    by = {s["window"]: s for s in history.series(five + weekly, T0, now)}
+    assert by["five_hour"]["projection"] is None and by["weekly"]["projection"] is not None
+    assert [p[1] for p in by["five_hour"]["points"]] == [10, 12, 14]  # its readings are still shown
+    # Present in the latest snapshot again: projected.
+    back = [*five, rpt(60, 16, RESET2, "five_hour", rec(60))]
+    by = {s["window"]: s for s in history.series(back + weekly, T0, now)}
+    assert by["five_hour"]["projection"] is not None
+    # A stale window re-recorded with its old observation time is still present.
+    stale = [*five, rpt(40, 14, RESET2, "five_hour", rec(60))]
+    by = {s["window"]: s for s in history.series(stale + weekly, T0, now)}
+    assert by["five_hour"]["projection"] is not None
+
+
 def test_series_omits_windows_without_points_in_range():
     now = T0 + timedelta(days=2)
     assert history.series([pt(0, 1, RESET2)], now - timedelta(hours=5), now) == []
