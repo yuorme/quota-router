@@ -602,8 +602,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- checks ----------------------------------------------------------------------------------------
 
+    def header_values(self, name: str) -> list[str]:
+        """Every value of one header. Python 3.13 sets `self.headers` to a plain dict for HTTP/0.9 request lines,
+        which has no `get_all`; that reads as no headers at all."""
+        get_all = getattr(self.headers, "get_all", None)
+        return (get_all(name) or []) if get_all else []
+
     def host(self) -> str | None:
-        hosts = self.headers.get_all("Host") or []
+        hosts = self.header_values("Host")
         if len(hosts) != 1:
             return None
         host = hosts[0].strip().lower()
@@ -611,15 +617,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def mutation_checks(self, host: str) -> dict:
         """Token, Origin, Content-Type and size; returns the body, which must be a complete JSON object."""
-        tokens = self.headers.get_all("X-QR-Token") or []
+        tokens = self.header_values("X-QR-Token")
         if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), self.app.token.encode()):
             raise ApiError(403, "missing or wrong X-QR-Token")
-        origins = self.headers.get_all("Origin") or []
+        origins = self.header_values("Origin")
         if len(origins) > 1 or (origins and origins[0] not in (f"http://{host}", f"https://{host}")):
             raise ApiError(403, "cross-origin request refused")
         if self.headers.get("Transfer-Encoding"):
             raise ApiError(411, "send a Content-Length, not a chunked body")
-        lengths = self.headers.get_all("Content-Length") or []
+        lengths = self.header_values("Content-Length")
         if not lengths:
             raise ApiError(411, "send a Content-Length")
         if len(lengths) != 1 or not lengths[0].strip().isdigit():
@@ -645,6 +651,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_request(self, method: str) -> None:
         try:
+            if self.request_version == "HTTP/0.9":
+                # Never legitimate here, and Python 3.13 skips header parsing for it. send() still upgrades the
+                # reply to a full HTTP/1.0 response with the security headers.
+                raise ApiError(400, "HTTP/0.9 requests are not supported")
             host = self.host()
             if host is None:
                 raise ApiError(421, "Host not allowed")

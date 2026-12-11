@@ -20,7 +20,7 @@ from quota_router.free_resets import load_free_resets
 from quota_router.model import ProviderReport, Status, Window
 from quota_router.sensors import codex, gemini
 from quota_router.sensors._proc import RunResult
-from quota_router.web.server import CSP, MAX_BODY, App, make_server
+from quota_router.web.server import CSP, MAX_BODY, App, Handler, make_server
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
 TOKEN = "test-token-123"
@@ -59,6 +59,7 @@ class Clock:
 class Client:
     def __init__(self, server, app):
         self.port = server.server_address[1]
+        self.server = server
         self.app = app
         self.host = f"127.0.0.1:{self.port}"
 
@@ -756,7 +757,7 @@ def raw_request(client, data: bytes):
         (b"BREW /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n", 501),  # unknown method
         (b"GET /api/status HTTP/1.1 extra\r\nHost: {host}\r\n\r\n", 400),  # bad request line
         (b"GET /api/status HTTP/x\r\nHost: {host}\r\n\r\n", 400),  # bad version
-        (b"GET /api/nope\r\nHost: {host}\r\n\r\n", 404),  # HTTP/0.9 request line
+        (b"GET /api/nope\r\nHost: {host}\r\n\r\n", 400),  # HTTP/0.9 request line, refused on every Python
         (b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\nHost: {host}\r\n\r\n", 414),  # request line too long
         (b"GET / HTTP/1.1\r\nHost: {host}\r\nX: " + b"a" * 70000 + b"\r\n\r\n", 431),  # header too long
     ],
@@ -766,6 +767,22 @@ def test_inherited_error_paths_carry_security_headers(client, data, code):
     assert resp.status == code
     assert resp.getheader("Content-Type") == "application/json" and "error" in json.loads(body)
     assert_security_headers(resp)
+
+
+def test_headers_without_get_all_read_as_no_host(client):
+    """Python 3.13 sets `headers = {}` for HTTP/0.9 request lines; that must give 421, never a 500."""
+    handler = Handler.__new__(Handler)  # no socket: drive the checks directly
+    handler.server = client.server
+    handler.headers = {}
+    handler.request_version = "HTTP/1.0"
+    handler.command = "GET"
+    handler.path = "/api/status"
+    errors = []
+    handler.error = lambda status, message: errors.append((status, message))
+    assert handler.header_values("Host") == []
+    assert handler.host() is None
+    handler.handle_request("GET")
+    assert errors == [(421, "Host not allowed")]
 
 
 def test_absolute_form_target_is_400(client):
