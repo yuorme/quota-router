@@ -1,0 +1,159 @@
+{
+ "now": "2026-12-10T20:00:00Z",
+ "schema_version": 1,
+ "providers": [
+  {
+   "provider": "claude",
+   "status": "ok",
+   "reason": null,
+   "source": "claude status line (~/.claude/rate-limits.json)",
+   "observed_at": "2026-12-10T19:57:00Z",
+   "windows": [
+    {
+     "name": "five_hour",
+     "group": null,
+     "used_percent": 63.29,
+     "resets_at": "2026-12-10T22:00:00Z",
+     "window_minutes": 300,
+     "source": "claude status line (~/.claude/rate-limits.json)",
+     "observed_at": "2026-12-10T19:58:00Z"
+    },
+    {
+     "name": "seven_day",
+     "group": null,
+     "used_percent": 45.54,
+     "resets_at": "2026-12-13T09:00:00Z",
+     "window_minutes": 10080,
+     "source": "claude status line (~/.claude/rate-limits.json)",
+     "observed_at": "2026-12-10T19:57:00Z"
+    }
+   ],
+   "credits": null,
+   "details": {
+    "rate_limit_status": "allowed",
+    "overage_status": "rejected",
+    "overage_enabled": false,
+    "is_using_overage": false,
+    "overage_disabled_reason": "org_level_disabled"
+   }
+  },
+  {
+   "provider": "codex",
+   "status": "ok",
+   "reason": null,
+   "source": "codex app-server account/rateLimits/read",
+   "observed_at": "2026-12-10T19:59:00Z",
+   "windows": [
+    {
+     "name": "weekly",
+     "group": "codex",
+     "used_percent": 100.0,
+     "resets_at": "2026-12-12T16:16:53Z",
+     "window_minutes": 10080,
+     "source": "codex app-server account/rateLimits/read",
+     "observed_at": "2026-12-10T19:59:00Z"
+    }
+   ],
+   "credits": {
+    "has_credits": true,
+    "unlimited": false,
+    "balance": "1336.5136950000"
+   },
+   "details": {
+    "plan_type": "pro",
+    "rate_limit_reached_type": "rate_limit_reached",
+    "spend_control_reached": false,
+    "ordinary_usage_allowed": false,
+    "reset_credits_available": 0
+   }
+  },
+  {
+   "provider": "gemini",
+   "status": "stale",
+   "reason": "windows read 22 minutes ago (max_age_seconds 900)",
+   "source": "agy usage --json",
+   "observed_at": "2026-12-10T19:38:00Z",
+   "windows": [
+    {
+     "name": "weekly",
+     "group": "Gemini Models",
+     "used_percent": 39.6,
+     "resets_at": "2026-12-14T06:40:50Z",
+     "window_minutes": 10080,
+     "source": "agy usage --json",
+     "observed_at": "2026-12-10T19:38:00Z"
+    },
+    {
+     "name": "five_hour",
+     "group": "Gemini Models",
+     "used_percent": 12.98,
+     "resets_at": "2026-12-10T23:40:50Z",
+     "window_minutes": 300,
+     "source": "agy usage --json",
+     "observed_at": "2026-12-10T19:38:00Z"
+    },
+    {
+     "name": "weekly",
+     "group": "Claude and GPT models",
+     "used_percent": 66.42,
+     "resets_at": "2026-12-13T02:10:00Z",
+     "window_minutes": 10080,
+     "source": "agy usage --json",
+     "observed_at": "2026-12-10T19:38:00Z"
+    },
+    {
+     "name": "five_hour",
+     "group": "Claude and GPT models",
+     "used_percent": 6.31,
+     "resets_at": "2026-12-10T21:10:00Z",
+     "window_minutes": 300,
+     "source": "agy usage --json",
+     "observed_at": "2026-12-10T19:38:00Z"
+    }
+   ],
+   "credits": null,
+   "details": {}
+  }
+ ],
+ "plans": [
+  {
+   "project": "~/repos/example-app/.quota-router.toml",
+   "role": "coder",
+   "decision": "run",
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "wait_until": null,
+   "reasons": [
+    "codex/gpt-6.2-sol: veto: windows[0] weekly at 100%: further use draws on credits",
+    "claude/opus: run: urgency 0.89 per hour (windows[1] seven_day)"
+   ]
+  },
+  {
+   "project": "~/repos/example-app/.quota-router.toml",
+   "role": "reviewer",
+   "decision": "hold",
+   "provider": null,
+   "model": null,
+   "effort": null,
+   "wait_until": null,
+   "reasons": [
+    "gemini/gemini-4-neon: hold: gemini is stale: windows read 22 minutes ago",
+    "codex/gpt-6.2-astra: veto: vendor reports ordinary_usage_allowed = false (credits only)"
+   ]
+  },
+  {
+   "project": "~/repos/example-app/.quota-router.toml",
+   "role": "data",
+   "decision": "veto",
+   "provider": null,
+   "model": null,
+   "effort": null,
+   "wait_until": null,
+   "reasons": [
+    "codex/gpt-6.2-sol: veto: windows[0] weekly at 100%: further use draws on credits",
+    "codex/gpt-6.2-sol: veto: vendor reports ordinary_usage_allowed = false (credits only)"
+   ]
+  }
+ ]
+}

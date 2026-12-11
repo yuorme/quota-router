@@ -1,0 +1,68 @@
+{
+ "now": "2026-12-10T20:00:00Z",
+ "windows": [
+  {
+   "provider": "gemini",
+   "group": "Claude and GPT models",
+   "window": "five_hour",
+   "used_percent": 6.31,
+   "resets_at": "2026-12-10T21:10:00Z"
+  },
+  {
+   "provider": "claude",
+   "group": null,
+   "window": "five_hour",
+   "used_percent": 63.29,
+   "resets_at": "2026-12-10T22:00:00Z"
+  },
+  {
+   "provider": "gemini",
+   "group": "Gemini Models",
+   "window": "five_hour",
+   "used_percent": 12.98,
+   "resets_at": "2026-12-10T23:40:50Z"
+  },
+  {
+   "provider": "codex",
+   "group": "codex",
+   "window": "weekly",
+   "used_percent": 100.0,
+   "resets_at": "2026-12-12T16:16:53Z"
+  },
+  {
+   "provider": "gemini",
+   "group": "Claude and GPT models",
+   "window": "weekly",
+   "used_percent": 66.42,
+   "resets_at": "2026-12-13T02:10:00Z"
+  },
+  {
+   "provider": "claude",
+   "group": null,
+   "window": "seven_day",
+   "used_percent": 45.54,
+   "resets_at": "2026-12-13T09:00:00Z"
+  },
+  {
+   "provider": "gemini",
+   "group": "Gemini Models",
+   "window": "weekly",
+   "used_percent": 39.6,
+   "resets_at": "2026-12-14T06:40:50Z"
+  }
+ ],
+ "free_resets": [
+  {
+   "id": "fr-2",
+   "provider": "gemini",
+   "expires_at": "2026-12-12T08:00:00Z",
+   "note": "weekly bonus"
+  },
+  {
+   "id": "fr-1",
+   "provider": "claude",
+   "expires_at": "2026-12-15T00:00:00Z",
+   "note": "promo reset"
+  }
+ ]
+}

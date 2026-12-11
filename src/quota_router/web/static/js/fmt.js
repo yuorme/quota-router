@@ -1,0 +1,214 @@
+// Formatting, the server clock and a tiny DOM builder. No inline styles: classes and CSSOM only.
+
+let clockOffsetMs = 0;
+
+// Countdowns use the server's clock (demo fixtures carry a fixed "now").
+export function syncClock(serverNowIso) {
+  const t = Date.parse(serverNowIso);
+  if (Number.isFinite(t)) clockOffsetMs = t - Date.now();
+}
+
+export function nowMs() {
+  return Date.now() + clockOffsetMs;
+}
+
+export function parseTime(iso) {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? t : null;
+}
+
+const PROVIDERS = {
+  claude: { name: "Claude", code: "CL" },
+  codex: { name: "Codex", code: "CX" },
+  gemini: { name: "Gemini", code: "GM" },
+};
+
+export function providerName(p) {
+  return PROVIDERS[p]?.name ?? p;
+}
+
+export function providerCode(p) {
+  return PROVIDERS[p]?.code ?? String(p).slice(0, 2).toUpperCase();
+}
+
+export function providerClass(p) {
+  return PROVIDERS[p] ? `p-${p}` : "p-other";
+}
+
+export function providerColor(p) {
+  const css = getComputedStyle(document.documentElement);
+  const v = css.getPropertyValue(PROVIDERS[p] ? `--c-${p}` : "--c-other").trim();
+  return v || "#6250d6";
+}
+
+export function cssVar(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
+const WINDOW_LABELS = { five_hour: "5-hour", seven_day: "7-day", weekly: "Weekly" };
+const WINDOW_SHORT = { five_hour: "5h", seven_day: "7d", weekly: "wk" };
+
+export function windowLabel(w) {
+  return WINDOW_LABELS[w] ?? w;
+}
+
+export function windowShort(w) {
+  return WINDOW_SHORT[w] ?? w;
+}
+
+export function isLongWindow(w) {
+  return w === "weekly" || w === "seven_day";
+}
+
+export function pct(v, digits = 0) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
+  const n = Number(v);
+  const d = digits === 0 && n > 99 && n < 100 ? 1 : digits;
+  return `${n.toFixed(d)}%`;
+}
+
+export function usd(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
+  const n = Number(v);
+  return n >= 100 ? `$${n.toFixed(0)}` : `$${n.toFixed(2)}`;
+}
+
+export function tokens(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
+  const n = Number(v);
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
+  return String(n);
+}
+
+export function number(v, digits = 2) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "–";
+  return Number(v).toLocaleString(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+// "2d 4h", "3h 05m", "12m", "now"
+export function duration(ms) {
+  if (!Number.isFinite(ms)) return "–";
+  const neg = ms < 0;
+  let s = Math.round(Math.abs(ms) / 1000);
+  const d = Math.floor(s / 86400);
+  s -= d * 86400;
+  const h = Math.floor(s / 3600);
+  s -= h * 3600;
+  const m = Math.floor(s / 60);
+  let out;
+  if (d > 0) out = `${d}d ${h}h`;
+  else if (h > 0) out = `${h}h ${String(m).padStart(2, "0")}m`;
+  else if (m > 0) out = `${m}m`;
+  else out = "<1m";
+  return neg ? `${out} ago` : out;
+}
+
+export function countdown(iso) {
+  const t = parseTime(iso);
+  if (t === null) return "no reset time";
+  const ms = t - nowMs();
+  if (ms <= 0) return `passed ${duration(-ms)} ago`;
+  return `in ${duration(ms)}`;
+}
+
+const dtFmt = new Intl.DateTimeFormat(undefined, {
+  weekday: "short",
+  hour: "numeric",
+  minute: "2-digit",
+});
+const dateTimeFmt = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "numeric",
+  minute: "2-digit",
+});
+
+export function localTime(iso) {
+  const t = parseTime(iso);
+  return t === null ? "–" : dtFmt.format(t);
+}
+
+export function localDateTime(iso) {
+  const t = parseTime(iso);
+  return t === null ? "–" : dateTimeFmt.format(t);
+}
+
+// <input type="datetime-local"> value <-> ISO UTC with Z
+export function toLocalInput(iso) {
+  const t = parseTime(iso);
+  if (t === null) return "";
+  const d = new Date(t);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function fromLocalInput(value) {
+  if (!value) return null;
+  const t = new Date(value).getTime();
+  if (!Number.isFinite(t)) return null;
+  return new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+// el("div", {class: "x", text: "hi", attrs: {...}, on: {click: fn}}, child, ...)
+export function el(tag, opts = {}, ...children) {
+  const node = document.createElement(tag);
+  if (opts.class) node.className = opts.class;
+  if (opts.text !== undefined && opts.text !== null) node.textContent = String(opts.text);
+  if (opts.attrs) {
+    for (const [k, v] of Object.entries(opts.attrs)) {
+      if (v === false || v === null || v === undefined) continue;
+      node.setAttribute(k, v === true ? "" : String(v));
+    }
+  }
+  if (opts.on) for (const [k, fn] of Object.entries(opts.on)) node.addEventListener(k, fn);
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+export function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v !== null && v !== undefined) node.setAttribute(k, String(v));
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+
+export function badge(text, tone) {
+  return el("span", { class: `badge${tone ? ` badge-${tone}` : ""}`, text });
+}
+
+export function swatch(provider) {
+  return el("span", { class: `swatch ${providerClass(provider)}`, attrs: { "aria-hidden": "true" } });
+}
+
+const STATUS_TONE = { ok: "good", stale: "warn", unknown: "critical" };
+export function statusBadge(status) {
+  return badge(status ?? "unknown", STATUS_TONE[status] ?? "critical");
+}
+
+const DECISION_TONE = { run: "good", wait: "warn", hold: "serious", veto: "critical" };
+export function decisionBadge(decision) {
+  return badge(decision ?? "–", DECISION_TONE[decision]);
+}
+
+let toastTimer = null;
+export function toast(message, isError = false) {
+  const t = document.getElementById("toast");
+  if (!t) return;
+  t.textContent = message;
+  t.classList.toggle("toast-error", isError);
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    t.hidden = true;
+  }, isError ? 7000 : 3500);
+}

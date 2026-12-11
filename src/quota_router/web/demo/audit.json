@@ -1,0 +1,67 @@
+{
+ "entries": [
+  {
+   "id": 14,
+   "at": "2026-12-10T19:19:00Z",
+   "actor": "web",
+   "action": "settings.set",
+   "target": "claude.probe",
+   "old_json": "false",
+   "new_json": "true"
+  },
+  {
+   "id": 13,
+   "at": "2026-12-10T16:48:00Z",
+   "actor": "web",
+   "action": "free_resets.add",
+   "target": "gemini",
+   "old_json": null,
+   "new_json": "{\"provider\": \"gemini\", \"expires_at\": \"2026-12-12T08:00:00Z\", \"note\": \"weekly bonus\"}"
+  },
+  {
+   "id": 12,
+   "at": "2026-12-10T14:58:00Z",
+   "actor": "cli",
+   "action": "ledger.edit",
+   "target": "ledger/27",
+   "old_json": "{\"tokens\": 182000}",
+   "new_json": "{\"tokens\": 128000}"
+  },
+  {
+   "id": 11,
+   "at": "2026-12-10T11:00:00Z",
+   "actor": "web",
+   "action": "settings.set",
+   "target": "providers.codex.max_concurrent",
+   "old_json": "5",
+   "new_json": "3"
+  },
+  {
+   "id": 10,
+   "at": "2026-12-09T18:00:00Z",
+   "actor": "web",
+   "action": "settings.set",
+   "target": "providers.gemini.stop_at.weekly",
+   "old_json": "null",
+   "new_json": "97"
+  },
+  {
+   "id": 9,
+   "at": "2026-12-09T13:00:00Z",
+   "actor": "web",
+   "action": "ledger.delete",
+   "target": "ledger/19",
+   "old_json": "{\"kind\": \"review\", \"model\": \"gpt-6.2-sol\"}",
+   "new_json": null
+  },
+  {
+   "id": 8,
+   "at": "2026-12-08T19:00:00Z",
+   "actor": "cli",
+   "action": "free_resets.use",
+   "target": "claude",
+   "old_json": "{\"provider\": \"claude\", \"expires_at\": \"2026-12-08T00:00:00Z\"}",
+   "new_json": null
+  }
+ ]
+}

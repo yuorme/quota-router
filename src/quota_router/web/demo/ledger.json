@@ -1,0 +1,668 @@
+{
+ "entries": [
+  {
+   "id": 40,
+   "created_at": "2026-12-10T19:24:00Z",
+   "updated_at": "2026-12-10T19:24:00Z",
+   "repo": "example/app",
+   "pr": 754,
+   "issue": 736,
+   "kind": "code",
+   "round": null,
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "tokens": null,
+   "started_at": "2026-12-10T19:24:00Z",
+   "ended_at": null,
+   "usd_estimate": null,
+   "verdict": null,
+   "blockers": null,
+   "note": "running",
+   "quota_delta": null
+  },
+  {
+   "id": 39,
+   "created_at": "2026-12-10T16:00:00Z",
+   "updated_at": "2026-12-10T16:20:00Z",
+   "repo": "example/app",
+   "pr": 751,
+   "issue": 733,
+   "kind": "review",
+   "round": 1,
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "tokens": 109000,
+   "started_at": "2026-12-10T16:00:00Z",
+   "ended_at": "2026-12-10T16:20:00Z",
+   "usd_estimate": 1.64,
+   "verdict": "request_changes",
+   "blockers": 1,
+   "note": "fix brief pending",
+   "quota_delta": [
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "five_hour",
+     "before": 12.0,
+     "after": 21.1
+    },
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "seven_day",
+     "before": 56.8,
+     "after": 58.0
+    }
+   ]
+  },
+  {
+   "id": 38,
+   "created_at": "2026-12-10T13:00:00Z",
+   "updated_at": "2026-12-10T14:30:00Z",
+   "repo": "example/app",
+   "pr": 751,
+   "issue": 733,
+   "kind": "code",
+   "round": null,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "xhigh",
+   "tokens": 389000,
+   "started_at": "2026-12-10T13:00:00Z",
+   "ended_at": "2026-12-10T14:30:00Z",
+   "usd_estimate": 1.36,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 78.4,
+     "after": 84.9
+    }
+   ]
+  },
+  {
+   "id": 37,
+   "created_at": "2026-12-10T12:00:00Z",
+   "updated_at": "2026-12-10T12:03:00Z",
+   "repo": "example/router",
+   "pr": null,
+   "issue": 9,
+   "kind": "plan",
+   "round": null,
+   "provider": "claude",
+   "model": "haiku",
+   "effort": "low",
+   "tokens": 21000,
+   "started_at": "2026-12-10T12:00:00Z",
+   "ended_at": "2026-12-10T12:03:00Z",
+   "usd_estimate": 0.03,
+   "verdict": null,
+   "blockers": null,
+   "note": "routing plan for #9",
+   "quota_delta": [
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "five_hour",
+     "before": 59.5,
+     "after": 61.2
+    },
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "seven_day",
+     "before": 24.3,
+     "after": 24.5
+    }
+   ]
+  },
+  {
+   "id": 36,
+   "created_at": "2026-12-09T17:00:00Z",
+   "updated_at": "2026-12-09T17:20:00Z",
+   "repo": "example/router",
+   "pr": 4,
+   "issue": 3,
+   "kind": "review",
+   "round": 1,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "high",
+   "tokens": 102000,
+   "started_at": "2026-12-09T17:00:00Z",
+   "ended_at": "2026-12-09T17:20:00Z",
+   "usd_estimate": 0.36,
+   "verdict": "approve",
+   "blockers": 0,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 81.8,
+     "after": 83.5
+    }
+   ]
+  },
+  {
+   "id": 35,
+   "created_at": "2026-12-09T14:00:00Z",
+   "updated_at": "2026-12-09T14:55:00Z",
+   "repo": "example/router",
+   "pr": 4,
+   "issue": 3,
+   "kind": "code",
+   "round": null,
+   "provider": "gemini",
+   "model": "gemini-4-neon",
+   "effort": "high",
+   "tokens": 233000,
+   "started_at": "2026-12-09T14:00:00Z",
+   "ended_at": "2026-12-09T14:55:00Z",
+   "usd_estimate": 0.58,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "gemini",
+     "group": "Gemini Models",
+     "window": "weekly",
+     "before": 62.5,
+     "after": 67.2
+    },
+    {
+     "provider": "gemini",
+     "group": "Gemini Models",
+     "window": "five_hour",
+     "before": 0.0,
+     "after": 29.1
+    }
+   ]
+  },
+  {
+   "id": 34,
+   "created_at": "2026-12-08T16:00:00Z",
+   "updated_at": "2026-12-08T16:14:00Z",
+   "repo": "example/app",
+   "pr": 745,
+   "issue": 724,
+   "kind": "review",
+   "round": 2,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "high",
+   "tokens": 71000,
+   "started_at": "2026-12-08T16:00:00Z",
+   "ended_at": "2026-12-08T16:14:00Z",
+   "usd_estimate": 0.25,
+   "verdict": "approve",
+   "blockers": 0,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 70.2,
+     "after": 71.4
+    }
+   ]
+  },
+  {
+   "id": 33,
+   "created_at": "2026-12-08T14:00:00Z",
+   "updated_at": "2026-12-08T14:35:00Z",
+   "repo": "example/app",
+   "pr": 745,
+   "issue": 724,
+   "kind": "fix",
+   "round": 1,
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "tokens": 128000,
+   "started_at": "2026-12-08T14:00:00Z",
+   "ended_at": "2026-12-08T14:35:00Z",
+   "usd_estimate": 1.92,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "five_hour",
+     "before": 32.8,
+     "after": 43.5
+    },
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "seven_day",
+     "before": 59.3,
+     "after": 60.7
+    }
+   ]
+  },
+  {
+   "id": 32,
+   "created_at": "2026-12-08T11:00:00Z",
+   "updated_at": "2026-12-08T11:30:00Z",
+   "repo": "example/app",
+   "pr": 745,
+   "issue": 724,
+   "kind": "review",
+   "round": 1,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "xhigh",
+   "tokens": 175000,
+   "started_at": "2026-12-08T11:00:00Z",
+   "ended_at": "2026-12-08T11:30:00Z",
+   "usd_estimate": 0.61,
+   "verdict": "request_changes",
+   "blockers": 3,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 81.4,
+     "after": 84.3
+    }
+   ]
+  },
+  {
+   "id": 31,
+   "created_at": "2026-12-08T08:00:00Z",
+   "updated_at": "2026-12-08T09:15:00Z",
+   "repo": "example/app",
+   "pr": 745,
+   "issue": 724,
+   "kind": "code",
+   "round": null,
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "tokens": 281000,
+   "started_at": "2026-12-08T08:00:00Z",
+   "ended_at": "2026-12-08T09:15:00Z",
+   "usd_estimate": 4.22,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "five_hour",
+     "before": 54.3,
+     "after": 77.7
+    },
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "seven_day",
+     "before": 34.9,
+     "after": 38.0
+    }
+   ]
+  },
+  {
+   "id": 30,
+   "created_at": "2026-12-07T14:00:00Z",
+   "updated_at": "2026-12-07T14:18:00Z",
+   "repo": "example/app",
+   "pr": 742,
+   "issue": 720,
+   "kind": "review",
+   "round": 1,
+   "provider": "gemini",
+   "model": "gemini-4-neon",
+   "effort": "medium",
+   "tokens": 96000,
+   "started_at": "2026-12-07T14:00:00Z",
+   "ended_at": "2026-12-07T14:18:00Z",
+   "usd_estimate": 0.24,
+   "verdict": "approve",
+   "blockers": 0,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "gemini",
+     "group": "Gemini Models",
+     "window": "weekly",
+     "before": 21.2,
+     "after": 23.1
+    },
+    {
+     "provider": "gemini",
+     "group": "Gemini Models",
+     "window": "five_hour",
+     "before": 0.0,
+     "after": 12.0
+    }
+   ]
+  },
+  {
+   "id": 29,
+   "created_at": "2026-12-07T12:00:00Z",
+   "updated_at": "2026-12-07T13:10:00Z",
+   "repo": "example/app",
+   "pr": 742,
+   "issue": 720,
+   "kind": "data",
+   "round": null,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "high",
+   "tokens": 304000,
+   "started_at": "2026-12-07T12:00:00Z",
+   "ended_at": "2026-12-07T13:10:00Z",
+   "usd_estimate": 1.06,
+   "verdict": null,
+   "blockers": null,
+   "note": "2026 figures",
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 55.9,
+     "after": 61.0
+    }
+   ]
+  },
+  {
+   "id": 28,
+   "created_at": "2026-12-06T15:00:00Z",
+   "updated_at": "2026-12-06T15:15:00Z",
+   "repo": "example/app",
+   "pr": 738,
+   "issue": 715,
+   "kind": "review",
+   "round": 2,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "high",
+   "tokens": 88000,
+   "started_at": "2026-12-06T15:00:00Z",
+   "ended_at": "2026-12-06T15:15:00Z",
+   "usd_estimate": 0.31,
+   "verdict": "approve",
+   "blockers": 0,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 32.4,
+     "after": 33.9
+    }
+   ]
+  },
+  {
+   "id": 27,
+   "created_at": "2026-12-06T13:00:00Z",
+   "updated_at": "2026-12-10T14:58:00Z",
+   "repo": "example/app",
+   "pr": 738,
+   "issue": 715,
+   "kind": "fix",
+   "round": 1,
+   "provider": "codex",
+   "model": "gpt-6.2-astra",
+   "effort": "high",
+   "tokens": 98000,
+   "started_at": "2026-12-06T13:00:00Z",
+   "ended_at": "2026-12-06T13:30:00Z",
+   "usd_estimate": 0.78,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 75.8,
+     "after": 77.4
+    }
+   ]
+  },
+  {
+   "id": 25,
+   "created_at": "2026-12-06T10:00:00Z",
+   "updated_at": "2026-12-06T10:35:00Z",
+   "repo": "example/app",
+   "pr": 738,
+   "issue": 715,
+   "kind": "review",
+   "round": 1,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "max",
+   "tokens": 236000,
+   "started_at": "2026-12-06T10:00:00Z",
+   "ended_at": "2026-12-06T10:35:00Z",
+   "usd_estimate": 0.83,
+   "verdict": "request_changes",
+   "blockers": 1,
+   "note": "blind pair arm A",
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 85.0,
+     "after": 88.9
+    }
+   ]
+  },
+  {
+   "id": 26,
+   "created_at": "2026-12-06T10:00:00Z",
+   "updated_at": "2026-12-06T10:28:00Z",
+   "repo": "example/app",
+   "pr": 738,
+   "issue": 715,
+   "kind": "review",
+   "round": 1,
+   "provider": "gemini",
+   "model": "gemini-4-neon",
+   "effort": "high",
+   "tokens": 141000,
+   "started_at": "2026-12-06T10:00:00Z",
+   "ended_at": "2026-12-06T10:28:00Z",
+   "usd_estimate": 0.35,
+   "verdict": "approve",
+   "blockers": 0,
+   "note": "blind pair arm B",
+   "quota_delta": [
+    {
+     "provider": "gemini",
+     "group": "Gemini Models",
+     "window": "weekly",
+     "before": 69.1,
+     "after": 71.9
+    },
+    {
+     "provider": "gemini",
+     "group": "Gemini Models",
+     "window": "five_hour",
+     "before": 0.0,
+     "after": 17.6
+    }
+   ]
+  },
+  {
+   "id": 24,
+   "created_at": "2026-12-06T06:00:00Z",
+   "updated_at": "2026-12-06T08:40:00Z",
+   "repo": "example/app",
+   "pr": 738,
+   "issue": 715,
+   "kind": "code",
+   "round": null,
+   "provider": "codex",
+   "model": "gpt-6.2-astra",
+   "effort": "high",
+   "tokens": 655000,
+   "started_at": "2026-12-06T06:00:00Z",
+   "ended_at": "2026-12-06T08:40:00Z",
+   "usd_estimate": 5.24,
+   "verdict": null,
+   "blockers": null,
+   "note": "engine refactor",
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 84.9,
+     "after": 95.8
+    }
+   ]
+  },
+  {
+   "id": 23,
+   "created_at": "2026-12-05T07:00:00Z",
+   "updated_at": "2026-12-05T07:12:00Z",
+   "repo": "example/app",
+   "pr": 731,
+   "issue": 702,
+   "kind": "review",
+   "round": 2,
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "tokens": 64000,
+   "started_at": "2026-12-05T07:00:00Z",
+   "ended_at": "2026-12-05T07:12:00Z",
+   "usd_estimate": 0.96,
+   "verdict": "approve",
+   "blockers": 0,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "five_hour",
+     "before": 32.1,
+     "after": 37.4
+    },
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "seven_day",
+     "before": 46.9,
+     "after": 47.6
+    }
+   ]
+  },
+  {
+   "id": 22,
+   "created_at": "2026-12-05T05:00:00Z",
+   "updated_at": "2026-12-05T05:40:00Z",
+   "repo": "example/app",
+   "pr": 731,
+   "issue": 702,
+   "kind": "fix",
+   "round": 1,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "xhigh",
+   "tokens": 121000,
+   "started_at": "2026-12-05T05:00:00Z",
+   "ended_at": "2026-12-05T05:40:00Z",
+   "usd_estimate": 0.42,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 52.9,
+     "after": 54.9
+    }
+   ]
+  },
+  {
+   "id": 21,
+   "created_at": "2026-12-05T03:00:00Z",
+   "updated_at": "2026-12-05T03:22:00Z",
+   "repo": "example/app",
+   "pr": 731,
+   "issue": 702,
+   "kind": "review",
+   "round": 1,
+   "provider": "claude",
+   "model": "opus",
+   "effort": "high",
+   "tokens": 118000,
+   "started_at": "2026-12-05T03:00:00Z",
+   "ended_at": "2026-12-05T03:22:00Z",
+   "usd_estimate": 1.77,
+   "verdict": "request_changes",
+   "blockers": 2,
+   "note": "rounding in credit cap; missing golden case",
+   "quota_delta": [
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "five_hour",
+     "before": 34.8,
+     "after": 44.6
+    },
+    {
+     "provider": "claude",
+     "group": null,
+     "window": "seven_day",
+     "before": 55.5,
+     "after": 56.8
+    }
+   ]
+  },
+  {
+   "id": 20,
+   "created_at": "2026-12-05T00:00:00Z",
+   "updated_at": "2026-12-05T01:35:00Z",
+   "repo": "example/app",
+   "pr": 731,
+   "issue": 702,
+   "kind": "code",
+   "round": null,
+   "provider": "codex",
+   "model": "gpt-6.2-sol",
+   "effort": "xhigh",
+   "tokens": 412000,
+   "started_at": "2026-12-05T00:00:00Z",
+   "ended_at": "2026-12-05T01:35:00Z",
+   "usd_estimate": 1.44,
+   "verdict": null,
+   "blockers": null,
+   "note": null,
+   "quota_delta": [
+    {
+     "provider": "codex",
+     "group": "codex",
+     "window": "weekly",
+     "before": 61.2,
+     "after": 68.1
+    }
+   ]
+  }
+ ]
+}
