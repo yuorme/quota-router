@@ -481,25 +481,44 @@ def claude_plan(report):
     return plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": merged}, {}, [], {}, NOW)
 
 
-def test_a_later_partial_event_does_not_drop_a_window_from_the_stream(tmp_path):  # #9 r1 B4
-    # The first event reports an extra window at 100% with a future reset, and its own five_hour reading; a later
-    # event lists only the required windows. The merged reading keeps the extra window, takes five_hour from the
-    # later event (the later observation wins), and plan() vetoes instead of running.
-    first = live_event()
-    first["rate_limit_info"]["unifiedWindows"]["five_hour"] = {"utilization": 0.5, "resetsAt": at(1)}
-    first["rate_limit_info"]["unifiedWindows"]["secret_extra"] = {"utilization": 1.0, "resetsAt": at(48)}
-    run = FakeRunner(RunResult(0, live_stream(first, live_event()), b""))
-    report = probe(tmp_path, run)
-    got = {w.name: w for w in report.windows}
-    assert set(got) == {"five_hour", "seven_day", "secret_extra"}
-    assert got["secret_extra"].used_percent == 100
-    assert got["five_hour"].used_percent == 89  # the later event's reading, not the earlier 50%
-    assert got["five_hour"].resets_at == datetime(2026, 12, 10, 22, 50, tzinfo=UTC)
-    cached = json.loads((tmp_path / "state" / "claude-probe.json").read_text())
-    assert "secret_extra" in json.dumps(cached)  # the cache keeps the merged reading
-    p = claude_plan(report)
-    assert p.decision is not Decision.RUN
-    assert p.decision is Decision.VETO and "at 100%: further use draws on credits" in p.reasons[0]
+def test_last_event_decides_and_a_stream_overage_veto_survives(tmp_path, monkeypatch):  # #9 r3, as on main
+    # At T a probe's first event has the healthy required windows, an extra window at 100% whose reset passed
+    # 120 s ago and isUsingOverage false; its last event has only the required windows and isUsingOverage true.
+    # The last event decides the windows, so the overage flag stays live until those windows reset. At T+901 s
+    # (cache older than max_age) a fresh status line file covers both required windows: the provider keeps the
+    # flag, the planner vetoes, and a forced refresh doesn't run a probe.
+    required = {
+        "five_hour": {"utilization": 0.1, "resetsAt": at(2)},
+        "seven_day": {"utilization": 0.2, "resetsAt": at(48)},
+    }
+    first = live_event({**required, "secret_extra": {"utilization": 1.0, "resetsAt": at(-120 / 3600)}})
+    first["rate_limit_info"]["isUsingOverage"] = False
+    last = live_event(required)
+    last["rate_limit_info"]["isUsingOverage"] = True
+    run = FakeRunner(RunResult(0, live_stream(first, last), b""))
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path, claude_probe=True, max_age_seconds=900)
+    at_t = read_claude(cfg, NOW)  # no status line file yet, so the probe runs
+    assert len(run.calls) == 1 and at_t.status is Status.OK
+    assert {w.name for w in at_t.windows} == {"five_hour", "seven_day"}
+    assert at_t.details["is_using_overage"] is True
+
+    later = NOW + timedelta(seconds=901)
+    src = int(later.timestamp()) - 5
+    fresh = {
+        "five_hour": {"used_percentage": 10, "resets_at": at(2), "source_at": src},
+        "seven_day": {"used_percentage": 20, "resets_at": at(48), "source_at": src},
+    }
+    (tmp_path / "rl.json").write_text(json.dumps(fresh))
+    r = read_claude(cfg, later)
+    assert r.status is Status.OK and r.details["is_using_overage"] is True
+    p = plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": r}, {}, [], {}, later)
+    assert p.decision is Decision.VETO
+    assert p.reasons == ("claude/opus: vendor reports usage is drawing on overage credits",)
+    force_cfg = make_cfg(tmp_path, claude_probe=True, max_age_seconds=900, claude_probe_force=True)
+    forced = read_claude(force_cfg, later)
+    assert len(run.calls) == 1  # the overage veto keeps the forced refresh from probing
+    assert forced.details["is_using_overage"] is True
 
 
 HEALTHY = {
