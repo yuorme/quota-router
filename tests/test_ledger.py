@@ -160,3 +160,30 @@ def test_rollup(conn):
     }
     p9 = prs[1]
     assert p9["tokens"] is None and p9["usd_estimate"] is None and p9["usd_per_blocker"] is None
+
+
+def test_unpriced_model_clears_a_computed_estimate_only(conn):
+    computed = ledger.add(conn, entry(), prices=PRICES, now=T0, actor="cli")
+    given = ledger.add(conn, entry(usd_estimate=7.5), prices=PRICES, now=T0, actor="cli")
+    assert computed["usd_estimate"] == 2.0 and "usd_explicit" not in computed
+    # A computed estimate follows the model: cleared for an unpriced model, recomputed for a priced one.
+    assert (
+        ledger.edit(conn, computed["id"], {"model": "mystery"}, prices=PRICES, now=T0, actor="web")["usd_estimate"]
+        is None
+    )
+    assert (
+        ledger.edit(conn, computed["id"], {"model": "opus"}, prices=PRICES, now=T0, actor="web")["usd_estimate"]
+        == 10.0
+    )
+    # A given estimate is kept through model and token changes.
+    kept = ledger.edit(conn, given["id"], {"model": "mystery", "tokens": 1}, prices=PRICES, now=T0, actor="web")
+    assert kept["usd_estimate"] == 7.5
+    # Clearing it goes back to the computed price (none for an unpriced model; then recomputed once priced).
+    assert (
+        ledger.edit(conn, given["id"], {"usd_estimate": None}, prices=PRICES, now=T0, actor="web")["usd_estimate"]
+        is None
+    )
+    back = ledger.edit(
+        conn, given["id"], {"model": "gpt-6.2-sol", "tokens": 1_000_000}, prices=PRICES, now=T0, actor="web"
+    )
+    assert back["usd_estimate"] == 4.0

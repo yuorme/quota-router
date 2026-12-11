@@ -25,6 +25,7 @@ from pathlib import Path
 from ._lock import locked
 from .config import default_state_dir
 from .model import Credits, ProviderReport, Status, Window, report_to_dict, unknown
+from .sensors._validate import loads
 
 DB_FILE = "quota.db"
 BUSY_TIMEOUT_MS = 30_000
@@ -86,6 +87,10 @@ MIGRATIONS: tuple[str, ...] = (
         old_json TEXT,
         new_json TEXT
     );
+    """,
+    # 2: whether a ledger entry's usd_estimate was given (kept) or computed from [prices] (recomputed on edit).
+    """
+    ALTER TABLE ledger ADD COLUMN usd_explicit INTEGER NOT NULL DEFAULT 0;
     """,
 )
 SCHEMA_VERSION = len(MIGRATIONS)
@@ -272,18 +277,19 @@ class Recorded:
 def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict[str, Recorded]:
     """Each provider's most recently recorded report, as recorded (callers re-finalize it against now).
     An unreadable row becomes an `unknown` report rather than an error."""
+    # One statement, so one SQLite snapshot: a `record` batch committed meanwhile can't be half-seen.
+    rows = conn.execute(
+        "SELECT provider, report_json, recorded_at FROM (SELECT provider, report_json, recorded_at, ROW_NUMBER()"
+        " OVER (PARTITION BY provider ORDER BY recorded_at DESC, id DESC) AS rn FROM snapshots) WHERE rn = 1"
+    ).fetchall()
     out = {}
-    for provider in providers:
-        row = conn.execute(
-            "SELECT report_json, recorded_at FROM snapshots WHERE provider = ? ORDER BY recorded_at DESC, id DESC"
-            " LIMIT 1",
-            (provider,),
-        ).fetchone()
-        if row is None:
+    for row in rows:
+        provider = row["provider"]
+        if provider not in providers:
             continue
         try:
-            report = report_from_dict(json.loads(row["report_json"]))
-        except (ValueError, KeyError, TypeError):
+            report = report_from_dict(loads(row["report_json"]))
+        except (ValueError, KeyError, TypeError, AttributeError):
             report = unknown(provider, "store", "recorded snapshot is unreadable")
         out[provider] = Recorded(report, parse_db_time(row["recorded_at"]))
     return out
@@ -331,7 +337,7 @@ def credit_points(conn: sqlite3.Connection, since: datetime, until: datetime) ->
     out = []
     for r in rows:
         try:
-            balance = json.loads(r["credits_json"]).get("balance")
+            balance = loads(r["credits_json"]).get("balance")
         except (ValueError, AttributeError):
             continue
         if isinstance(balance, str):

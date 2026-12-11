@@ -125,6 +125,7 @@ def _row_dict(row: sqlite3.Row) -> dict:
         if out[key] is not None:
             out[key] = iso(parse_db_time(out[key]).replace(microsecond=0))
     out.pop("deleted")
+    out.pop("usd_explicit", None)
     return out
 
 
@@ -138,7 +139,8 @@ def _get(conn: sqlite3.Connection, entry_id: int, *, include_deleted: bool = Fal
 def add(conn: sqlite3.Connection, fields: dict, *, prices: dict[str, Price], now: datetime, actor: str) -> dict:
     row = validate(fields, partial=False)
     _check_times(row)
-    if row.get("usd_estimate") is None:
+    row["usd_explicit"] = int(row.get("usd_estimate") is not None)
+    if not row["usd_explicit"]:
         row["usd_estimate"] = price_usd(row.get("tokens"), row["model"], prices)
     row["created_at"] = row["updated_at"] = db_time(now)
     cols = list(row)
@@ -157,8 +159,9 @@ def add(conn: sqlite3.Connection, fields: dict, *, prices: dict[str, Price], now
 def edit(
     conn: sqlite3.Connection, entry_id: int, fields: dict, *, prices: dict[str, Price], now: datetime, actor: str
 ) -> dict:
-    """Partial update. Changing tokens or model without giving usd_estimate re-prices the entry when the model
-    has a price."""
+    """Partial update. A given usd_estimate is kept until changed; a computed one (from [prices]) is recomputed
+    when tokens or model change, and cleared when the model has no price. Setting usd_estimate to null goes back
+    to the computed price."""
     patch = validate(fields, partial=True)
     if not patch:
         raise LedgerError("nothing to change")
@@ -167,10 +170,12 @@ def edit(
         current = dict(_get(conn, entry_id))
         merged = {**current, **patch}
         _check_times(merged)
-        if "usd_estimate" not in patch and ("tokens" in patch or "model" in patch):
-            priced = price_usd(merged["tokens"], merged["model"], prices)
-            if priced is not None:
-                patch["usd_estimate"] = priced
+        if "usd_estimate" in patch:
+            patch["usd_explicit"] = int(patch["usd_estimate"] is not None)
+            if patch["usd_estimate"] is None:
+                patch["usd_estimate"] = price_usd(merged["tokens"], merged["model"], prices)
+        elif not current["usd_explicit"] and ("tokens" in patch or "model" in patch):
+            patch["usd_estimate"] = price_usd(merged["tokens"], merged["model"], prices)
         patch["updated_at"] = db_time(now)
         conn.execute(
             f"UPDATE ledger SET {', '.join(f'{k} = ?' for k in patch)} WHERE id = ?", [*patch.values(), entry_id]

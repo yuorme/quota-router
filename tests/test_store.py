@@ -20,7 +20,7 @@ def report(now, used=10.0, provider="codex", credits=None, status=Status.OK):
 def test_creates_private_file_and_directory(tmp_path):
     path = tmp_path / "new" / "quota.db"
     with store.opened(path) as conn:
-        assert store.schema_version(conn) == store.SCHEMA_VERSION == 1
+        assert store.schema_version(conn) == store.SCHEMA_VERSION == 2
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
@@ -106,3 +106,48 @@ def test_nearest_windows_respects_gap(tmp_path):
         after = store.nearest_windows(conn, "codex", T0 + timedelta(minutes=5), before=False, max_gap_seconds=1800)
     assert before[0]["used_percent"] == 10
     assert after is None
+
+
+def test_migrates_a_version_1_database(tmp_path):
+    path = tmp_path / "q.db"
+    raw = sqlite3.connect(path)
+    for statement in store.MIGRATIONS[0].split(";"):
+        if statement.strip():
+            raw.execute(statement)
+    raw.execute(
+        "INSERT INTO ledger (created_at, updated_at, repo, kind, provider, model)"
+        " VALUES ('t', 't', 'r', 'code', 'codex', 'm')"
+    )
+    raw.execute("PRAGMA user_version = 1")
+    raw.commit()
+    raw.close()
+    with store.opened(path) as conn:
+        assert store.schema_version(conn) == 2
+        assert conn.execute("SELECT usd_explicit FROM ledger").fetchone()[0] == 0
+
+
+def test_latest_reports_is_one_statement(tmp_path):
+    """One SELECT is one SQLite snapshot: a batch committed between per-provider reads can't be half-seen."""
+    with store.opened(tmp_path / "q.db") as conn:
+        store.record(conn, [report(T0, 20), report(T0, 20, provider="gemini")], T0)
+        later = T0 + timedelta(minutes=10)
+        store.record(conn, [report(later, 100), report(later, 100, provider="gemini")], later)
+        statements = []
+        conn.set_trace_callback(statements.append)
+        latest = store.latest_reports(conn, ("claude", "codex", "gemini"))
+        conn.set_trace_callback(None)
+    assert len([s for s in statements if s.lstrip().upper().startswith("SELECT")]) == 1
+    assert {p: r.report.windows[0].used_percent for p, r in latest.items()} == {"codex": 100, "gemini": 100}
+
+
+def test_stored_json_uses_the_strict_decoder(tmp_path):
+    with store.opened(tmp_path / "q.db") as conn:
+        store.record(conn, [report(T0, credits=Credits(True, False, "5"))], T0)
+        assert store.latest_reports(conn, ("codex",))["codex"].report.status is Status.OK
+        assert store.credit_points(conn, T0, T0) == [("codex", T0, "5")]
+        conn.execute(
+            "UPDATE snapshots SET report_json = substr(report_json, 1, length(report_json) - 1)"
+            ' || \', "provider": "codex"}\', credits_json = \'{"balance": "5", "balance": "6"}\''
+        )
+        assert store.latest_reports(conn, ("codex",))["codex"].report.status is Status.UNKNOWN
+        assert store.credit_points(conn, T0, T0) == []
