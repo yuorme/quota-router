@@ -126,6 +126,48 @@ def test_select_requires_both_windows():  # B4
     assert [w.name for w in r.windows] == ["five_hour"]
 
 
+def windows_file(source: str, observed_ago: float, **extra: dict):
+    """A status line file with fresh-looking five_hour and seven_day windows read `observed_ago` seconds ago."""
+    now = int(FRESH_NOW.timestamp())
+    at = now - observed_ago
+    data = {
+        "five_hour": {"used_percentage": 10, "resets_at": now + 3600, "source_at": at},
+        "seven_day": {"used_percentage": 20, "resets_at": now + 86400, "source_at": at},
+    }
+    data.update({name: {**w, "source_at": at} for name, w in extra.items()})
+    raw = json.dumps(data).encode()
+    return claude.parse_rate_limits_file(raw, source=source, now=FRESH_NOW, max_age_seconds=MAX_AGE)
+
+
+def test_extra_window_at_100_that_just_reset_does_not_merge_into_ok():
+    # Fresh five_hour and seven_day, plus an extra limit at 100% whose reset passed one second ago: the file
+    # predates that reset, so the reading is stale, both parsed alone and after select() merges it.
+    now = int(FRESH_NOW.timestamp())
+    parsed = windows_file("file:test", 10, secret_extra={"used_percentage": 100, "resets_at": now - 1})
+    assert parsed.status is Status.STALE
+    r = claude.select([parsed], FRESH_NOW, MAX_AGE)
+    assert r.status is Status.STALE, r
+    assert r.reason.startswith("1 extra window(s) reset after the last reading, with no fresh reading since")
+    assert "secret_extra" not in r.reason  # a vendor-chosen key never reaches the reason
+    assert [w.name for w in r.windows] == ["five_hour", "seven_day"]
+
+
+def test_extra_window_that_reset_is_covered_by_a_fresh_reading_of_it():
+    now = int(FRESH_NOW.timestamp())
+    lapsed = windows_file("file:test", 10, secret_extra={"used_percentage": 100, "resets_at": now - 1})
+    renewed = windows_file("probe:test", 5, secret_extra={"used_percentage": 0, "resets_at": now + 600})
+    r = claude.select([lapsed, renewed], FRESH_NOW, MAX_AGE)
+    assert r.status is Status.OK, r.reason
+    assert {w.name: w.used_percent for w in r.windows}["secret_extra"] == 0
+
+
+def test_old_file_with_a_lapsed_extra_window_does_not_block_a_fresh_source():
+    # A status line file that is no longer written keeps its windows; a fresh probe still makes the reading ok.
+    now = int(FRESH_NOW.timestamp())
+    old = windows_file("file:test", MAX_AGE + 60, secret_extra={"used_percentage": 100, "resets_at": now - 1})
+    assert claude.select([old, windows_file("probe:test", 5)], FRESH_NOW, MAX_AGE).status is Status.OK
+
+
 @pytest.mark.skipif(shutil.which("jq") is None, reason="the snippet needs jq")
 def test_snippet_partial_update_keeps_the_other_windows_time(tmp_path):  # B3, end to end
     now = int(time.time())
