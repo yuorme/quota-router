@@ -14,7 +14,7 @@
    "at": "2026-12-10T16:48:00Z",
    "actor": "web",
    "action": "free_resets.add",
-   "target": "gemini",
+   "target": "free_resets/gemini",
    "old_json": null,
    "new_json": "{\"provider\": \"gemini\", \"expires_at\": \"2026-12-12T08:00:00Z\", \"note\": \"weekly bonus\"}"
   },
@@ -59,7 +59,7 @@
    "at": "2026-12-08T19:00:00Z",
    "actor": "cli",
    "action": "free_resets.use",
-   "target": "claude",
+   "target": "free_resets/claude",
    "old_json": "{\"provider\": \"claude\", \"expires_at\": \"2026-12-08T00:00:00Z\"}",
    "new_json": null
   }

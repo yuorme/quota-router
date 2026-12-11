@@ -458,6 +458,8 @@ def test_resets_and_free_resets(env, client):
     _, _, audit = client.get("/api/audit")
     assert [a["action"] for a in audit["entries"]] == ["free_resets.use", "free_resets.add"]
     assert audit["entries"][0]["actor"] == "web"
+    # One target form for CLI and web: the provider, not the entry's id (test_cli_free_resets_are_audited).
+    assert [a["target"] for a in audit["entries"]] == ["free_resets/claude", "free_resets/claude"]
 
 
 # --- settings and audit --------------------------------------------------------------------------------
