@@ -59,16 +59,21 @@ class Client:
         self.app = app
         self.host = f"127.0.0.1:{self.port}"
 
-    def request(self, method, path, body=None, *, token=TOKEN, host=None, headers=None, raw=None, ctype=None):
+    def request(
+        self, method, path, body=None, *, token=TOKEN, host=None, headers=None, raw=None, ctype=None, bare=False
+    ):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
         if host is not False:
             conn.putheader("Host", self.host if host is None else host)
         data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        if data is None and method in ("POST", "PATCH", "DELETE") and not bare:
+            data = b"{}"  # the page sends {} when there is nothing to say
         if token is not None and method != "GET":
             conn.putheader("X-QR-Token", token)
         if data is not None:
-            conn.putheader("Content-Type", ctype or "application/json")
+            if ctype != "":  # "" sends no Content-Type at all
+                conn.putheader("Content-Type", "application/json" if ctype is None else ctype)
             conn.putheader("Content-Length", str(len(data)))
         for k, v in (headers or {}).items():
             conn.putheader(k, v)
@@ -235,7 +240,9 @@ def test_invalid_json_is_400(client):
 
 @pytest.mark.parametrize("method", ["PUT", "OPTIONS"])
 def test_other_methods_are_405(client, method):
-    assert client.request(method, "/api/status")[0] == 405
+    status, resp, _ = client.request(method, "/api/status")
+    assert status == 405
+    assert_security_headers(resp)
 
 
 def test_unknown_api_path_and_wrong_method(client):
@@ -589,3 +596,115 @@ def test_successful_changes_have_no_audit_error(client):
         "free_resets.add",
         "settings.set",
     ]
+
+
+# Literal expectations, independent of the server's CSP constant.
+CSP_DIRECTIVES = (
+    "default-src 'self'",
+    "style-src 'self'",
+    "script-src 'self'",
+    "img-src 'self' data:",
+    "frame-ancestors 'none'",
+)
+
+
+def assert_security_headers(resp):
+    csp = resp.getheader("Content-Security-Policy") or ""
+    directives = {d.strip() for d in csp.split(";")}
+    assert set(CSP_DIRECTIVES) <= directives, csp
+    assert "unsafe-inline" not in csp and "unsafe-eval" not in csp and "*" not in csp
+    assert resp.getheader("X-Content-Type-Options") == "nosniff"
+    assert resp.getheader("Cache-Control") == "no-store"
+    assert resp.getheader("X-Frame-Options") == "DENY"
+    assert resp.getheader("Access-Control-Allow-Origin") is None
+
+
+def test_csp_directives_on_success_and_error(client):
+    for path, code in (("/", 200), ("/api/status", 200), ("/api/nope", 404)):
+        status, resp, _ = client.get(path)
+        assert status == code
+        assert_security_headers(resp)
+    status, resp, _ = client.get("/api/status", host="evil.example")
+    assert status == 421
+    assert_security_headers(resp)
+
+
+def raw_request(client, data: bytes):
+    """Send bytes as-is and parse the reply with http.client (for http.server's own error paths)."""
+    import socket
+
+    sock = socket.create_connection(("127.0.0.1", client.port), timeout=10)
+    sock.sendall(data)
+    sock.shutdown(socket.SHUT_WR)  # nothing more is coming, so a short body ends here
+    resp = http.client.HTTPResponse(sock)
+    resp.begin()
+    body = resp.read()
+    sock.close()
+    return resp, body
+
+
+@pytest.mark.parametrize(
+    ("data", "code"),
+    [
+        (b"BREW /api/status HTTP/1.1\r\nHost: {host}\r\n\r\n", 501),  # unknown method
+        (b"GET /api/status HTTP/1.1 extra\r\nHost: {host}\r\n\r\n", 400),  # bad request line
+        (b"GET /api/status HTTP/x\r\nHost: {host}\r\n\r\n", 400),  # bad version
+        (b"GET /api/nope\r\nHost: {host}\r\n\r\n", 404),  # HTTP/0.9 request line
+        (b"GET /" + b"a" * 70000 + b" HTTP/1.1\r\nHost: {host}\r\n\r\n", 414),  # request line too long
+        (b"GET / HTTP/1.1\r\nHost: {host}\r\nX: " + b"a" * 70000 + b"\r\n\r\n", 431),  # header too long
+    ],
+)
+def test_inherited_error_paths_carry_security_headers(client, data, code):
+    resp, body = raw_request(client, data.replace(b"{host}", client.host.encode()))
+    assert resp.status == code
+    assert resp.getheader("Content-Type") == "application/json" and "error" in json.loads(body)
+    assert_security_headers(resp)
+
+
+def test_absolute_form_target_is_400(client):
+    for target in (f"http://{client.host}/api/status", "http://evil.example/api/status", "*"):
+        status, resp, body = client.get(target)
+        assert status == 400 and "origin-form" in body["error"], target
+        assert_security_headers(resp)
+    assert client.get("/api/status")[0] == 200
+    # http.server reduces a leading "//" to "/": the target is a local path, never another authority.
+    assert client.get("//evil.example/api/status")[0] == 404
+    assert client.get("//api/status")[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "code"),
+    [
+        ({"bare": True}, 411),  # no body, no Content-Length
+        ({"raw": b"", "ctype": "application/json"}, 400),  # empty body
+        ({"raw": b"  \n ", "ctype": "application/json"}, 400),  # whitespace body
+        ({"raw": b"[]"}, 400),  # not an object
+        ({"raw": b"null"}, 400),
+        ({"raw": b"{}", "ctype": "text/plain"}, 415),
+        ({"raw": b"", "ctype": ""}, 415),  # zero-length body without Content-Type
+    ],
+)
+def test_mutation_needs_a_json_object_body(client, kwargs, code):
+    entry = {"repo": "o/r", "kind": "code", "provider": "codex", "model": "gpt-6.2-sol"}
+    status, _, e = client.request("POST", "/api/ledger", entry)
+    assert status == 201
+    status, _, _ = client.request("DELETE", f"/api/ledger/{e['id']}", **kwargs)
+    assert status == code
+    assert client.get(f"/api/ledger/{e['id']}")[0] == 200  # the refused delete did not happen
+    status, _, _ = client.request("POST", "/api/refresh", **kwargs)
+    assert status == code
+    assert all(p["recorded_at"] is None for p in client.get("/api/status")[2]["providers"])  # nor the refresh
+
+
+def test_short_body_is_refused(client):
+    resp, body = raw_request(
+        client,
+        b"POST /api/refresh HTTP/1.1\r\nHost: " + client.host.encode() + b"\r\nX-QR-Token: " + TOKEN.encode()
+        + b"\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{}",
+    )  # fmt: skip
+    assert resp.status == 400 and "shorter" in json.loads(body)["error"]
+
+
+def test_json_object_bodies_are_accepted(client):
+    assert client.request("POST", "/api/refresh", {})[0] == 200
+    assert client.request("POST", "/api/refresh", raw=b" {} ", ctype="application/json; charset=utf-8")[0] == 200

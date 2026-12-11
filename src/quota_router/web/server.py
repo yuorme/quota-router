@@ -24,6 +24,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -554,15 +555,34 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- responses -------------------------------------------------------------------------------------
 
-    def send(self, status: int, data: bytes, ctype: str) -> None:
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
+    def end_headers(self) -> None:
+        """Every response, including http.server's own error replies (400, 414, 431, 501, ...), carries the
+        security headers: they are added here, on the one path all responses take."""
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """http.server's error replies (malformed request lines, oversized headers, unknown methods) as JSON."""
+        try:
+            phrase = HTTPStatus(code).phrase
+        except ValueError:
+            phrase = "error"
+        self.log_error("code %d, message %s", code, message)
+        self.error(code, phrase)
+
+    def send(self, status: int, data: bytes, ctype: str) -> None:
+        if self.request_version == "HTTP/0.9":
+            # http.server answers HTTP/0.9 requests, and request lines whose version it could not parse, with a
+            # bare body: no status line and no headers. Reply with a full HTTP/1.0 response instead.
+            self.request_version = "HTTP/1.0"
+            self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(data)
@@ -583,8 +603,8 @@ class Handler(BaseHTTPRequestHandler):
         host = hosts[0].strip().lower()
         return host if host in self.app.allowed_hosts else None
 
-    def mutation_checks(self, host: str) -> object:
-        """Token, Origin, Content-Type and size; returns the parsed body ({} when empty)."""
+    def mutation_checks(self, host: str) -> dict:
+        """Token, Origin, Content-Type and size; returns the body, which must be a complete JSON object."""
         tokens = self.headers.get_all("X-QR-Token") or []
         if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), self.app.token.encode()):
             raise ApiError(403, "missing or wrong X-QR-Token")
@@ -593,30 +613,39 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(403, "cross-origin request refused")
         if self.headers.get("Transfer-Encoding"):
             raise ApiError(411, "send a Content-Length, not a chunked body")
-        raw_length = self.headers.get("Content-Length", "0").strip()
-        if not raw_length.isdigit():
+        lengths = self.headers.get_all("Content-Length") or []
+        if not lengths:
+            raise ApiError(411, "send a Content-Length")
+        if len(lengths) != 1 or not lengths[0].strip().isdigit():
             raise ApiError(400, "bad Content-Length")
-        length = int(raw_length)
+        length = int(lengths[0].strip())
         if length > MAX_BODY:
             raise ApiError(413, f"body is larger than {MAX_BODY} bytes")
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        if length == 0 and not ctype:
-            return {}
         if ctype != "application/json":
             raise ApiError(415, "send Content-Type: application/json")
         raw = self.rfile.read(length) if length else b""
+        if len(raw) != length:
+            raise ApiError(400, "body is shorter than its Content-Length")
         if not raw.strip():
-            return {}
+            raise ApiError(400, "send a JSON object body ({} when there is nothing to say)")
         try:
-            return loads(raw)
+            body = loads(raw)
         except ParseError as e:
             raise ApiError(400, "body is not valid JSON") from e
+        if not isinstance(body, dict):
+            raise ApiError(400, "body must be a JSON object")
+        return body
 
     def handle_request(self, method: str) -> None:
         try:
             host = self.host()
             if host is None:
                 raise ApiError(421, "Host not allowed")
+            # Absolute-form targets (http://host/path) would carry a second authority beside Host; http.server
+            # already turns a leading "//" into "/", so a target that is not a path is refused here.
+            if not self.path.startswith("/"):
+                raise ApiError(400, "request target must be a path (origin-form)")
             parts = urlsplit(self.path)
             path = parts.path
             if method not in ("GET", *MUTATIONS):
