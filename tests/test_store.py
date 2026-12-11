@@ -6,7 +6,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from quota_router import store
+from quota_router import ledger, store
+from quota_router.config import Price
 from quota_router.model import Credits, ProviderReport, Status, Window, report_to_dict, unknown
 
 T0 = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
@@ -114,16 +115,34 @@ def test_migrates_a_version_1_database(tmp_path):
     for statement in store.MIGRATIONS[0].split(";"):
         if statement.strip():
             raw.execute(statement)
-    raw.execute(
-        "INSERT INTO ledger (created_at, updated_at, repo, kind, provider, model)"
-        " VALUES ('t', 't', 'r', 'code', 'codex', 'm')"
-    )
+    at = store.db_time(T0)
+    for usd in (None, 0.0123):
+        raw.execute(
+            "INSERT INTO ledger (created_at, updated_at, repo, kind, provider, model, tokens, usd_estimate)"
+            " VALUES (?, ?, 'r', 'code', 'codex', 'gpt-6.2-sol', 1000, ?)",
+            (at, at, usd),
+        )
     raw.execute("PRAGMA user_version = 1")
     raw.commit()
     raw.close()
     with store.opened(path) as conn:
         assert store.schema_version(conn) == 2
-        assert conn.execute("SELECT usd_explicit FROM ledger").fetchone()[0] == 0
+        # Where the price came from is unknown for old rows, so an amount that exists is kept as given.
+        assert [tuple(r) for r in conn.execute("SELECT usd_estimate, usd_explicit FROM ledger ORDER BY id")] == [
+            (None, 0),
+            (0.0123, 1),
+        ]
+        unpriced, priced = (r[0] for r in conn.execute("SELECT id FROM ledger ORDER BY id"))
+        prices = {"gpt-6.2-sol": Price(4.0)}
+        kept = ledger.edit(conn, priced, {"model": "mystery"}, prices=prices, now=T0, actor="cli")
+        assert kept["usd_estimate"] == 0.0123
+        kept = ledger.edit(
+            conn, priced, {"model": "gpt-6.2-sol", "tokens": 2000}, prices=prices, now=T0, actor="cli"
+        )
+        assert kept["usd_estimate"] == 0.0123
+        # A row without an amount is still priced from [prices].
+        computed = ledger.edit(conn, unpriced, {"tokens": 1_000_000}, prices=prices, now=T0, actor="cli")
+        assert computed["usd_estimate"] == 4.0
 
 
 def test_latest_reports_is_one_statement(tmp_path):

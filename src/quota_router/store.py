@@ -89,8 +89,10 @@ MIGRATIONS: tuple[str, ...] = (
     );
     """,
     # 2: whether a ledger entry's usd_estimate was given (kept) or computed from [prices] (recomputed on edit).
+    # Older rows don't say where their amount came from, so an existing amount is kept as given.
     """
     ALTER TABLE ledger ADD COLUMN usd_explicit INTEGER NOT NULL DEFAULT 0;
+    UPDATE ledger SET usd_explicit = 1 WHERE usd_estimate IS NOT NULL;
     """,
 )
 SCHEMA_VERSION = len(MIGRATIONS)
