@@ -7,6 +7,7 @@ import pytest
 
 from conftest import NOW
 from quota_router import agent, cli, store
+from quota_router.commands import Paths
 from quota_router.model import ProviderReport, Status, Window
 
 
@@ -146,3 +147,20 @@ def test_agent_cli_without_launchctl_writes_only_the_temp_dir(tmp_path, capsys):
     assert [a["installed"] for a in doc["agents"]] == [True, True] and doc["agents"][0]["loaded"] is None
     assert cli.main(["agent", "uninstall", "--dir", str(target), "--no-launchctl"]) == 0
     assert list(target.iterdir()) == []
+
+
+def test_cli_free_resets_are_audited(tmp_path, capsys):
+    paths = Paths(free_resets=tmp_path / "fr.toml", jobs=tmp_path / "state2" / "jobs.jsonl")
+    argv = ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-15T00:00:00Z", "--note", "promo"]
+    assert cli.main(argv, now=NOW, paths=paths) == 0
+    assert cli.main(["free-resets", "use", "--provider", "claude"], now=NOW, paths=paths) == 0
+    assert cli.main(["free-resets", "use", "--provider", "claude"], now=NOW, paths=paths) == 2  # none left
+    with store.opened(paths.db) as conn:
+        entries = store.list_audit(conn, 10)
+    assert [(e["actor"], e["action"]) for e in entries] == [("cli", "free_resets.use"), ("cli", "free_resets.add")]
+    assert json.loads(entries[1]["new_json"]) == {
+        "provider": "claude",
+        "expires_at": "2026-12-15T00:00:00Z",
+        "note": "promo",
+    }
+    assert entries[0]["new_json"] is None

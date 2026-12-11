@@ -162,12 +162,19 @@ def write_overrides(path: Path, values: dict[str, object]) -> None:
 
 
 def set_override(
-    path: Path, raw: dict, key: str, value: object, parse: Callable[[dict], object]
-) -> tuple[object | None, object | None]:
-    """Set (or, with value None, remove) one override under the file's lock. Returns (old, new) override values.
+    path: Path,
+    raw: dict,
+    key: str,
+    value: object,
+    parse: Callable[[dict], object],
+    then: Callable[[dict, dict], object] | None = None,
+) -> object:
+    """Set (or, with value None, remove) one override under the file's lock.
 
     The whole file is re-read and validated inside the lock, so concurrent edits never drop a key and an invalid
-    result is never written."""
+    result is never written. `then(old_values, new_values)` runs after the write, still under the lock, so what
+    it reports (the response, the audit row) is exactly this update; its result is returned. Without `then`,
+    returns (old, new) override values."""
     path = path.expanduser()
     keys = editable_keys(raw)
     if key not in keys:
@@ -176,6 +183,7 @@ def set_override(
         check_type(key, keys[key], value)
     with locked(path):
         values = read_overrides(path)
+        previous = dict(values)
         old = values.get(key)
         if value is None:
             values.pop(key, None)
@@ -183,6 +191,8 @@ def set_override(
             values[key] = value
         validate(raw, values, parse, str(path))
         write_overrides(path, values)
+        if then is not None:
+            return then(previous, dict(values))
     return old, value
 
 

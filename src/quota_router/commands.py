@@ -51,6 +51,22 @@ class Paths:
     def default(cls) -> Paths:
         return cls(free_resets=DEFAULT_FREE_RESETS_PATH.expanduser(), jobs=default_jobs_path())
 
+    @property
+    def db(self) -> Path:
+        """The history database (audit trail) lives beside the job log, in the state directory."""
+        return self.jobs.parent / "quota.db"
+
+
+def cli_audit(paths: Paths, now: datetime, action: str, target: str, old: object, new: object) -> None:
+    """Audit a CLI change already saved to its file. A failure is a warning: the file is the source of truth."""
+    from . import store  # the store is only needed for audited changes
+
+    try:
+        with store.opened(paths.db) as conn, store.transaction(conn):
+            store.add_audit(conn, at=now, actor="cli", action=action, target=target, old=old, new=new)
+    except Exception as e:
+        print(f"quota-router: warning: {action} saved, but its audit entry was not written: {e}", file=sys.stderr)
+
 
 def add_parsers(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser("plan", help="pick a candidate of a project role, or say when to wait")
@@ -284,12 +300,25 @@ def cmd_free_resets(args, now: datetime, paths: Paths) -> int:
         expires = parse_time(args.expires, "--expires")
         if expires <= now:
             raise UsageError(f"--expires {iso(expires)} is already past")
-        add_free_reset(paths.free_resets, FreeReset(args.provider, expires, args.note))
+        add_free_reset(
+            paths.free_resets,
+            FreeReset(args.provider, expires, args.note),
+            then=lambda e: cli_audit(paths, now, "free_resets.add", f"free_resets/{e.provider}", None, _fr(e)),
+        )
         print(f"added: {args.provider} free reset expiring {iso(expires)}")
         return 0
-    used = use_free_reset(paths.free_resets, args.provider, now)
+    used = use_free_reset(
+        paths.free_resets,
+        args.provider,
+        now,
+        then=lambda u: cli_audit(paths, now, "free_resets.use", f"free_resets/{u.provider}", _fr(u), None),
+    )
     print(f"used: {used.provider} free reset expiring {iso(used.expires_at)}")
     return 0
+
+
+def _fr(r: FreeReset) -> dict:
+    return {"provider": r.provider, "expires_at": iso(r.expires_at), "note": r.note}
 
 
 def status_extras(

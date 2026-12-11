@@ -3,6 +3,7 @@ import http.client
 import json
 import re
 import shutil
+import sqlite3
 import threading
 from datetime import timedelta
 from pathlib import Path
@@ -12,6 +13,7 @@ import pytest
 from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router import store
 from quota_router.commands import Paths
+from quota_router.free_resets import load_free_resets
 from quota_router.model import ProviderReport, Status, Window
 from quota_router.sensors import codex, gemini
 from quota_router.sensors._proc import RunResult
@@ -530,3 +532,60 @@ def test_packaged_page_and_demo_fixtures(env):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# --- review round 1 -----------------------------------------------------------------------------------
+
+
+def test_settings_audit_comes_from_the_locked_update(env, client, monkeypatch):
+    """Another tab's change that lands after this request read the config but before it took the lock is this
+    update's `old`, not the stale value read earlier."""
+    from quota_router.config import load_layers
+    from quota_router.overrides import set_override as real_set_override
+    from quota_router.web import server as web_server
+
+    def other_tab_first(path, raw, key, value, parse, then=None):
+        real_set_override(path, load_layers(env / "config.toml").raw, key, True, parse)  # tab 2, completed
+        return real_set_override(path, raw, key, value, parse, then=then)
+
+    monkeypatch.setattr(web_server, "set_override", other_tab_first)
+    status, _, s = client.request(
+        "PATCH", "/api/settings", {"key": "providers.codex.allow_credits", "value": False}
+    )
+    assert status == 200 and s["value"] is False and s["source"] == "override" and "audit_error" not in s
+    (entry,) = client.get("/api/audit")[2]["entries"]
+    assert json.loads(entry["old_json"]) == {"value": True, "source": "override"}  # tab 2's value
+    assert json.loads(entry["new_json"]) == {"value": False, "source": "override"}
+
+
+def test_audit_failure_keeps_the_saved_change(env, client):
+    def broken(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    client.app.audit = broken
+    status, _, s = client.request(
+        "PATCH", "/api/settings", {"key": "providers.codex.allow_credits", "value": True}
+    )
+    assert status == 200 and s["value"] is True and "audit entry was not written" in s["audit_error"]
+    assert json.loads((env / "overrides.json").read_text())["values"] == {"providers.codex.allow_credits": True}
+    body = {"provider": "claude", "expires_at": "2026-12-15T00:00:00Z"}
+    status, _, fr = client.request("POST", "/api/free-resets", body)
+    assert status == 200 and fr["audit_error"] and fr["provider"] == "claude"
+    assert len(load_free_resets(env / "free-resets.toml")) == 1  # saved once; nothing to retry
+    status, _, used = client.request("POST", "/api/free-resets/use", {"provider": "claude"})
+    assert status == 200 and used["audit_error"] and used["expires_at"] == "2026-12-15T00:00:00Z"
+    assert load_free_resets(env / "free-resets.toml") == []
+
+
+def test_successful_changes_have_no_audit_error(client):
+    _, _, s = client.request("PATCH", "/api/settings", {"key": "claude.probe", "value": True})
+    _, _, fr = client.request(
+        "POST", "/api/free-resets", {"provider": "codex", "expires_at": "2026-12-15T00:00:00Z"}
+    )
+    _, _, used = client.request("POST", "/api/free-resets/use", {"provider": "codex"})
+    assert "audit_error" not in s and "audit_error" not in fr and "audit_error" not in used
+    assert [e["action"] for e in client.get("/api/audit")[2]["entries"]] == [
+        "free_resets.use",
+        "free_resets.add",
+        "settings.set",
+    ]

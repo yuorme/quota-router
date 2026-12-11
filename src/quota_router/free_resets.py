@@ -13,6 +13,7 @@ note = "promo reset"
 from __future__ import annotations
 
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -135,19 +136,26 @@ def save_free_resets(path: Path, resets: list[FreeReset]) -> None:
     write_private_file(path, dump_free_resets(resets).encode("utf-8"))
 
 
-def add_free_reset(path: Path, entry: FreeReset) -> None:
-    """Load, add and save under the inventory lock, so concurrent edits never drop an entry."""
+def add_free_reset(path: Path, entry: FreeReset, then: Callable[[FreeReset], object] | None = None) -> object:
+    """Load, add and save under the inventory lock, so concurrent edits never drop an entry. `then(entry)` runs
+    after the save, still under the lock (the audit row); its result is returned."""
     path = path.expanduser()
     with locked(path):
         save_free_resets(path, [*load_free_resets(path), entry])
+        return then(entry) if then is not None else None
 
 
-def use_free_reset(path: Path, provider: str, now: datetime) -> FreeReset:
-    """Remove the provider's soonest-expiring unexpired reset under the inventory lock; return it."""
+def use_free_reset(
+    path: Path, provider: str, now: datetime, then: Callable[[FreeReset], object] | None = None
+) -> FreeReset:
+    """Remove the provider's soonest-expiring unexpired reset under the inventory lock; return it. `then(used)`
+    runs after the save, still under the lock."""
     path = path.expanduser()
     with locked(path):
         used, remaining = take_soonest(load_free_resets(path), provider, now)
         save_free_resets(path, remaining)
+        if then is not None:
+            then(used)
     return used
 
 

@@ -40,7 +40,7 @@ from ..free_resets import (
     use_free_reset,
 )
 from ..model import SCHEMA_VERSION, ProviderReport, finalize, iso, report_to_dict, unknown
-from ..overrides import OverrideError, set_override, settings
+from ..overrides import OverrideError, set_override, settings, validate
 from ..planner import plan_to_dict
 from ..policy import PROVIDER_NAMES
 from ..project import load_project
@@ -265,25 +265,31 @@ class App:
             if expires <= now:
                 raise ApiError(400, f"expires_at {iso(expires)} is already past")
             entry = FreeReset(provider, expires, note or None)
-            add_free_reset(self.paths.free_resets, entry)
+
+            def then(saved: FreeReset) -> dict:
+                out = free_reset_dict(saved, now)
+                return self.with_audit(out, "free_resets.add", f"free_resets/{out['id']}", None, out)
+
+            return add_free_reset(self.paths.free_resets, entry, then=then)
         except FreeResetError as e:
             raise ApiError(400, str(e)) from e
-        out = free_reset_dict(entry, now)
-        self.audit("free_resets.add", f"free_resets/{out['id']}", None, out)
-        return out
 
     def post_free_reset_use(self, body: dict) -> dict:
         _only(body, {"provider"}, {"provider"})
         if body["provider"] not in PROVIDER_NAMES:
             raise ApiError(400, f"provider must be one of {', '.join(PROVIDER_NAMES)}")
         now = self.clock()
+        result: dict = {}
+
+        def then(used: FreeReset) -> None:
+            out = free_reset_dict(used, now)
+            result.update(self.with_audit(out, "free_resets.use", f"free_resets/{out['id']}", out, None))
+
         try:
-            used = use_free_reset(self.paths.free_resets, body["provider"], now)
+            use_free_reset(self.paths.free_resets, body["provider"], now, then=then)
         except FreeResetError as e:
             raise ApiError(400, str(e)) from e
-        out = free_reset_dict(used, now)
-        self.audit("free_resets.use", f"free_resets/{out['id']}", out, None)
-        return out
+        return result
 
     # --- settings and audit ----------------------------------------------------------------------------
 
@@ -300,23 +306,41 @@ class App:
         if not isinstance(key, str):
             raise ApiError(400, "key must be a string")
         layers = self.layers()
-        before = {s["key"]: s for s in settings(layers.raw, layers.overrides, layers.config)}
-        if key not in before:
+        raw, path = layers.raw, str(layers.overrides_path)
+        if key not in {s["key"] for s in settings(raw, layers.overrides, layers.config)}:
             raise ApiError(400, f"{key}: not an editable key")
+
+        def setting(values: dict) -> dict:
+            cfg = validate(raw, values, parse_config, path) if values else parse_config(raw)
+            return next(s for s in settings(raw, values, cfg) if s["key"] == key)
+
+        def then(old_values: dict, new_values: dict) -> dict:
+            # Runs under the overrides lock, after the write: old and new are this update's own.
+            before, after = setting(old_values), setting(new_values)
+            action = "settings.set" if body["value"] is not None else "settings.clear"
+            old = {"value": before["value"], "source": before["source"]}
+            new = {"value": after["value"], "source": after["source"]}
+            return self.with_audit(after, action, key, old, new)
+
         try:
-            set_override(layers.overrides_path, layers.raw, key, body["value"], parse_config)
+            return set_override(layers.overrides_path, raw, key, body["value"], parse_config, then=then)
         except OverrideError as e:
             raise ApiError(400, str(e)) from e
-        after_layers = self.layers()
-        after = {s["key"]: s for s in settings(after_layers.raw, after_layers.overrides, after_layers.config)}
-        old = {"value": before[key]["value"], "source": before[key]["source"]}
-        new = {"value": after[key]["value"], "source": after[key]["source"]}
-        self.audit("settings.set" if body["value"] is not None else "settings.clear", key, old, new)
-        return after[key]
 
     def audit(self, action: str, target: str | None, old: object, new: object) -> None:
         with self.db() as conn, store.transaction(conn):
             store.add_audit(conn, at=self.clock(), actor="web", action=action, target=target, old=old, new=new)
+
+    def with_audit(self, response: dict, action: str, target: str | None, old: object, new: object) -> dict:
+        """Write the audit row for a change already saved to its file. The file is the source of truth: if the
+        audit insert fails, the change stands and the response carries `audit_error` (also logged)."""
+        try:
+            self.audit(action, target, old, new)
+        except Exception as e:
+            message = f"change saved, but its audit entry was not written ({type(e).__name__})"
+            sys.stderr.write(f"quota-router web: {action} {target}: {message}: {e}\n")
+            return {**response, "audit_error": message}
+        return response
 
     def get_audit(self, query: dict) -> dict:
         limit = _limit(query, DEFAULT_LIMIT["audit"])
