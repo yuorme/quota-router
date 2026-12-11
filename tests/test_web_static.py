@@ -729,7 +729,15 @@ def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None
         const plans = byId("plans");
         out.before = plans.textContent;
 
-        // Hold the refresh's collection; the poll fires meanwhile and reads the old recorded "run".
+        // A poll starts before the click and is still in flight when Refresh is clicked.
+        const early = held();
+        reply = () => early.promise.then(() => plan("run", "codex"));
+        poll();
+        await flush();
+        reply = () => plan("run", "codex");
+
+        // Hold the refresh's collection; the early poll returns meanwhile, then another poll fires; both read
+        // the old recorded "run".
         const collecting = held();
         routes["POST /api/refresh"] = () => collecting.promise.then(() => {
           reply = () => plan("veto", null); // what the refresh recorded
@@ -739,6 +747,9 @@ def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None
         byId("refresh-btn").fire("click");
         await flush();
         out.collecting = plans.textContent;
+        early.release();
+        await flush();
+        out.afterEarlyPoll = plans.textContent;
         poll();
         await flush();
         out.afterPoll = plans.textContent;
@@ -752,6 +763,7 @@ def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None
     )
     assert out["before"] == "coderrunCodex · gpt-6.2-sol · high"
     assert out["collecting"] == "coderupdating…"
+    assert out["afterEarlyPoll"] == "coderupdating…"  # a read from before the click is discarded
     assert out["afterPoll"] == "coderupdating…"  # a read that started during collection can't clear it
     assert out["after"] == "coderveto" and out["toast"] == "Readings refreshed."
     assert out["readAfterPost"]  # a status read started after the POST completed

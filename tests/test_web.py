@@ -334,7 +334,15 @@ def test_refresh_keeps_sub_second_order_against_a_cli_record(env, client, monkey
     assert [w["used_percent"] for w in by_name(doc, "codex")["windows"]] == refreshed
     with store.opened(env / "state" / "quota-router" / "quota.db") as conn:
         stored = conn.execute("SELECT recorded_at FROM snapshots WHERE provider = 'codex' ORDER BY id").fetchall()
+        # The refresh's readings are observed at the clock's full-precision time, in both tables.
+        snap = conn.execute("SELECT observed_at FROM snapshots WHERE recorded_at LIKE '%.800000Z'").fetchall()
+        windows = conn.execute(
+            "SELECT w.observed_at FROM snapshot_windows w JOIN snapshots s ON s.id = w.snapshot_id"
+            " WHERE s.provider = 'codex' AND s.recorded_at LIKE '%.800000Z'"
+        ).fetchall()
     assert [r[0] for r in stored] == ["2026-12-10T19:03:24.100000Z", "2026-12-10T19:03:24.800000Z"]
+    assert snap and {r[0] for r in snap} == {"2026-12-10T19:03:24.800000Z"}
+    assert windows and {r[0] for r in windows} == {"2026-12-10T19:03:24.800000Z"}
     # Round only for display.
     assert doc["now"] == fresh["now"] == "2026-12-10T19:03:24Z"
     assert by_name(doc, "codex")["recorded_at"] == "2026-12-10T19:03:24Z"
@@ -504,8 +512,9 @@ def test_settings(env, client):
 
 def test_ledger_endpoints(client):
     body = {"repo": "o/r", "pr": 3, "kind": "code", "provider": "codex", "model": "gpt-6.2-sol", "tokens": 250000}
-    status, _, e = client.request("POST", "/api/ledger", body)
+    status, resp, e = client.request("POST", "/api/ledger", body)
     assert status == 201 and e["usd_estimate"] == 1.0 and e["quota_delta"] is None
+    assert_security_headers(resp)  # the created response carries them too (CSP, nosniff, no-store, DENY)
     review = {**body, "kind": "review", "tokens": 500000, "blockers": 1, "verdict": "request_changes"}
     client.request("POST", "/api/ledger", review)
     assert client.request("POST", "/api/ledger", {**body, "kind": "nap"})[0] == 400

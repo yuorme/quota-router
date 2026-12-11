@@ -116,6 +116,7 @@ async function refresh() {
   // Plans stay "updating" through the whole collection: polls that start meanwhile can't clear it.
   state.updating = true;
   drawNow();
+  ++statusSeq; // status reads still in flight from before the click are discarded when they return
   refreshing += 1;
   let ok = false;
   try {
