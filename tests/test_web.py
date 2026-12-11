@@ -7,7 +7,7 @@ import re
 import shutil
 import sqlite3
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -189,6 +189,28 @@ def test_wrong_host_is_refused(client, host):
     assert client.get("/", host=host)[0] == 421
 
 
+def test_wrong_host_refuses_an_otherwise_valid_mutation(client):
+    """Valid token and JSON body: only the Host is wrong, so this pins the Host check on mutations."""
+    status, _, body = client.request("POST", "/api/refresh", {}, host="evil.example")
+    assert status == 421 and body == {"error": "Host not allowed"}
+    assert all(p["recorded_at"] is None for p in client.get("/api/status")[2]["providers"])  # no refresh ran
+    assert client.request("POST", "/api/refresh", {})[0] == 200  # the same request with the right Host
+
+
+@pytest.mark.parametrize("method", ["PATCH", "DELETE"])
+def test_foreign_origin_is_refused_on_patch_and_delete(client, method):
+    entry = {"repo": "o/r", "kind": "code", "provider": "codex", "model": "gpt-6.2-sol", "note": "keep"}
+    e = client.request("POST", "/api/ledger", entry)[2]
+    body = {"note": "changed"} if method == "PATCH" else {}
+    status, _, refused = client.request(
+        method, f"/api/ledger/{e['id']}", body, headers={"Origin": "https://evil.example"}
+    )
+    assert status == 403 and "cross-origin" in refused["error"]
+    assert client.get(f"/api/ledger/{e['id']}")[2]["note"] == "keep"  # neither edited nor deleted
+    same = {"Origin": f"http://{client.host}"}
+    assert client.request(method, f"/api/ledger/{e['id']}", body, headers=same)[0] == 200
+
+
 @pytest.mark.parametrize("host", ["localhost:{port}", "127.0.0.1:{port}", TAILNET, TAILNET.upper()])
 def test_allowed_hosts(client, host):
     assert client.get("/api/status", host=host.format(port=client.port))[0] == 200
@@ -283,6 +305,43 @@ def test_refresh_records_and_status_reads_the_store(env, client):
     client.app.clock.now = NOW + timedelta(hours=1)
     _, _, doc = client.get("/api/status")
     assert {p["status"] for p in doc["providers"]} == {"stale"}
+
+
+def test_refresh_keeps_sub_second_order_against_a_cli_record(env, client, monkeypatch):
+    """A `record` batch at .100000Z, then a web refresh at .800000Z in the same second: the refresh is the newer
+    reading, so it's what /api/status shows next. The web clock keeps full precision; output rounds."""
+    from quota_router.web import server as web_server
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (NOW + timedelta(milliseconds=800)).astimezone(tz)
+
+    cli_at = NOW + timedelta(milliseconds=100)
+    old = Window("weekly", 30.0, NOW + timedelta(days=2), "file:test", cli_at, group="codex")
+    with store.opened(env / "state" / "quota-router" / "quota.db") as conn:
+        cli_batch = [ProviderReport("codex", Status.OK, "file:test", observed_at=cli_at, windows=(old,))]
+        store.record(conn, cli_batch, cli_at)
+    assert [w["used_percent"] for w in by_name(client.get("/api/status")[2], "codex")["windows"]] == [30.0]
+
+    monkeypatch.setattr(web_server, "datetime", Later)
+    client.app.clock = web_server._now  # the server's real clock
+    status, _, fresh = client.request("POST", "/api/refresh")
+    assert status == 200
+    refreshed = [w["used_percent"] for w in by_name(fresh, "codex")["windows"]]
+    assert refreshed and 30.0 not in refreshed
+    _, _, doc = client.get("/api/status")
+    assert [w["used_percent"] for w in by_name(doc, "codex")["windows"]] == refreshed
+    with store.opened(env / "state" / "quota-router" / "quota.db") as conn:
+        stored = conn.execute("SELECT recorded_at FROM snapshots WHERE provider = 'codex' ORDER BY id").fetchall()
+    assert [r[0] for r in stored] == ["2026-12-10T19:03:24.100000Z", "2026-12-10T19:03:24.800000Z"]
+    # Round only for display.
+    assert doc["now"] == fresh["now"] == "2026-12-10T19:03:24Z"
+    assert by_name(doc, "codex")["recorded_at"] == "2026-12-10T19:03:24Z"
+
+
+def by_name(doc, provider):
+    return next(p for p in doc["providers"] if p["provider"] == provider)
 
 
 def test_refresh_takes_no_body_and_one_at_a_time(client):

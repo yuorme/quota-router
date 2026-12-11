@@ -98,7 +98,13 @@ def save_token(token: str, state_dir: Path | None = None) -> Path:
 
 
 def _now() -> datetime:
-    return datetime.now(UTC).replace(microsecond=0)
+    """Full precision: refresh times are stored and ordered against `record` batches, which keep microseconds
+    too. Responses round to whole seconds (`_shown`)."""
+    return datetime.now(UTC)
+
+
+def _shown(dt: datetime) -> str | None:
+    return iso(dt.replace(microsecond=0))
 
 
 @dataclass
@@ -136,9 +142,9 @@ class App:
         for r in reports:
             doc = report_to_dict(r)
             at = recorded.get(r.provider)
-            doc["recorded_at"] = None if at is None else iso(at.replace(microsecond=0))
+            doc["recorded_at"] = None if at is None else _shown(at)
             providers.append(doc)
-        out: dict = {"now": iso(now), "schema_version": SCHEMA_VERSION, "providers": providers}
+        out: dict = {"now": _shown(now), "schema_version": SCHEMA_VERSION, "providers": providers}
         if cfg.web_project is not None:
             out["plans"], error = self.plans(cfg, reports, now)
             if error:
@@ -219,7 +225,7 @@ class App:
             points = store.window_points(conn, since, now)
             credits = store.credit_points(conn, start, now)
         return {
-            "now": iso(now),
+            "now": _shown(now),
             "range": rng,
             "series": history.series(points, start, now),
             "credits": history.credit_series(credits, start),
@@ -248,7 +254,7 @@ class App:
             for w in r.windows
         ]
         windows.sort(key=lambda w: (w["resets_at"] is None, w["resets_at"] or ""))
-        return {"now": iso(now), "windows": windows, "free_resets": self.free_resets()}
+        return {"now": _shown(now), "windows": windows, "free_resets": self.free_resets()}
 
     def post_free_reset(self, body: dict) -> dict:
         _only(body, {"provider", "expires_at", "note"}, {"provider", "expires_at"})
