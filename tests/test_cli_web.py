@@ -68,6 +68,22 @@ def test_record_lone_surrogate_makes_only_that_provider_unknown(tmp_path, capsys
     assert cli.main(["record"], now=NOW, sensors=good, db_path=db) == 0
 
 
+def test_record_prunes_history_by_keep_days(tmp_path, capsys):
+    db = tmp_path / "q.db"
+    old = NOW - timedelta(days=2)
+    with store.opened(db) as conn:
+        store.record(conn, [ok("codex")(None, old)], old)
+    count = "SELECT COUNT(*) FROM snapshots WHERE recorded_at < ?"
+    assert cli.main(["record"], now=NOW, sensors=ALL_OK, db_path=db) == 0  # default: 90 days
+    with store.opened(db) as conn:
+        assert conn.execute(count, (store.db_time(NOW),)).fetchone()[0] == 1
+    (tmp_path / "config.toml").write_text("[web]\nkeep_days = 1\n")
+    assert cli.main(["--config", "config.toml", "record"], now=NOW, sensors=ALL_OK, db_path=db) == 0
+    with store.opened(db) as conn:
+        assert conn.execute(count, (store.db_time(NOW),)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM snapshots").fetchone()[0] == 6  # both runs' batches
+
+
 def test_record_default_db_is_in_state_dir(tmp_path):
     assert cli.main(["record"], now=NOW, sensors=ALL_OK) == 0
     assert (tmp_path / "state" / "quota-router" / "quota.db").is_file()
@@ -205,16 +221,20 @@ def test_web_writes_its_token_after_binding(tmp_path, served):
     assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
 
 
-def test_web_that_cannot_bind_keeps_the_live_token(tmp_path, served):
+def test_web_that_cannot_bind_keeps_the_live_token(tmp_path, served, capsys):
     token_file = tmp_path / "state" / "quota-router" / "web-token"
     token_file.parent.mkdir(parents=True)
     token_file.write_text("live-token\n")
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
         busy.listen()
-        with pytest.raises(OSError):
-            cli.main(["web", "--port", str(busy.getsockname()[1])])
+        port = busy.getsockname()[1]
+        assert cli.main(["web", "--port", str(port)]) == 2
     assert token_file.read_text() == "live-token\n" and "app" not in served
+    # One line naming the address, not a traceback.
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and err.startswith(f"quota-router: web: cannot listen on 127.0.0.1:{port}: ")
+    assert "Traceback" not in err
 
 
 def test_demo_web_keeps_its_token_in_memory(tmp_path, served):
@@ -253,6 +273,8 @@ def test_cli_free_resets_are_audited(tmp_path, capsys):
     with store.opened(paths.db) as conn:
         entries = store.list_audit(conn, 10)
     assert [(e["actor"], e["action"]) for e in entries] == [("cli", "free_resets.use"), ("cli", "free_resets.add")]
+    # The same target form as the web page's (test_web.test_resets_and_free_resets).
+    assert [e["target"] for e in entries] == ["free_resets/claude", "free_resets/claude"]
     assert json.loads(entries[1]["new_json"]) == {
         "provider": "claude",
         "expires_at": "2026-12-15T00:00:00Z",

@@ -2,16 +2,17 @@
 
 The orchestrator logs each job with `quota-router ledger add`; the web page lists, corrects and soft-deletes
 entries. `usd_estimate` is an API-equivalent figure for comparison only: unless given, it is `tokens` times the
-model's `[prices."<model>"] usd_per_mtok` from the config. `quota_delta` (display only) compares the provider's
-recorded snapshot nearest before `started_at` with the one nearest after `ended_at`, each within
-QUOTA_DELTA_MAX_GAP; it is null when either is missing. Every change is audited.
+model's `[prices."<model>"] usd_per_mtok` from the config. `quota_delta` (display only) compares, per window,
+the provider's recorded reading nearest before `started_at` with the one nearest after `ended_at`, each by the
+window's own observation time and within QUOTA_DELTA_MAX_GAP, at full time precision; it is null when either
+side has no reading. Every change is audited.
 """
 
 from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import datetime
 
 from ._checks import finite_number, utc
 from .config import Price
@@ -150,11 +151,12 @@ def add(conn: sqlite3.Connection, fields: dict, *, prices: dict[str, Price], now
             f"INSERT INTO ledger ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})",
             [row[c] for c in cols],
         )
-        entry = _row_dict(_get(conn, cur.lastrowid))
+        saved = _get(conn, cur.lastrowid)
+        entry = _row_dict(saved)
         add_audit(
             conn, at=now, actor=actor, action="ledger.add", target=f"ledger/{entry['id']}", old=None, new=entry
         )
-    return with_delta(conn, entry)
+    return with_delta(conn, saved)
 
 
 def edit(
@@ -181,9 +183,10 @@ def edit(
         conn.execute(
             f"UPDATE ledger SET {', '.join(f'{k} = ?' for k in patch)} WHERE id = ?", [*patch.values(), entry_id]
         )
-        entry = _row_dict(_get(conn, entry_id))
+        saved = _get(conn, entry_id)
+        entry = _row_dict(saved)
         add_audit(conn, at=now, actor=actor, action="ledger.edit", target=f"ledger/{entry_id}", old=old, new=entry)
-    return with_delta(conn, entry)
+    return with_delta(conn, saved)
 
 
 def delete(conn: sqlite3.Connection, entry_id: int, *, now: datetime, actor: str) -> dict:
@@ -198,7 +201,7 @@ def delete(conn: sqlite3.Connection, entry_id: int, *, now: datetime, actor: str
 
 
 def get(conn: sqlite3.Connection, entry_id: int) -> dict:
-    return with_delta(conn, _row_dict(_get(conn, entry_id)))
+    return with_delta(conn, _get(conn, entry_id))
 
 
 def entries(
@@ -217,29 +220,32 @@ def entries(
         " ORDER BY COALESCE(started_at, created_at) DESC, id DESC LIMIT ?",
         [*args, limit],
     ).fetchall()
-    return [with_delta(conn, _row_dict(r)) for r in rows]
+    return [with_delta(conn, r) for r in rows]
 
 
-def quota_delta(conn: sqlite3.Connection, entry: dict) -> list[dict] | None:
-    if entry["started_at"] is None or entry["ended_at"] is None:
+def quota_delta(conn: sqlite3.Connection, row: sqlite3.Row) -> list[dict] | None:
+    """From the stored row, so job times keep their full precision (the shown entry rounds to seconds). Each
+    window is matched on its own observation time."""
+    start, end = parse_db_time(row["started_at"]), parse_db_time(row["ended_at"])
+    if start is None or end is None:
         return None
-    start = datetime.fromisoformat(entry["started_at"]).astimezone(UTC)
-    end = datetime.fromisoformat(entry["ended_at"]).astimezone(UTC)
-    before = nearest_windows(conn, entry["provider"], start, before=True, max_gap_seconds=QUOTA_DELTA_MAX_GAP)
-    after = nearest_windows(conn, entry["provider"], end, before=False, max_gap_seconds=QUOTA_DELTA_MAX_GAP)
+    provider = row["provider"]
+    before = nearest_windows(conn, provider, start, before=True, max_gap_seconds=QUOTA_DELTA_MAX_GAP)
+    after = nearest_windows(conn, provider, end, before=False, max_gap_seconds=QUOTA_DELTA_MAX_GAP)
     if before is None or after is None:
         return None
     b = {(w["grp"], w["name"]): w["used_percent"] for w in before}
     a = {(w["grp"], w["name"]): w["used_percent"] for w in after}
     keys = list(b) + [k for k in a if k not in b]
     return [
-        {"provider": entry["provider"], "group": g, "window": n, "before": b.get((g, n)), "after": a.get((g, n))}
+        {"provider": provider, "group": g, "window": n, "before": b.get((g, n)), "after": a.get((g, n))}
         for g, n in keys
     ]
 
 
-def with_delta(conn: sqlite3.Connection, entry: dict) -> dict:
-    return {**entry, "quota_delta": quota_delta(conn, entry)}
+def with_delta(conn: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    """The shown entry for a stored ledger row, with its quota_delta."""
+    return {**_row_dict(row), "quota_delta": quota_delta(conn, row)}
 
 
 def rollup(conn: sqlite3.Connection, *, repo: str | None = None) -> list[dict]:

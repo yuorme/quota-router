@@ -142,6 +142,54 @@ def test_quota_delta_from_nearest_snapshots(conn):
     assert far["quota_delta"] is None  # no snapshot within 30 minutes
 
 
+def test_quota_delta_uses_the_jobs_full_precision_times(conn):
+    def snap(at, used):
+        w = Window("weekly", used, T0 + timedelta(days=2), "s", at, group="codex")
+        store.record(conn, [ProviderReport("codex", Status.OK, "s", observed_at=at, windows=(w,))], at)
+
+    half = timedelta(milliseconds=500)
+    snap(T0 - timedelta(minutes=1), 9)
+    snap(T0 + half, 10)  # after 12:00:00 but before the job's 12:00:00.7 start
+    snap(T0 + timedelta(hours=1) + half, 20)  # after 13:00:00 but before the job's 13:00:00.9 end
+    e = ledger.add(
+        conn,
+        entry(started_at="2026-12-10T12:00:00.700Z", ended_at="2026-12-10T13:00:00.900Z"),
+        prices=PRICES,
+        now=T0,
+        actor="cli",
+    )
+    # The 13:00:00.5 reading is before the end, and nothing follows it yet. Truncated to whole seconds, the
+    # job would run 12:00:00-13:00:00 and read 9 -> 20 instead.
+    assert e["started_at"] == "2026-12-10T12:00:00Z"  # shown rounded
+    assert e["quota_delta"] is None
+    snap(T0 + timedelta(hours=1, seconds=5), 21)
+    # Before: the 12:00:00.5 reading (10) is at or before the 12:00:00.7 start, and nearer than 11:59 (9).
+    assert ledger.get(conn, e["id"])["quota_delta"] == [
+        {"provider": "codex", "group": "codex", "window": "weekly", "before": 10, "after": 21}
+    ]
+    listed = ledger.entries(conn)[0]["quota_delta"]
+    edited = ledger.edit(conn, e["id"], {"note": "x"}, prices=PRICES, now=T0, actor="cli")["quota_delta"]
+    assert listed == edited == ledger.get(conn, e["id"])["quota_delta"]
+
+
+def test_job_times_at_the_ends_of_the_time_range_stay_readable(conn):
+    """Times at the edges of the ISO range were always accepted; their 30-minute search must not overflow."""
+    w = Window("weekly", 4, T0 + timedelta(days=2), "s", T0, group="codex")
+    store.record(conn, [ProviderReport("codex", Status.OK, "s", observed_at=T0, windows=(w,))], T0)
+    e = ledger.add(
+        conn,
+        entry(started_at="2026-12-10T12:00:00Z", ended_at="9999-12-31T23:59:59Z"),
+        prices=PRICES,
+        now=T0,
+        actor="cli",
+    )
+    assert e["ended_at"] == "9999-12-31T23:59:59Z" and e["quota_delta"] is None
+    assert ledger.get(conn, e["id"])["quota_delta"] is None
+    early = entry(started_at="0001-01-01T00:10:00Z", ended_at="0001-01-01T00:20:00Z")
+    assert ledger.add(conn, early, prices=PRICES, now=T0, actor="cli")["quota_delta"] is None
+    assert len(ledger.entries(conn)) == 2
+
+
 def test_rollup(conn):
     add = lambda **kw: ledger.add(conn, entry(**kw), prices=PRICES, now=T0, actor="cli")  # noqa: E731
     add(round=1, started_at="2026-12-10T10:00:00Z", ended_at="2026-12-10T11:00:00Z")  # $2 coder

@@ -221,13 +221,14 @@ class App:
         now = self.clock()
         start = now - history.RANGES[rng]
         since = min(start, now - history.LOOKBACK)
-        with self.db() as conn:
+        with self.db() as conn, store.read_view(conn):  # one snapshot: a record batch can't land in between
             points = store.window_points(conn, since, now)
             credits = store.credit_points(conn, start, now)
+            latest = store.latest_window_keys(conn, PROVIDER_NAMES)
         return {
             "now": _shown(now),
             "range": rng,
-            "series": history.series(points, start, now),
+            "series": history.series(points, start, now, latest),
             "credits": history.credit_series(credits, start),
         }
 
@@ -275,7 +276,7 @@ class App:
 
             def then(saved: FreeReset) -> dict:
                 out = free_reset_dict(saved, now)
-                return self.with_audit(out, "free_resets.add", f"free_resets/{out['id']}", None, out)
+                return self.with_audit(out, "free_resets.add", f"free_resets/{saved.provider}", None, out)
 
             return add_free_reset(self.paths.free_resets, entry, then=then)
         except FreeResetError as e:
@@ -290,7 +291,7 @@ class App:
 
         def then(used: FreeReset) -> None:
             out = free_reset_dict(used, now)
-            result.update(self.with_audit(out, "free_resets.use", f"free_resets/{out['id']}", out, None))
+            result.update(self.with_audit(out, "free_resets.use", f"free_resets/{used.provider}", out, None))
 
         try:
             use_free_reset(self.paths.free_resets, body["provider"], now, then=then)

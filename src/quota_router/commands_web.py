@@ -86,7 +86,7 @@ def _fields(args: argparse.Namespace) -> dict:
 def cmd_record(cfg: Config, now: datetime | None, sensors: dict[str, Sensor] | None, db_path: Path | None) -> int:
     reports, at = collect_at(cfg, now, None, sensors)
     with store.opened(db_path) as conn:
-        store.record(conn, reports, at)
+        store.record(conn, reports, at, keep_days=cfg.web_keep_days)
     for r in reports:
         print(f"{iso(at.replace(microsecond=0))} {r.provider} {r.status}" + (f": {r.reason}" if r.reason else ""))
     return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
@@ -107,7 +107,12 @@ def cmd_web(args, config_path: Path | None, cfg: Config, sensors, paths) -> int:
             pass
     # Bind first: a second server that cannot bind must not replace the running server's token. The demo
     # keeps its token in memory (the page gets it from index.html) and never touches the live token file.
-    server = make_server(app, port, cfg.web_allowed_hosts)
+    try:
+        server = make_server(app, port, cfg.web_allowed_hosts)
+    except OSError as e:  # e.g. the port is busy: one line, not a traceback
+        reason = e.strerror or type(e).__name__
+        print(f"quota-router: web: cannot listen on 127.0.0.1:{port}: {reason}", file=sys.stderr)
+        return EXIT_USAGE
     if not args.demo:
         save_token(token)
     bound = server.server_address[1]

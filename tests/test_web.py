@@ -17,7 +17,7 @@ from quota_router import store
 from quota_router._lock import lock_path
 from quota_router.commands import Paths
 from quota_router.free_resets import load_free_resets
-from quota_router.model import ProviderReport, Status, Window
+from quota_router.model import Credits, ProviderReport, Status, Window
 from quota_router.sensors import codex, gemini
 from quota_router.sensors._proc import RunResult
 from quota_router.web.server import CSP, MAX_BODY, App, Handler, make_server
@@ -458,6 +458,8 @@ def test_resets_and_free_resets(env, client):
     _, _, audit = client.get("/api/audit")
     assert [a["action"] for a in audit["entries"]] == ["free_resets.use", "free_resets.add"]
     assert audit["entries"][0]["actor"] == "web"
+    # One target form for CLI and web: the provider, not the entry's id (test_cli_free_resets_are_audited).
+    assert [a["target"] for a in audit["entries"]] == ["free_resets/claude", "free_resets/claude"]
 
 
 # --- settings and audit --------------------------------------------------------------------------------
@@ -536,6 +538,65 @@ def test_ledger_endpoints(client):
     assert client.request("DELETE", f"/api/ledger/{e['id']}")[0] == 404
     assert [x["kind"] for x in client.get("/api/ledger")[2]["entries"]] == ["review"]
     assert client.request("PUT", f"/api/ledger/{e['id']}")[0] == 405
+
+
+def test_ledger_entry_ending_at_the_top_of_the_time_range(client):
+    body = {"repo": "o/r", "kind": "code", "provider": "codex", "model": "m", "ended_at": "9999-12-31T23:59:59Z"}
+    status, _, e = client.request("POST", "/api/ledger", {**body, "started_at": "2026-12-10T12:00:00Z"})
+    assert status == 201 and e["quota_delta"] is None
+    status, _, doc = client.get("/api/ledger")
+    assert status == 200 and [x["id"] for x in doc["entries"]] == [e["id"]]
+    assert client.get(f"/api/ledger/{e['id']}")[0] == 200
+
+
+def test_history_hides_the_projection_when_the_latest_report_has_no_windows(env, client):
+    with store.opened(client.app.db_path) as conn:
+        for i in range(4):
+            at = NOW - timedelta(minutes=60 - 10 * i)
+            w = Window("five_hour", 10 + i, NOW + timedelta(hours=3), "s", at, group="codex")
+            store.record(conn, [ProviderReport("codex", Status.OK, "s", observed_at=at, windows=(w,))], at)
+
+        def projection():
+            (s,) = [s for s in client.get("/api/history?range=5h")[2]["series"] if s["provider"] == "codex"]
+            return s["projection"]
+
+        assert projection() is not None
+        # A valid credits-only report (no windows) is now the latest: the five-hour window has vanished.
+        at = NOW - timedelta(minutes=5)
+        report = ProviderReport("codex", Status.OK, "s", observed_at=at, credits=Credits(True, False, "3"))
+        store.record(conn, [report], at)
+        assert projection() is None
+
+
+def test_history_reads_one_snapshot(env, client, monkeypatch):
+    """A record batch committed between /api/history's queries is not half-seen."""
+    with store.opened(client.app.db_path) as conn:
+        for i in range(4):
+            at = NOW - timedelta(minutes=60 - 10 * i)
+            w = Window("five_hour", 10 + i, NOW + timedelta(hours=3), "s", at, group="codex")
+            store.record(conn, [ProviderReport("codex", Status.OK, "s", observed_at=at, windows=(w,))], at)
+    real_credit_points = store.credit_points
+    committed = []
+
+    def credit_points_then_commit(conn, since, until):
+        out = real_credit_points(conn, since, until)
+        if not committed:  # once: a credits-only batch lands after the points were read
+            at = NOW - timedelta(minutes=5)
+            report = ProviderReport("codex", Status.OK, "s", observed_at=at, credits=Credits(True, False, "3"))
+            with store.opened(client.app.db_path) as other:
+                store.record(other, [report], at)
+            committed.append(at)
+        return out
+
+    monkeypatch.setattr(store, "credit_points", credit_points_then_commit)
+    status, _, doc = client.get("/api/history?range=5h")
+    assert status == 200 and committed
+    # Points, credits and membership all predate the batch: the five-hour window is still the latest's.
+    (s,) = [s for s in doc["series"] if s["provider"] == "codex"]
+    assert s["projection"] is not None and doc["credits"] == []
+    # The next read sees the batch.
+    (s,) = [s for s in client.get("/api/history?range=5h")[2]["series"] if s["provider"] == "codex"]
+    assert s["projection"] is None
 
 
 def test_delete_needs_token(client):
