@@ -1,6 +1,7 @@
 // "Settings" card: editable overrides with their source, a reset-to-config action, and recent audit entries.
 
 import { api } from "./api.js";
+import { auditJson, auditWhat } from "./audit.js";
 import { el, localDateTime, providerName, swatch, toast, windowLabel } from "./fmt.js";
 
 const ORDER = ["claude", "codex", "gemini", "general"];
@@ -119,34 +120,19 @@ export function renderSettings(data, commit) {
   if (!names.length) box.append(el("p", { class: "empty", text: "No editable settings." }));
 }
 
-function show(v) {
-  if (v === undefined) return "–";
-  if (typeof v === "string") {
-    try {
-      return JSON.stringify(JSON.parse(v));
-    } catch {
-      return v;
-    }
-  }
-  return JSON.stringify(v);
-}
-
 export function renderAudit(data) {
   const list = document.getElementById("audit-list");
   const entries = (data.entries ?? []).slice(0, 12);
   list.replaceChildren(
-    ...entries.map((e) => {
-      const before = e.old_json ?? e.old;
-      const after = e.new_json ?? e.new;
-      return el(
+    ...entries.map((e) =>
+      el(
         "li",
         {},
         el("time", { attrs: { datetime: e.at }, text: localDateTime(e.at) }),
-        ` · ${e.actor} · ${e.action} `,
-        el("code", { text: e.target ?? "" }),
-        el("div", { class: "small" }, `${show(before)} → ${show(after)}`),
-      );
-    }),
+        ` · ${e.actor} · ${auditWhat(e)}`,
+        el("details", { class: "audit-json" }, el("summary", { text: "Details" }), el("pre", { text: auditJson(e) })),
+      ),
+    ),
   );
   if (!entries.length) list.append(el("li", { class: "empty", text: "No changes recorded." }));
 }

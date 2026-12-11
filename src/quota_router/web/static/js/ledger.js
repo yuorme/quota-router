@@ -1,11 +1,11 @@
 // "Cost ledger" card: per-PR rollup, expandable to its entries, with an add/edit dialog and soft delete.
 
 import { api } from "./api.js";
+import { LEDGER_FIELDS, ledgerCreate, ledgerPatch, timesInOrder } from "./forms.js";
 import {
   badge,
   duration,
   el,
-  fromLocalInput,
   localDateTime,
   parseTime,
   pct,
@@ -18,17 +18,12 @@ import {
   windowLabel,
 } from "./fmt.js";
 
-const NUMERIC = new Set(["pr", "issue", "round", "tokens", "blockers"]);
-const DECIMAL = new Set(["usd_estimate"]);
 const TIMES = new Set(["started_at", "ended_at"]);
-const FIELDS = [
-  "repo", "pr", "issue", "kind", "round", "provider", "model", "effort",
-  "tokens", "usd_estimate", "verdict", "blockers", "started_at", "ended_at", "note",
-];
 
 let reload = async () => {};
 const expanded = new Set();
 let editing = null;
+let initial = {}; // control values as populated, compared on save
 
 function prKey(repo, pr) {
   return `${repo}#${pr}`;
@@ -200,13 +195,22 @@ async function removeEntry(e) {
   }
 }
 
+function readControls(form) {
+  const out = {};
+  for (const f of LEDGER_FIELDS) {
+    const input = form.elements.namedItem(f);
+    if (input) out[f] = String(input.value ?? "");
+  }
+  return out;
+}
+
 function openDialog(entry) {
   editing = entry ?? null;
   const dialog = document.getElementById("ledger-dialog");
   const form = document.getElementById("ledger-form");
   form.reset();
   document.getElementById("ledger-dialog-title").textContent = entry ? `Edit entry ${entry.id}` : "Add ledger entry";
-  for (const f of FIELDS) {
+  for (const f of LEDGER_FIELDS) {
     const input = form.elements.namedItem(f);
     if (!input) continue;
     const v = entry ? entry[f] : undefined;
@@ -217,26 +221,9 @@ function openDialog(entry) {
     form.elements.namedItem("kind").value = "code";
     form.elements.namedItem("provider").value = "claude";
   }
+  // Read back what the controls actually hold, so an untouched field compares equal.
+  initial = readControls(form);
   dialog.showModal();
-}
-
-function readForm(form) {
-  const out = {};
-  for (const f of FIELDS) {
-    const input = form.elements.namedItem(f);
-    if (!input) continue;
-    const raw = String(input.value ?? "").trim();
-    if (raw === "") out[f] = null;
-    else if (NUMERIC.has(f)) out[f] = Number.parseInt(raw, 10);
-    else if (DECIMAL.has(f)) out[f] = Number(raw);
-    else if (TIMES.has(f)) out[f] = fromLocalInput(raw);
-    else out[f] = raw;
-  }
-  return out;
-}
-
-function sameTime(a, b) {
-  return parseTime(a) === parseTime(b);
 }
 
 export function initLedger(reloadFn) {
@@ -247,14 +234,16 @@ export function initLedger(reloadFn) {
   document.getElementById("ledger-cancel").addEventListener("click", () => dialog.close());
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const values = readForm(form);
-    for (const [k, v] of Object.entries(values)) {
-      if (typeof v === "number" && (!Number.isFinite(v) || v < 0)) {
-        toast(`${k}: enter a number of 0 or more.`, true);
-        return;
-      }
+    const current = readControls(form);
+    const result = editing ? ledgerPatch(initial, current) : ledgerCreate(current);
+    if (result.errors.length) {
+      toast(`Not saved: ${result.errors.join("; ")}.`, true);
+      return;
     }
-    if (values.started_at && values.ended_at && parseTime(values.ended_at) < parseTime(values.started_at)) {
+    const values = editing ? result.patch : result.body;
+    const started = "started_at" in values ? values.started_at : editing?.started_at;
+    const ended = "ended_at" in values ? values.ended_at : editing?.ended_at;
+    if (!timesInOrder(started, ended)) {
       toast("Ended must not be before started.", true);
       return;
     }
@@ -262,21 +251,14 @@ export function initLedger(reloadFn) {
     btn.disabled = true;
     try {
       if (editing) {
-        const patch = {};
-        for (const [k, v] of Object.entries(values)) {
-          const old = editing[k] ?? null;
-          const changed = TIMES.has(k) ? !(v === old || (v && old && sameTime(v, old))) : v !== old;
-          if (changed) patch[k] = v;
-        }
-        if (!Object.keys(patch).length) {
+        if (!Object.keys(values).length) {
           dialog.close();
           return;
         }
-        await api.patchLedger(editing.id, patch);
+        await api.patchLedger(editing.id, values);
         toast(`Entry ${editing.id} updated.`);
       } else {
-        const body = Object.fromEntries(Object.entries(values).filter(([, v]) => v !== null));
-        await api.addLedger(body);
+        await api.addLedger(values);
         toast("Entry added.");
       }
       dialog.close();

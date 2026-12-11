@@ -1,6 +1,15 @@
 // JSON API client. Every mutating request carries the page token as X-QR-Token.
 
-const TOKEN = document.querySelector('meta[name="qr-token"]')?.content ?? "";
+function token() {
+  return globalThis.document?.querySelector('meta[name="qr-token"]')?.content ?? "";
+}
+
+// Mutations always send a JSON object: the server rejects empty or non-object bodies.
+export function mutationBody(body) {
+  if (body === undefined || body === null) return "{}";
+  if (typeof body !== "object" || Array.isArray(body)) throw new TypeError("a mutation body must be an object");
+  return JSON.stringify(body);
+}
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -13,9 +22,9 @@ async function request(method, path, body) {
   const headers = { Accept: "application/json" };
   const init = { method, headers, credentials: "same-origin", cache: "no-store" };
   if (method !== "GET") {
-    headers["X-QR-Token"] = TOKEN;
+    headers["X-QR-Token"] = token();
     headers["Content-Type"] = "application/json";
-    init.body = JSON.stringify(body ?? {});
+    init.body = mutationBody(body);
   }
   let res;
   try {
@@ -61,5 +70,5 @@ export const api = {
   rollup: (repo) => request("GET", `/api/ledger/rollup${qs({ repo })}`),
   addLedger: (body) => request("POST", "/api/ledger", body),
   patchLedger: (id, body) => request("PATCH", `/api/ledger/${encodeURIComponent(id)}`, body),
-  deleteLedger: (id) => request("DELETE", `/api/ledger/${encodeURIComponent(id)}`),
+  deleteLedger: (id) => request("DELETE", `/api/ledger/${encodeURIComponent(id)}`, {}),
 };
