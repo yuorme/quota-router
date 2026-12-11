@@ -1,7 +1,7 @@
 """Command line: `quota-router status` and `quota-router doctor`; planner commands live in commands.py.
 
 Exit codes:
-    0  every requested provider is ok (status) / every check passed (doctor) / plan: run
+    0  every requested provider is ok (status) / every check passed (doctor) / plan: run / advise: always
     1  doctor: at least one check failed
     2  usage or configuration error
     3  status: at least one requested provider is stale or unknown / plan: hold
@@ -134,6 +134,8 @@ def _dispatch(args, cfg, now: datetime | None, sensors, resolve, paths) -> int:
     """`now` stays None unless a test pins it, so sensors read the real clock around each reading."""
     if args.command == "plan":
         return commands.cmd_plan(args, cfg, now, sensors, paths)
+    if args.command == "advise":
+        return commands.cmd_advise(args, cfg, now, sensors, paths)
     if args.command == "log-job":
         return commands.cmd_log_job(args, cfg, now, sensors, paths)
     if args.command == "jobs":
