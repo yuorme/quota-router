@@ -141,7 +141,7 @@ def test_invalid_override_names_file_and_key(config, values, needle):
 )
 def test_malformed_overrides_file(config, text):
     (config.parent / "overrides.json").write_text(text)
-    with pytest.raises(ConfigError, match="overrides.json"):
+    with pytest.raises(ConfigError, match=r"overrides\.json"):
         load_config(config)
 
 
