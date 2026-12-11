@@ -1,0 +1,430 @@
+import errno
+import json
+import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from conftest import MAX_AGE, NOW, fixture_bytes
+from quota_router import cli
+from quota_router.commands import Paths
+from quota_router.jobs import log_start
+from quota_router.model import ProviderReport, Status, Window
+from quota_router.sensors import codex, gemini
+from quota_router.sensors._proc import RunResult
+
+EXAMPLES = Path(__file__).parent.parent / "examples"
+
+
+def codex_live(cfg, now):
+    return codex.parse_run(
+        RunResult(0, fixture_bytes("codex", "live_stdout.jsonl"), b""), now=now, max_age_seconds=MAX_AGE
+    )
+
+
+def gemini_live(cfg, now):
+    return gemini.parse_usage(fixture_bytes("gemini", "live.json"), now=now, max_age_seconds=MAX_AGE)
+
+
+def claude_stale(cfg, now):
+    return ProviderReport(provider="claude", status=Status.STALE, source="file:test", reason="old")
+
+
+def claude_ok(cfg, now):
+    windows = (
+        Window("five_hour", 10, now + timedelta(hours=3), "file:test", now),
+        Window("seven_day", 40, now + timedelta(days=4), "file:test", now),
+    )
+    return ProviderReport("claude", Status.OK, "file:test", observed_at=now, windows=windows)
+
+
+LIVE = {"claude": claude_stale, "codex": codex_live, "gemini": gemini_live}
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr("quota_router.config.DEFAULT_CONFIG_PATH", tmp_path / "absent.toml")
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture
+def paths(tmp_path) -> Paths:
+    return Paths(free_resets=tmp_path / "state" / "free-resets.toml", jobs=tmp_path / "state" / "jobs.jsonl")
+
+
+@pytest.fixture
+def project(tmp_path) -> Path:
+    shutil.copy(EXAMPLES / ".quota-router.toml", tmp_path / ".quota-router.toml")
+    shutil.copy(EXAMPLES / "config.toml", tmp_path / "config.toml")
+    return tmp_path
+
+
+def run(capsys, argv, paths, sensors=LIVE, now=NOW):
+    code = cli.main(argv, now=now, sensors=sensors, paths=paths)
+    return code, capsys.readouterr()
+
+
+def plan_json(capsys, argv, paths, sensors=LIVE):
+    code, out = run(capsys, ["--config", "config.toml", "plan", "--json", *argv], paths, sensors)
+    return code, json.loads(out.out)
+
+
+def test_live_picture_coder_holds(capsys, paths, project):
+    code, doc = plan_json(capsys, ["--role", "coder"], paths)
+    assert code == cli.EXIT_NOT_OK == 3
+    assert doc["schema_version"] == 1 and doc["decision"] == "hold" and doc["provider"] is None
+    by_model = {c["model"]: c for c in doc["considered"]}
+    assert by_model["gpt-6.2-sol"]["decision"] == "veto"
+    assert by_model["gpt-6.2-astra"]["decision"] == "veto"
+    assert by_model["gemini-4-neon"]["decision"] == "wait"
+    assert by_model["gemini-4-neon"]["wait_until"] == "2026-12-14T06:40:50Z"
+    assert by_model["opus"]["decision"] == "hold"
+
+
+def test_plan_runs_when_claude_is_fresh(capsys, paths, project):
+    code, doc = plan_json(capsys, ["--role", "reviewer"], paths, {**LIVE, "claude": claude_ok})
+    assert code == 0
+    assert (doc["decision"], doc["provider"], doc["model"], doc["effort"]) == ("run", "claude", "opus", "high")
+
+
+def test_plan_wait_exit_4(capsys, paths, project):
+    code, doc = plan_json(
+        capsys, ["--role", "reviewer", "--exclude", "opus"], paths, {**LIVE, "claude": claude_ok}
+    )
+    # Opus excluded, Codex vetoed, Gemini waits: wait until Gemini's weekly reset.
+    assert code == 4
+    assert (doc["decision"], doc["wait_until"]) == ("wait", "2026-12-14T06:40:50Z")
+
+
+def test_plan_all_vetoed_exit_5(capsys, paths, tmp_path):
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 5
+    assert out.out.startswith("plan for role c: VETO")
+
+
+def test_plan_text_output(capsys, paths, project):
+    code, out = run(capsys, ["--config", "config.toml", "plan", "--role", "coder"], paths)
+    assert code == 3
+    assert out.out.startswith("plan for role coder: HOLD\n  claude/opus: claude is stale: old")
+    assert "gemini/gemini-4-neon [Gemini Models]  high    wait      2026-12-14 06:40 (3.5d)" in out.out
+
+
+def test_plan_counts_running_jobs(capsys, paths, project, tmp_path):
+    sensors = {**LIVE, "claude": claude_ok}
+    for _ in range(2):
+        assert (
+            run(
+                capsys,
+                ["log-job", "start", "--provider", "claude", "--model", "opus", "--role", "r"],
+                paths,
+                sensors,
+            )[0]
+            == 0
+        )
+    code, doc = plan_json(capsys, ["--role", "reviewer"], paths, sensors)
+    assert code == 4  # max_concurrent = 2 for claude; Codex vetoed; Gemini waits
+    assert doc["considered"][0]["reasons"] == ["2 of 2 jobs running; re-plan when one ends"]
+    assert doc["wait_until"] is None
+
+
+def test_plan_uses_free_resets(capsys, paths, tmp_path):
+    (tmp_path / "config.toml").write_text("")
+    (tmp_path / ".quota-router.toml").write_text(
+        "[roles.c]\ncandidates = [\n"
+        '  { provider = "gemini", model = "n", effort = "high", group = "Claude and GPT models" },\n'
+        '  { provider = "claude", model = "opus", effort = "high" },\n]\n'
+    )
+    sensors = {**LIVE, "claude": claude_ok}
+    # The 3p Gemini pool has no reset time, so it ranks after Claude, which has a weekly window.
+    assert plan_json(capsys, ["--role", "c"], paths, sensors)[1]["model"] == "opus"
+    run(capsys, ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-12T00:00:00Z"], paths)
+    _, doc = plan_json(capsys, ["--role", "c"], paths, sensors)
+    assert doc["considered"][1]["urgency"]["at_risk"] == 100.0
+
+
+def test_plan_unknown_role_and_missing_project(capsys, paths, project, tmp_path):
+    code, out = run(capsys, ["plan", "--role", "nope"], paths)
+    assert code == 2 and "no role 'nope'" in out.err and "reviewer" in out.err
+    code, out = run(capsys, ["plan", "--role", "x", "--project", str(tmp_path / "missing.toml")], paths)
+    assert code == 2 and "not found" in out.err
+
+
+def test_no_project_found(capsys, paths, tmp_path):
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "no .quota-router.toml" in out.err
+
+
+def test_project_toml_error_exit_2(capsys, paths, tmp_path):
+    (tmp_path / ".quota-router.toml").write_text("[roles.c\n")
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 2 and ".quota-router.toml" in out.err
+
+
+def test_user_config_policy_error_exit_2(capsys, paths, project):
+    (project / "bad.toml").write_text("[providers.codex]\nallow_credits = 1\n")
+    code, out = run(capsys, ["--config", "bad.toml", "plan", "--role", "coder"], paths)
+    assert code == 2 and "providers.codex.allow_credits must be true or false" in out.err
+
+
+def test_free_resets_toml_error_exit_2(capsys, paths, project):
+    paths.free_resets.parent.mkdir(parents=True)
+    paths.free_resets.write_text("[[free_reset]]\nprovider = 'claude'\n")
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "expires_at must be" in out.err
+
+
+def test_job_log_error_exit_2(capsys, paths, project):
+    paths.jobs.parent.mkdir(parents=True)
+    paths.jobs.write_text("garbage\n")
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "not JSON" in out.err
+
+
+def test_log_job_start_end_and_jobs(capsys, paths):
+    code, out = run(
+        capsys, ["log-job", "start", "--provider", "codex", "--model", "sol", "--role", "coder"], paths
+    )
+    assert code == 0
+    job_id = out.out.strip()
+    code, out = run(capsys, ["log-job", "end", job_id, "--tokens", "5000"], paths, now=NOW + timedelta(hours=1))
+    assert code == 0 and out.out.strip() == f"{job_id} ended on codex: codex/weekly +0 pts"
+    code, out = run(capsys, ["jobs", "--json"], paths)
+    (job,) = json.loads(out.out)["jobs"]
+    assert (job["id"], job["tokens"], job["running"]) == (job_id, 5000, False)
+    code, out = run(capsys, ["jobs"], paths)
+    assert job_id in out.out and "ended" in out.out and "weekly +0" in out.out
+
+
+def test_log_job_start_warns_when_not_ok(capsys, paths):
+    code, out = run(
+        capsys, ["log-job", "start", "--provider", "claude", "--model", "o", "--role", "r", "--id", "x"], paths
+    )
+    assert code == 0 and out.out.strip() == "x" and "claude is stale" in out.err
+
+
+def test_log_job_errors(capsys, paths):
+    code, out = run(capsys, ["log-job", "end", "nope"], paths)
+    assert code == 2 and "no job nope" in out.err
+    run(capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r", "--id", "a"], paths)
+    code, out = run(
+        capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r", "--id", "a"], paths
+    )
+    assert code == 2 and "already in the log" in out.err
+    code, out = run(capsys, ["log-job", "end", "a", "--tokens", "-1"], paths)
+    assert code == 2 and "negative" in out.err
+
+
+def test_jobs_empty(capsys, paths):
+    code, out = run(capsys, ["jobs"], paths)
+    assert code == 0 and "no jobs logged" in out.out
+
+
+def test_free_resets_add_list_use(capsys, paths):
+    assert run(capsys, ["free-resets", "list"], paths)[1].out.startswith("no free resets recorded")
+    args = ["free-resets", "add", "--provider", "claude", "--note", "promo"]
+    assert run(capsys, [*args, "--expires", "2026-12-20T00:00:00Z"], paths)[0] == 0
+    assert run(capsys, [*args, "--expires", "2026-12-15T00:00:00+00:00"], paths)[0] == 0
+    code, out = run(capsys, ["free-resets", "list"], paths)
+    assert out.out.splitlines()[0] == "free reset: claude expires 2026-12-15 00:00 (4.2d) - promo"
+    code, out = run(capsys, ["free-resets", "use", "--provider", "claude"], paths)
+    assert code == 0 and "2026-12-15T00:00:00Z" in out.out
+    code, out = run(capsys, ["free-resets", "list", "--json"], paths)
+    (entry,) = json.loads(out.out)["free_resets"]
+    assert entry == {"provider": "claude", "expires_at": "2026-12-20T00:00:00Z", "note": "promo", "expired": False}
+
+
+def test_free_resets_errors(capsys, paths):
+    code, out = run(capsys, ["free-resets", "add", "--provider", "codex", "--expires", "2026-12-15"], paths)
+    assert code == 2 and "no UTC offset" in out.err
+    code, out = run(
+        capsys, ["free-resets", "add", "--provider", "codex", "--expires", "2026-12-01T00:00:00Z"], paths
+    )
+    assert code == 2 and "already past" in out.err
+    code, out = run(capsys, ["free-resets", "use", "--provider", "codex"], paths)
+    assert code == 2 and "no unexpired free reset recorded for codex" in out.err
+
+
+def test_status_shows_free_resets_and_roles(capsys, paths, project):
+    run(capsys, ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-15T00:00:00Z"], paths)
+    code, out = run(capsys, ["--config", "config.toml", "status"], paths)
+    assert code == 3  # claude is stale
+    assert "free reset: claude expires 2026-12-15 00:00 (4.2d)" in out.out
+    assert "roles from " in out.out
+    assert "coder           hold  codex/gpt-6.2-sol     xhigh   veto" in out.out
+
+
+def test_status_outside_project_has_no_role_table(capsys, paths):
+    _, out = run(capsys, ["status"], paths)
+    assert "roles from" not in out.out and "free reset" not in out.out
+
+
+def test_status_with_provider_filter_skips_roles(capsys, paths, project):
+    code, out = run(capsys, ["status", "--provider", "codex"], paths)
+    assert code == 0 and "roles from" not in out.out
+
+
+def test_status_json_unchanged_in_a_project(capsys, paths, project):
+    _, out = run(capsys, ["status", "--json"], paths)
+    assert set(json.loads(out.out)) == {"schema_version", "generated_at", "providers"}
+
+
+# Fix round 1 -------------------------------------------------------------------------------------------------
+
+
+def test_multi_pool_candidate_without_group_is_a_config_error(capsys, paths, tmp_path):
+    # B2: the Gemini reading names two pools, so the candidate must say which one it uses.
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "gemini", model = "gemini-4-neon", effort = "high" }]\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 2
+    assert ".quota-router.toml: roles.c.candidates[0].group is required" in out.err
+    assert "has 2 group(s)" in out.err and "Gemini Models" not in out.err
+
+
+def test_plan_rechecks_freshness_at_decision_time(capsys, paths, tmp_path, monkeypatch):
+    # B5: the reading was fine during collection, but its window reset before the decision.
+    real = datetime.now(UTC)
+
+    def codex_soon_reset(cfg, now):
+        w = Window("weekly", 10, real + timedelta(hours=1), "test", real, group="codex")
+        return ProviderReport(
+            "codex", Status.OK, "test", observed_at=real, windows=(w,), details={"ordinary_usage_allowed": True}
+        )
+
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
+    )
+    monkeypatch.setattr("quota_router.commands.clock", lambda: real + timedelta(hours=2))
+    code = cli.main(["plan", "--role", "c"], sensors={**LIVE, "codex": codex_soon_reset}, paths=paths)
+    out = capsys.readouterr().out
+    assert code == 3 and "codex is stale" in out
+
+
+def test_plan_counts_jobs_started_during_collection(capsys, paths, tmp_path):
+    # B5: a job logged while the sensors ran must count against max_concurrent.
+    def codex_while_a_job_starts(cfg, now):
+        report = codex_ok_fresh(now)
+        log_start(paths.jobs, report=report, model="other", role="r", now=now, job_id="raced")
+        return report
+
+    (tmp_path / "config.toml").write_text("[providers.codex]\nmax_concurrent = 1\n")
+    (tmp_path / ".quota-router.toml").write_text(
+        "[roles.c]\nallow_wait = true\n"
+        'candidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
+    )
+    sensors = {**LIVE, "codex": codex_while_a_job_starts}
+    code, doc = plan_json(capsys, ["--role", "c"], paths, sensors)
+    assert code == 4 and doc["considered"][0]["reasons"] == ["1 of 1 jobs running; re-plan when one ends"]
+
+
+def codex_ok_fresh(now):
+    w = Window("weekly", 10, now + timedelta(days=2), "test", now, group="codex")
+    return ProviderReport(
+        "codex", Status.OK, "test", observed_at=now, windows=(w,), details={"ordinary_usage_allowed": True}
+    )
+
+
+@pytest.mark.parametrize(
+    ("toml", "key"),
+    [
+        ("[providers.claude]\nstop_at = { five_hour = nan }\n", "providers.claude.stop_at.five_hour"),
+        ("[providers.claude]\nstop_at = { five_hour = inf }\n", "providers.claude.stop_at.five_hour"),
+        (
+            "[providers.claude]\norchestrator = true\n"
+            'orchestrator_floor = { window = "five_hour", reserve = nan }\n',
+            "providers.claude.orchestrator_floor.reserve",
+        ),
+        ("max_age_seconds = nan\n", "max_age_seconds"),
+    ],
+)
+def test_non_finite_config_numbers_exit_2(capsys, paths, project, toml, key):
+    # B7: NaN and infinity would silently disable a gate.
+    (project / "bad.toml").write_text(toml)
+    code, out = run(capsys, ["--config", "bad.toml", "plan", "--role", "coder"], paths)
+    assert code == 2 and "bad.toml" in out.err and key in out.err and "finite" in out.err
+
+
+def test_log_job_start_rejects_empty_model(capsys, paths):
+    # B9: the CLI can't write a record the reader would reject.
+    code, out = run(capsys, ["log-job", "start", "--provider", "codex", "--model", "", "--role", "r"], paths)
+    assert code == 2 and "model must be a non-empty string" in out.err
+    assert run(capsys, ["jobs"], paths)[0] == 0
+
+
+def test_malformed_job_log_line_exits_2_naming_the_line(capsys, paths, project):
+    paths.jobs.parent.mkdir(parents=True)
+    paths.jobs.write_text('{"event": "start", "id": "a", "provider": "codeX"}\n')
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "jobs.jsonl:1:" in out.err
+
+
+def test_duplicate_json_key_in_job_log_exits_2(capsys, paths, project):
+    paths.jobs.parent.mkdir(parents=True)
+    paths.jobs.write_text('{"event": "start", "event": "end", "id": "a"}\n')
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "jobs.jsonl:1: not JSON" in out.err
+
+
+def test_duplicate_toml_key_in_free_resets_exits_2(capsys, paths, project):
+    paths.free_resets.parent.mkdir(parents=True)
+    paths.free_resets.write_text(
+        '[[free_reset]]\nprovider = "claude"\nprovider = "codex"\nexpires_at = 2026-12-15T00:00:00Z\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "coder"], paths)
+    assert code == 2 and "free-resets.toml" in out.err
+
+
+def test_state_files_are_private(capsys, paths):
+    run(capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r"], paths)
+    run(capsys, ["free-resets", "add", "--provider", "claude", "--expires", "2026-12-15T00:00:00Z"], paths)
+    for path in (paths.jobs, paths.free_resets, *paths.jobs.parent.glob("*.lock")):
+        assert path.stat().st_mode & 0o777 == 0o600, path
+    assert len(list(paths.jobs.parent.glob("*.lock"))) == 2
+
+
+def test_failed_job_append_exits_2(capsys, paths, monkeypatch):
+    def write(fd, data):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("quota_router.jobs.os.write", write)
+    code, out = run(capsys, ["log-job", "start", "--provider", "codex", "--model", "m", "--role", "r"], paths)
+    assert code == 2 and "append failed (ENOSPC); the log is unchanged" in out.err
+    assert paths.jobs.read_bytes() == b""
+
+
+def test_group_check_ignores_excluded_candidates(capsys, paths, tmp_path):
+    # An excluded candidate can't run, so its missing group is not a config error.
+    (tmp_path / ".quota-router.toml").write_text(
+        "[roles.c]\nexclude_authors = true\nallow_wait = true\ncandidates = [\n"
+        '  { provider = "gemini", model = "author", effort = "high" },\n'
+        '  { provider = "gemini", model = "neon", effort = "high", group = "Gemini Models" },\n]\n'
+    )
+    code, doc = plan_json_noconfig(capsys, ["--role", "c", "--exclude", "author"], paths)
+    assert code == 4 and [c["decision"] for c in doc["considered"]] == ["excluded", "wait"]
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 2 and "roles.c.candidates[0].group is required" in out.err
+
+
+def plan_json_noconfig(capsys, argv, paths):
+    code, out = run(capsys, ["plan", "--json", *argv], paths)
+    return code, json.loads(out.out)
+
+
+def test_single_pool_reading_still_needs_a_group(capsys, paths, tmp_path):
+    # A Gemini reading that holds only agy's other pool must not be used for an ungrouped Neon candidate.
+    def gemini_other_pool_only(cfg, now):
+        windows = tuple(
+            Window(name, 0, None, "test", now, group="Claude and GPT models") for name in ("weekly", "five_hour")
+        )
+        return ProviderReport("gemini", Status.OK, "test", observed_at=now, windows=windows)
+
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\ncandidates = [{ provider = "gemini", model = "gemini-4-neon", effort = "high" }]\n'
+    )
+    code, out = run(capsys, ["plan", "--role", "c"], paths, {**LIVE, "gemini": gemini_other_pool_only})
+    assert code == 2 and "roles.c.candidates[0].group is required" in out.err and "has 1 group(s)" in out.err

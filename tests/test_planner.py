@@ -1,0 +1,559 @@
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from conftest import NOW
+from quota_router.free_resets import FreeReset
+from quota_router.model import Credits, ProviderReport, Status, Window, unknown
+from quota_router.planner import Decision, Verdict, plan, plan_to_dict, urgency
+from quota_router.policy import Floor, ProviderPolicy
+from quota_router.project import Candidate, Role
+
+
+def h(hours: float) -> datetime:
+    return NOW + timedelta(hours=hours)
+
+
+def win(name: str, used: float, reset_hours: float | None, group: str | None = None) -> Window:
+    return Window(name, used, None if reset_hours is None else h(reset_hours), "test", NOW, group=group)
+
+
+def rep(provider: str, *windows: Window, status=Status.OK, details=None, credits=None) -> ProviderReport:
+    # Codex readings say whether included usage is allowed; the default here is the normal "yes".
+    details = {**({"ordinary_usage_allowed": True} if provider == "codex" else {}), **(details or {})}
+    return ProviderReport(
+        provider,
+        status,
+        "test",
+        reason=None if status is Status.OK else "old",
+        observed_at=NOW,
+        windows=windows,
+        credits=credits,
+        details=details,
+    )
+
+
+CLAUDE = Candidate("claude", "opus", "high")
+CODEX = Candidate("codex", "sol", "xhigh")
+GEMINI = Candidate("gemini", "neon", "high")
+
+
+def role(*candidates: Candidate, exclude_authors=False, allow_wait=True) -> Role:
+    return Role("r", candidates, exclude_authors=exclude_authors, allow_wait=allow_wait)
+
+
+def run_plan(r: Role, reports, policies=None, free_resets=(), running=None, exclude=()):
+    return plan(r, reports, policies or {}, list(free_resets), running or {}, NOW, exclude)
+
+
+def verdicts(p) -> list[str]:
+    return [str(c.verdict) for c in p.considered]
+
+
+# Rule 1: per-candidate gates ---------------------------------------------------------------------------------
+
+
+def test_runs_when_everything_is_fine():
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 40, 50))})
+    assert (p.decision, p.candidate, p.wait_until) == (Decision.RUN, CODEX, None)
+    assert verdicts(p) == ["run"]
+
+
+@pytest.mark.parametrize("status", [Status.UNKNOWN, Status.STALE])
+def test_unknown_or_stale_holds(status):
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 10, 2), status=status)})
+    assert p.decision is Decision.HOLD
+    assert f"claude is {status}: old" in p.reasons[0]
+
+
+def test_unknown_provider_without_reading_holds():
+    p = run_plan(role(CLAUDE), {})
+    assert p.decision is Decision.HOLD and "claude: no reading" in p.reasons[0]
+
+
+def test_unknown_report_holds():
+    p = run_plan(role(CODEX), {"codex": unknown("codex", "x", "not logged in")})
+    assert p.decision is Decision.HOLD and "not logged in" in p.reasons[0]
+
+
+def test_reset_in_the_past_holds():
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 40, -0.01))})
+    assert p.decision is Decision.HOLD and "the reading predates it" in p.reasons[0]
+
+
+def test_reset_exactly_now_holds():
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 40, 0))})
+    assert p.decision is Decision.HOLD
+
+
+def test_window_at_exactly_100_vetoes():
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 100, 45))})
+    assert p.decision is Decision.VETO and "draws on credits" in p.reasons[0]
+
+
+def test_weekly_default_stop_is_99():
+    assert run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 98.99, 45))}).decision is Decision.RUN
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 99, 45))})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(45))
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("seven_day", 99.92, 45))})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(45))
+
+
+def test_window_just_below_100_with_stop_disabled_runs():
+    policies = {"codex": ProviderPolicy(stop_at={"weekly": 100})}
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 99.99, 45))}, policies)
+    assert p.decision is Decision.RUN
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("spend_control_reached", "vendor reports spend_control_reached (credit spend control reached)"),
+        ("codex_other.spend_control_reached", "vendor reports spend_control_reached on another bucket"),
+    ],
+)
+def test_spend_control_reached_on_any_bucket_vetoes(key, reason):
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 10, 45), details={key: True})})
+    assert p.decision is Decision.VETO and p.reasons == (f"codex/sol: {reason}",)
+    ok = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 10, 45), details={key: False})})
+    assert ok.decision is Decision.RUN
+
+
+def test_vendor_credit_flag_vetoes_below_100():
+    report = rep(
+        "codex",
+        win("weekly", 50, 45),
+        details={"ordinary_usage_allowed": False},
+        credits=Credits(True, False, "1336.5"),
+    )
+    p = run_plan(role(CODEX), {"codex": report})
+    assert p.decision is Decision.VETO and "ordinary_usage_allowed = false" in p.reasons[0]
+
+
+@pytest.mark.parametrize("details", [{}, {"ordinary_usage_allowed": None}])
+def test_codex_without_included_usage_permission_holds(details):
+    # B1: null or missing means the vendor hasn't said; percentages can't rule out a credit draw.
+    report = ProviderReport(
+        "codex", Status.OK, "test", observed_at=NOW, windows=(win("weekly", 40, 45),), details=details
+    )
+    p = run_plan(role(CODEX), {"codex": report})
+    assert p.decision is Decision.HOLD
+    assert p.reasons == ("codex/sol: vendor did not report ordinary_usage_allowed = true",)
+    allowed = run_plan(role(CODEX), {"codex": report}, {"codex": ProviderPolicy(allow_credits=True)})
+    assert allowed.decision is Decision.RUN
+
+
+def test_overage_flag_vetoes():
+    p = run_plan(
+        role(CLAUDE), {"claude": rep("claude", win("five_hour", 10, 2), details={"is_using_overage": True})}
+    )
+    assert p.decision is Decision.VETO
+
+
+def test_allow_credits_lifts_the_veto_but_stop_at_still_applies():
+    reports = {"codex": rep("codex", win("weekly", 100, 45), details={"ordinary_usage_allowed": False})}
+    allowed = {"codex": ProviderPolicy(allow_credits=True)}
+    p = run_plan(role(CODEX), reports, allowed)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(45))
+    no_stop = {"codex": ProviderPolicy(allow_credits=True, stop_at={"weekly": 101})}
+    assert run_plan(role(CODEX), reports, no_stop).decision is Decision.RUN
+
+
+def test_five_hour_exactly_at_default_stop_waits():
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 95, 2), win("seven_day", 10, 100))})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(2))
+    assert "five_hour at 95% >= stop_at 95%" in p.reasons[0]
+
+
+def test_five_hour_just_below_stop_runs():
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 94.99, 2), win("seven_day", 10, 100))})
+    assert p.decision is Decision.RUN
+
+
+def test_configured_stop_at_exactly_reached_waits():
+    policies = {"gemini": ProviderPolicy(stop_at={"weekly": 99})}
+    p = run_plan(role(GEMINI), {"gemini": rep("gemini", win("weekly", 99, 80))}, policies)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(80))
+
+
+def test_wait_until_is_the_latest_blocking_reset():
+    report = rep("claude", win("five_hour", 96, 2), win("seven_day", 99.5, 30))
+    policies = {"claude": ProviderPolicy(stop_at={"seven_day": 99})}
+    p = run_plan(role(CLAUDE), {"claude": report}, policies)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(30))
+
+
+def test_blocking_window_without_reset_holds():
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 96, None))})
+    assert p.decision is Decision.HOLD and "no reset time reported for windows[0] five_hour" in p.reasons[0]
+
+
+FLOOR = {"claude": ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("five_hour", 20))}
+
+
+def test_orchestrator_floor_exactly_reached_waits():
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 80, 3), win("seven_day", 10, 90))}, FLOOR)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(3))
+    assert "orchestrator floor (80%)" in p.reasons[0]
+
+
+def test_orchestrator_floor_just_below_runs():
+    p = run_plan(
+        role(CLAUDE), {"claude": rep("claude", win("five_hour", 79.9, 3), win("seven_day", 10, 90))}, FLOOR
+    )
+    assert p.decision is Decision.RUN
+
+
+def test_orchestrator_floor_window_missing_holds():
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("seven_day", 10, 90))}, FLOOR)
+    assert p.decision is Decision.HOLD
+    assert "configured window five_hour (orchestrator floor) is not in the reading" in p.reasons[0]
+
+
+@pytest.mark.parametrize("name", ["weekly", "wekly"])
+def test_configured_stop_window_missing_holds(name):
+    # B3: an explicit cap that can't be checked (absent or misspelled window) holds, naming the window.
+    policies = {"codex": ProviderPolicy(stop_at={name: 80})}
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("five_hour", 10, 3))}, policies)
+    assert p.decision is Decision.HOLD
+    assert p.reasons == (f"codex/sol: configured window {name} is not in the reading",)
+
+
+def test_default_stops_apply_only_to_windows_present():
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("five_hour", 10, 3))})
+    assert p.decision is Decision.RUN
+
+
+def test_zero_reserve_floor_is_the_full_window():
+    floor = {"claude": ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("five_hour", 0), stop_at={})}
+    windows = (win("five_hour", 99.9, 3), win("seven_day", 10, 90))
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", *windows)}, floor)
+    assert p.decision is Decision.WAIT  # the default five_hour stop (95) still applies
+
+
+def test_max_concurrent_reached_waits_without_time():
+    policies = {"codex": ProviderPolicy(max_concurrent=2)}
+    reports = {"codex": rep("codex", win("weekly", 40, 50))}
+    p = run_plan(role(CODEX), reports, policies, running={"codex": 2})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, None)
+    assert "2 of 2 jobs running" in p.reasons[0]
+    assert run_plan(role(CODEX), reports, policies, running={"codex": 1}).decision is Decision.RUN
+
+
+def test_concurrency_and_a_window_block_together_wait_without_time():
+    # B4: the running job can outlast the reset, so no time is given; the reset stays in the reasons.
+    policies = {"claude": ProviderPolicy(max_concurrent=1)}
+    reports = {"claude": rep("claude", win("five_hour", 96, 2), win("seven_day", 10, 90))}
+    p = run_plan(role(CLAUDE), reports, policies, running={"claude": 1})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, None)
+    (item,) = p.considered
+    assert item.wait_until is None
+    assert item.reasons == (
+        "windows[0] five_hour at 96% >= stop_at 95% until 2026-12-10T21:03:24Z",
+        "1 of 1 jobs running; re-plan when one ends",
+    )
+
+
+def test_one_of_two_blocking_windows_without_reset_holds():
+    report = rep("claude", win("five_hour", 96, 2), win("seven_day", 99.5, None))
+    p = run_plan(role(CLAUDE), {"claude": report})
+    assert p.decision is Decision.HOLD and "no reset time reported for windows[1] seven_day" in p.reasons[0]
+
+
+def test_group_limits_the_windows_that_count():
+    report = rep(
+        "gemini",
+        win("weekly", 99.92, 80, group="Gemini Models"),
+        win("weekly", 0, None, group="Claude and GPT models"),
+    )
+    neon = Candidate("gemini", "neon", "high", group="Gemini Models")
+    agy_claude = Candidate("gemini", "opus", "high", group="Claude and GPT models")
+    assert run_plan(role(neon), {"gemini": report}).decision is Decision.WAIT
+    assert run_plan(role(agy_claude), {"gemini": report}).decision is Decision.RUN
+
+
+def test_candidate_without_group_on_a_multi_pool_reading_holds():
+    # B2: with several pools the planner never guesses which one a model uses.
+    report = rep("gemini", win("weekly", 10, 80, group="Gemini Models"), win("weekly", 0, None, group="3p"))
+    p = run_plan(role(GEMINI), {"gemini": report})
+    assert p.decision is Decision.HOLD
+    assert p.reasons == ("gemini/neon: gemini reports 2 group(s); the candidate must name one",)
+
+
+def test_ungrouped_candidate_is_never_judged_on_a_pool():
+    # Even a reading with a single pool may be the wrong pool for the model: an ungrouped candidate holds.
+    other_pool = rep(
+        "gemini",
+        win("weekly", 0, None, group="Claude and GPT models"),
+        win("five_hour", 0, None, group="Claude and GPT models"),
+    )
+    p = run_plan(role(GEMINI), {"gemini": other_pool})
+    assert p.decision is Decision.HOLD
+    assert p.reasons == ("gemini/neon: gemini reports 1 group(s); the candidate must name one",)
+    # Ungrouped windows (Claude's) are still judged without a group.
+    claude = rep("claude", win("five_hour", 10, 2), win("seven_day", 10, 50))
+    assert run_plan(role(CLAUDE), {"claude": claude}).decision is Decision.RUN
+
+
+def test_group_urgency_uses_only_that_pool():
+    # B2: Sol's ranking case. Neon's own pool (10% used, due in 1h) scores 90 and beats Codex (2.5).
+    report = rep("gemini", win("weekly", 10, 1, group="Gemini Models"), win("weekly", 80, 100, group="3p"))
+    neon = Candidate("gemini", "neon", "high", group="Gemini Models")
+    reports = {"gemini": report, "codex": rep("codex", win("weekly", 50, 20))}
+    p = run_plan(role(CODEX, neon), reports)
+    assert p.candidate == neon and p.considered[1].urgency.per_hour == pytest.approx(90)
+
+
+def test_group_without_ungrouped_windows():
+    # Ungrouped windows don't belong to a named pool, so a named group sees only its own windows.
+    report = rep("claude", win("five_hour", 10, 2), win("seven_day", 10, 50))
+    named = Candidate("claude", "opus", "high", group="Gemini Models")
+    assert run_plan(role(named), {"claude": report}).decision is Decision.HOLD
+
+
+def test_group_with_no_windows_holds():
+    neon = Candidate("gemini", "neon", "high", group="Nope")
+    p = run_plan(role(neon), {"gemini": rep("gemini", win("weekly", 1, 80, group="Gemini Models"))})
+    assert p.decision is Decision.HOLD and "no windows in group 'Nope'" in p.reasons[0]
+
+
+# Rule 2: urgency ----------------------------------------------------------------------------------------------
+
+
+def test_urgency_formula_and_worked_example():
+    # README's worked example: deadlines at the free reset (100 / 60h) and the weekly reset (160 / 100h).
+    claude = urgency([win("seven_day", 40, 100)], [FreeReset("claude", h(60))], "claude", NOW)
+    assert (claude.at_risk, claude.deadline) == (100, h(60))
+    assert claude.per_hour == pytest.approx(100 / 60)
+    codex = urgency([win("weekly", 55, 45)], [], "codex", NOW)
+    assert (codex.at_risk, codex.deadline, codex.per_hour) == (45, h(45), pytest.approx(1.0))
+    assert urgency([win("seven_day", 40, 100)], [], "claude", NOW).per_hour == pytest.approx(0.6)
+
+
+@pytest.mark.parametrize("later_reset", [True, False])
+def test_later_free_reset_does_not_inflate_an_earlier_deadline(later_reset):
+    # B6, Sol's scenario: Claude has 30 weekly points through +6h and free resets at +1h (and +5h); Codex has
+    # 90 points expiring at +30m. The old formula scored Claude 230/h (130/h without the +5h reset).
+    resets = [FreeReset("claude", h(1))] + ([FreeReset("claude", h(5))] if later_reset else [])
+    reports = {
+        "claude": rep("claude", win("seven_day", 70, 6), win("five_hour", 0, 5)),
+        "codex": rep("codex", win("weekly", 10, 0.5)),
+    }
+    p = run_plan(role(CLAUDE, CODEX), reports, free_resets=resets)
+    assert p.candidate == CODEX
+    claude, codex = (item.urgency for item in p.considered)
+    assert (claude.per_hour, claude.deadline, claude.at_risk) == (pytest.approx(100), h(1), 100)
+    assert codex.per_hour == pytest.approx(180)
+
+
+def test_higher_urgency_wins_over_candidate_order():
+    reports = {"codex": rep("codex", win("weekly", 90, 100)), "gemini": rep("gemini", win("weekly", 10, 10))}
+    p = run_plan(role(CODEX, GEMINI), reports)
+    assert p.candidate == GEMINI
+    assert verdicts(p) == ["outranked", "run"]
+    assert "urgency 0.1 < 9 pts/h of gemini/neon" in p.considered[0].reasons[0]
+
+
+def test_equal_urgency_keeps_candidate_order():
+    reports = {"codex": rep("codex", win("weekly", 55, 45)), "gemini": rep("gemini", win("weekly", 20, 80))}
+    p = run_plan(role(GEMINI, CODEX), reports)
+    assert p.candidate == GEMINI and verdicts(p) == ["run", "outranked"]
+    assert "comes first in the role's order" in p.considered[1].reasons[0]
+    assert run_plan(role(CODEX, GEMINI), reports).candidate == CODEX
+
+
+def test_same_provider_candidates_keep_order():
+    astra = Candidate("codex", "astra", "high")
+    p = run_plan(role(CODEX, astra), {"codex": rep("codex", win("weekly", 10, 50))})
+    assert p.candidate == CODEX and verdicts(p) == ["run", "outranked"]
+
+
+def test_free_reset_before_weekly_reset_counts():
+    reports = {
+        "claude": rep("claude", win("seven_day", 40, 100), win("five_hour", 0, 5)),
+        "codex": rep("codex", win("weekly", 0, 100)),
+    }
+    without = run_plan(role(CODEX, CLAUDE), reports)
+    assert without.candidate == CODEX  # 100/100 = 1 > 60/100 = 0.6
+    with_reset = run_plan(role(CODEX, CLAUDE), reports, free_resets=[FreeReset("claude", h(60))])
+    assert with_reset.candidate == CLAUDE  # 100/60 = 1.67
+    assert with_reset.considered[1].urgency.deadline == h(60)
+
+
+def test_free_reset_expiring_after_weekly_reset_is_not_counted():
+    u = urgency([win("weekly", 40, 50)], [FreeReset("codex", h(51))], "codex", NOW)
+    assert (u.at_risk, u.deadline) == (60, h(50))
+
+
+def test_free_reset_expiring_exactly_at_weekly_reset_is_not_counted():
+    u = urgency([win("weekly", 40, 50)], [FreeReset("codex", h(50))], "codex", NOW)
+    assert u.at_risk == 60
+
+
+def test_free_reset_expiring_exactly_now_is_not_counted():
+    u = urgency([win("weekly", 40, 50)], [FreeReset("codex", NOW)], "codex", NOW)
+    assert (u.at_risk, u.deadline) == (60, h(50))
+
+
+def test_expired_or_other_provider_free_resets_are_not_counted():
+    resets = [FreeReset("codex", h(-1)), FreeReset("claude", h(10))]
+    u = urgency([win("weekly", 40, 50)], resets, "codex", NOW)
+    assert (u.at_risk, u.deadline) == (60, h(50))
+
+
+def test_each_deadline_counts_resets_expiring_by_it():
+    # Deadlines: +20h (100 / 20 = 5), +30h (200 / 30 = 6.67), weekly +100h (250 / 100 = 2.5).
+    resets = [FreeReset("claude", h(30)), FreeReset("claude", h(20))]
+    u = urgency([win("seven_day", 50, 100)], resets, "claude", NOW)
+    assert (u.at_risk, u.deadline, u.per_hour) == (200, h(30), pytest.approx(200 / 30))
+
+
+def test_fullest_weekly_window_binds():
+    windows = [win("weekly", 10, 20, group="a"), win("weekly", 70, 100, group="b")]
+    u = urgency(windows, [], "codex", NOW)
+    assert (u.at_risk, u.deadline) == (30, h(100))
+
+
+def test_no_weekly_window_ranks_after_providers_with_one():
+    reports = {"claude": rep("claude", win("five_hour", 10, 2)), "codex": rep("codex", win("weekly", 98, 100))}
+    p = run_plan(role(CLAUDE, CODEX), reports)
+    assert p.candidate == CODEX
+    assert "has no weekly window" in p.considered[0].reasons[0]
+    assert urgency([win("weekly", 10, None)], [], "codex", NOW) is None
+
+
+def test_no_weekly_windows_anywhere_ranks_by_order():
+    reports = {"claude": rep("claude", win("five_hour", 10, 2)), "gemini": rep("gemini", win("five_hour", 1, 2))}
+    p = run_plan(role(GEMINI, CLAUDE), reports)
+    assert p.candidate == GEMINI and "ranked by candidate order" in p.reasons[0]
+
+
+# Rule 3 and role options --------------------------------------------------------------------------------------
+
+
+def test_runnable_candidate_beats_waiting_and_vetoed_ones():
+    reports = {
+        "codex": rep("codex", win("weekly", 100, 45)),
+        "claude": rep("claude", win("five_hour", 99, 2)),
+        "gemini": rep("gemini", win("weekly", 10, 80)),
+    }
+    p = run_plan(role(CODEX, CLAUDE, GEMINI), reports)
+    assert p.candidate == GEMINI and verdicts(p) == ["veto", "wait", "run"]
+
+
+def test_earliest_wait_among_candidates():
+    reports = {"claude": rep("claude", win("five_hour", 99, 2)), "gemini": rep("gemini", win("five_hour", 99, 1))}
+    p = run_plan(role(CLAUDE, GEMINI), reports)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(1))
+
+
+def test_wait_without_time_hides_other_times():
+    reports = {"claude": rep("claude", win("five_hour", 99, 2)), "codex": rep("codex", win("weekly", 1, 50))}
+    policies = {"codex": ProviderPolicy(max_concurrent=1)}
+    p = run_plan(role(CLAUDE, CODEX), reports, policies, running={"codex": 1})
+    assert (p.decision, p.wait_until) == (Decision.WAIT, None)
+
+
+def test_any_hold_beats_waits_and_vetoes():
+    reports = {
+        "codex": rep("codex", win("weekly", 100, 45)),
+        "claude": rep("claude", status=Status.STALE),
+        "gemini": rep("gemini", win("weekly", 99.92, 80)),
+    }
+    policies = {"gemini": ProviderPolicy(stop_at={"weekly": 99})}
+    p = run_plan(role(CODEX, CLAUDE, GEMINI), reports, policies)
+    assert (p.decision, p.wait_until) == (Decision.HOLD, None)
+    assert verdicts(p) == ["veto", "hold", "wait"]
+    assert p.considered[2].wait_until == h(80)
+
+
+def test_all_vetoed():
+    reports = {"codex": rep("codex", win("weekly", 100, 45)), "gemini": rep("gemini", win("weekly", 100, 80))}
+    p = run_plan(role(CODEX, GEMINI), reports)
+    assert p.decision is Decision.VETO and len(p.reasons) == 2
+
+
+def test_veto_and_wait_gives_wait():
+    reports = {"codex": rep("codex", win("weekly", 100, 45)), "claude": rep("claude", win("five_hour", 99, 2))}
+    p = run_plan(role(CODEX, CLAUDE), reports)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, h(2))
+
+
+def test_role_without_allow_wait_holds_instead():
+    p = run_plan(role(CLAUDE, allow_wait=False), {"claude": rep("claude", win("five_hour", 99, 2))})
+    assert (p.decision, p.wait_until) == (Decision.HOLD, None)
+    assert "does not allow waiting" in p.reasons[0] and "earliest start 2026-12-10T21:03:24Z" in p.reasons[0]
+
+
+def test_exclude_drops_models_case_insensitively():
+    reports = {"codex": rep("codex", win("weekly", 1, 50)), "claude": rep("claude", win("seven_day", 1, 50))}
+    p = run_plan(role(CODEX, CLAUDE, exclude_authors=True), reports, exclude=["SOL"])
+    assert p.candidate == CLAUDE and verdicts(p) == ["excluded", "run"]
+
+
+def test_exclude_ignored_without_exclude_authors():
+    p = run_plan(role(CODEX), {"codex": rep("codex", win("weekly", 1, 50))}, exclude=["sol"])
+    assert p.candidate == CODEX
+    assert p.reasons[0] == "--exclude ignored: role r does not set exclude_authors = true"
+
+
+def test_all_excluded_holds():
+    p = run_plan(role(CODEX, exclude_authors=True), {"codex": rep("codex", win("weekly", 1, 50))}, exclude=["sol"])
+    assert p.decision is Decision.HOLD and p.reasons == ("every candidate is excluded",)
+
+
+def test_empty_role_holds():
+    p = run_plan(role(), {})
+    assert p.decision is Decision.HOLD and p.reasons == ("role r has no candidates",)
+
+
+def test_plan_to_dict_shape():
+    reports = {"codex": rep("codex", win("weekly", 100, 45)), "gemini": rep("gemini", win("weekly", 20, 80))}
+    doc = plan_to_dict(run_plan(role(CODEX, GEMINI), reports))
+    assert set(doc) == {"role", "decision", "provider", "model", "effort", "wait_until", "reasons", "considered"}
+    assert (doc["decision"], doc["provider"], doc["model"], doc["effort"]) == ("run", "gemini", "neon", "high")
+    assert doc["considered"][0]["decision"] == "veto"
+    assert doc["considered"][1]["urgency"] == {
+        "per_hour": 1.0,
+        "at_risk": 80.0,
+        "deadline": "2026-12-14T03:03:24Z",
+    }
+
+
+def test_planning_is_deterministic():
+    reports = {"codex": rep("codex", win("weekly", 55, 45)), "gemini": rep("gemini", win("weekly", 20, 80))}
+    assert run_plan(role(CODEX, GEMINI), reports) == run_plan(role(CODEX, GEMINI), reports)
+
+
+def test_now_is_respected():
+    later = NOW + timedelta(hours=3)
+    p = plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 99, 2))}, {}, [], {}, later)
+    assert p.decision is Decision.HOLD  # the five-hour window reset before `later`
+    assert datetime(2026, 12, 10, 21, 3, 24, tzinfo=UTC) < later
+    assert Verdict.HOLD in [c.verdict for c in p.considered]
+
+
+def test_reasons_carry_no_vendor_text():
+    # Threat model: reasons use positions and our normalized names, never vendor group names, window names or
+    # bucket ids. "Pool X" and "odd_window" stand in for vendor-chosen text.
+    secret = "Pool X"
+    report = rep(
+        "codex",
+        win("weekly", 100, 45, group=secret),
+        win("odd_window", 100, 45, group=secret),
+        win("five_hour", 99, None, group=secret),
+        details={f"{secret}.spend_control_reached": True},
+    )
+    cands = (Candidate("codex", "a", "high", group=secret), Candidate("codex", "b", "high"))
+    vetoed = run_plan(role(*cands), {"codex": report})
+    assert vetoed.considered[0].reasons == (
+        "windows[0] weekly at 100%: further use draws on credits",
+        "windows[1] at 100%: further use draws on credits",
+        "vendor reports spend_control_reached on another bucket",
+    )
+    allowed = {"codex": ProviderPolicy(allow_credits=True, stop_at={"weekly": 101, "odd_window": 101})}
+    held = run_plan(role(cands[0]), {"codex": report}, allowed)
+    two_pools = rep("codex", win("weekly", 1, 45, group=secret), win("weekly", 1, 45, group="Pool Y"))
+    for p in (vetoed, held, run_plan(role(cands[1]), {"codex": two_pools})):
+        text = " ".join([*p.reasons, *(r for item in p.considered for r in item.reasons)])
+        assert "Pool" not in text and "odd_window" not in text, text

@@ -1,6 +1,6 @@
 # quota-router: rules for coding agents
 
-`quota-router` reads AI coding plans' vendor-reported usage limits and (from PR 2) plans which model to use next.
+`quota-router` reads AI coding plans' vendor-reported usage limits and plans which model to use next.
 See README.md for the commands, sensors and JSON schema.
 
 ## Threat model
@@ -28,6 +28,9 @@ See README.md for the commands, sensors and JSON schema.
 - **Pure core, thin I/O.** Parsers take bytes or dicts plus `now` and return data. Only the adapter edge
   (`sensors/_proc.py`, the file read in `sensors/claude.py`, the probe cache in `sensors/claude_probe.py`)
   touches the system; every subprocess has a timeout.
+- **The planner is a pure rule.** `planner.plan()` takes reports, limits, free resets, running counts and `now`
+  and reads nothing else. No LLM, no burn-rate history, no job-cost estimates: when unsure, `hold` or `wait`.
+  The rule in README.md ("Decision rule") and the code change together, with a test per branch.
 - **No vendor credentials.** Never read or forward Claude.ai, ChatGPT or Google tokens, and never call vendor
   HTTP endpoints directly. Don't wrap `agy -p` or other commands that spend model quota; the only exception is
   the opt-in, cached Claude probe (`claude -p`, off by default).
