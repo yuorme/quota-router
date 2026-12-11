@@ -53,6 +53,18 @@ def test_add_validation(conn, fields, needle):
         ledger.add(conn, entry(**fields), prices=PRICES, now=T0, actor="web")
 
 
+@pytest.mark.parametrize("name", ["pr", "issue"])
+def test_pr_and_issue_start_at_one(conn, name):
+    with pytest.raises(ledger.LedgerError, match=f"{name} must be a whole number of at least 1"):
+        ledger.add(conn, entry(**{name: 0}), prices=PRICES, now=T0, actor="web")
+    e = ledger.add(conn, entry(**{name: 1}), prices=PRICES, now=T0, actor="web")
+    assert e[name] == 1
+    with pytest.raises(ledger.LedgerError, match=f"{name} must be a whole number of at least 1"):
+        ledger.edit(conn, e["id"], {name: 0}, prices=PRICES, now=T0, actor="web")
+    # Other counts still start at 0.
+    assert ledger.add(conn, entry(tokens=0, blockers=0, round=0), prices=PRICES, now=T0, actor="web")["round"] == 0
+
+
 def test_add_requires_fields(conn):
     with pytest.raises(ledger.LedgerError, match="model is required"):
         ledger.add(conn, {"repo": "o/r", "kind": "code", "provider": "codex"}, prices=PRICES, now=T0, actor="web")

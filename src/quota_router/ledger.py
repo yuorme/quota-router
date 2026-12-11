@@ -60,8 +60,9 @@ def _check(name: str, value: object) -> object:
             raise LedgerError(f"{name} must be a non-empty string of at most {MAX_TEXT} characters")
         return value
     if kind == "count":
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**53:
-            raise LedgerError(f"{name} must be a whole number of at least 0, got {value!r}")
+        low = 1 if name in ("pr", "issue") else 0  # GitHub numbers start at 1 (the page's form agrees)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value < 2**53:
+            raise LedgerError(f"{name} must be a whole number of at least {low}, got {value!r}")
         return value
     if kind == "kind":
         if value not in KINDS:

@@ -1,6 +1,8 @@
 import contextlib
+import fcntl
 import http.client
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -12,6 +14,7 @@ import pytest
 
 from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router import store
+from quota_router._lock import lock_path
 from quota_router.commands import Paths
 from quota_router.free_resets import load_free_resets
 from quota_router.model import ProviderReport, Status, Window
@@ -447,6 +450,8 @@ def test_ledger_endpoints(client):
     review = {**body, "kind": "review", "tokens": 500000, "blockers": 1, "verdict": "request_changes"}
     client.request("POST", "/api/ledger", review)
     assert client.request("POST", "/api/ledger", {**body, "kind": "nap"})[0] == 400
+    for zero in ({"pr": 0}, {"issue": 0}):  # the form's min is 1 too
+        assert client.request("POST", "/api/ledger", {**body, **zero})[0] == 400
     status, _, doc = client.get("/api/ledger?repo=o/r&pr=3")
     assert status == 200 and [x["kind"] for x in doc["entries"]] == ["review", "code"]
     assert client.get("/api/ledger?pr=x")[0] == 400
@@ -598,6 +603,40 @@ def test_successful_changes_have_no_audit_error(client):
     ]
 
 
+def lock_is_held(path: Path) -> bool:
+    """Whether someone holds `<path>.lock`. A second open file description can't take an flock that is held, even
+    in the same process."""
+    fd = os.open(lock_path(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_audit_rows_are_written_under_the_file_lock(env, client):
+    """Each audit row is written while the file's lock is still held, so audit rows follow the writes' order."""
+    overrides, resets = env / "overrides.json", env / "free-resets.toml"
+    real_audit, seen = client.app.audit, []
+
+    def probing_audit(action, target, old, new):
+        seen.append((action, lock_is_held(overrides if action.startswith("settings") else resets)))
+        real_audit(action, target, old, new)
+
+    client.app.audit = probing_audit
+    assert client.request("PATCH", "/api/settings", {"key": "claude.probe", "value": True})[0] == 200
+    body = {"provider": "codex", "expires_at": "2026-12-15T00:00:00Z"}
+    assert client.request("POST", "/api/free-resets", body)[0] == 200
+    assert client.request("POST", "/api/free-resets/use", {"provider": "codex"})[0] == 200
+    assert seen == [("settings.set", True), ("free_resets.add", True), ("free_resets.use", True)]
+    # The probe tells the difference: once the requests are done, neither lock is held.
+    assert not lock_is_held(overrides) and not lock_is_held(resets)
+
+
 # Literal expectations, independent of the server's CSP constant.
 CSP_DIRECTIVES = (
     "default-src 'self'",
@@ -703,6 +742,19 @@ def test_short_body_is_refused(client):
         + b"\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{}",
     )  # fmt: skip
     assert resp.status == 400 and "shorter" in json.loads(body)["error"]
+
+
+@pytest.mark.parametrize("te", [b"chunked", b"gzip, chunked"])
+def test_chunked_with_content_length_is_refused(client, te):
+    """Both framing headers at once is the request-smuggling shape: refuse it rather than pick one."""
+    resp, body = raw_request(
+        client,
+        b"POST /api/refresh HTTP/1.1\r\nHost: " + client.host.encode() + b"\r\nX-QR-Token: " + TOKEN.encode()
+        + b"\r\nContent-Type: application/json\r\nTransfer-Encoding: " + te + b"\r\nContent-Length: 2"
+        + b"\r\nConnection: close\r\n\r\n{}",
+    )  # fmt: skip
+    assert resp.status == 411 and "chunked" in json.loads(body)["error"]
+    assert all(p["recorded_at"] is None for p in client.get("/api/status")[2]["providers"])  # no refresh ran
 
 
 def test_json_object_bodies_are_accepted(client):

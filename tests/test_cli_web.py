@@ -8,10 +8,11 @@ from datetime import timedelta
 
 import pytest
 
-from conftest import NOW
+from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router import agent, cli, store
 from quota_router.commands import Paths
 from quota_router.model import ProviderReport, Status, Window
+from quota_router.sensors import gemini
 
 
 def ok(provider):
@@ -49,6 +50,24 @@ def test_record_saves_every_provider(tmp_path, capsys):
     assert [tuple(r) for r in rows][-3:] == [("claude", "ok"), ("codex", "ok"), ("gemini", "unknown")]
 
 
+def test_record_lone_surrogate_makes_only_that_provider_unknown(tmp_path, capsys):
+    raw = fixture_bytes("gemini", "live.json")
+    bad = raw.replace(b'"Gemini Models"', b'"\\ud800 Models"', 1)
+    assert bad != raw
+
+    def gemini_sensor(cfg, now):
+        return gemini.parse_usage(bad, now=now, max_age_seconds=MAX_AGE)
+
+    db = tmp_path / "q.db"
+    assert cli.main(["record"], now=NOW, sensors={**ALL_OK, "gemini": gemini_sensor}, db_path=db) == 3
+    with store.opened(db) as conn:
+        rows = conn.execute("SELECT provider, status FROM snapshots ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [("claude", "ok"), ("codex", "ok"), ("gemini", "unknown")]
+    # The same fixture with its name intact records as ok.
+    good = {**ALL_OK, "gemini": lambda cfg, now: gemini.parse_usage(raw, now=now, max_age_seconds=MAX_AGE)}
+    assert cli.main(["record"], now=NOW, sensors=good, db_path=db) == 0
+
+
 def test_record_default_db_is_in_state_dir(tmp_path):
     assert cli.main(["record"], now=NOW, sensors=ALL_OK) == 0
     assert (tmp_path / "state" / "quota-router" / "quota.db").is_file()
@@ -83,6 +102,8 @@ def test_ledger_cli(tmp_path, capsys):
         "add", "--repo", "o/r", "--kind", "code", "--provider", "codex", "--model", "m", "--tokens", "-1"
     )
     assert code == 2 and "tokens" in out.err
+    code, out = run("add", "--repo", "o/r", "--kind", "code", "--provider", "codex", "--model", "m", "--pr", "0")
+    assert code == 2 and "pr must be a whole number of at least 1" in out.err
     code, out = run("edit", "99", "--note", "x")
     assert code == 2 and "no ledger entry 99" in out.err
     code, out = run("rm", str(entry["id"]))
