@@ -202,14 +202,26 @@ export function decisionBadge(decision) {
 }
 
 let toastTimer = null;
-export function toast(message, isError = false) {
+// tone: false (info), true (error) or "warn" (the change happened, but something about it needs attention).
+export function toast(message, tone = false) {
   const t = document.getElementById("toast");
   if (!t) return;
+  const isError = tone === true;
+  const isWarn = tone === "warn";
   t.textContent = message;
   t.classList.toggle("toast-error", isError);
+  t.classList.toggle("toast-warn", isWarn);
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     t.hidden = true;
-  }, isError ? 7000 : 3500);
+  }, isError || isWarn ? 7000 : 3500);
+}
+
+// A saved change's toast. The server answers 200 with `audit_error` when the change was saved but its audit row
+// was not written: the change still reads as saved, with a warning.
+export function toastSaved(message, response) {
+  const problem = response && typeof response.audit_error === "string" ? response.audit_error : null;
+  if (problem) toast(`${message} Warning: ${problem}.`, "warn");
+  else toast(message);
 }

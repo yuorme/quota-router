@@ -197,15 +197,17 @@ JS = STATIC / "js"
 
 def run_node(tmp_path: Path, body: str) -> dict:
     """Run an ES module that imports the page's modules and prints one JSON result."""
-    if NODE is None:
-        pytest.skip("node is not installed")
     imports = "\n".join(
         f'import * as {name} from "{(JS / f"{name}.js").as_uri()}";' for name in ("fmt", "forms", "audit", "api")
     )
+    return _run_script(tmp_path, f"{imports}\nconst out = {{}};\n{body}\nconsole.log(JSON.stringify(out));\n")
+
+
+def _run_script(tmp_path: Path, source: str) -> dict:
+    if NODE is None:
+        pytest.skip("node is not installed")
     script = tmp_path / "check.mjs"
-    script.write_text(
-        f"{imports}\nconst out = {{}};\n{body}\nconsole.log(JSON.stringify(out));\n", encoding="utf-8"
-    )
+    script.write_text(source, encoding="utf-8")
     proc = subprocess.run(
         [NODE, str(script)],
         capture_output=True,
@@ -359,3 +361,399 @@ def test_every_mutation_sends_json_content_type_and_object_body(tmp_path: Path) 
     get = next(c for c in out["calls"] if c["method"] == "GET")
     assert get["body"] is None and "X-QR-Token" not in get["headers"]
     assert out["empty"] == "{}" and out["rejects"] == [True, True, True]
+
+
+# --- the whole page (main.js and its sections) on a small fake DOM, with fetch answered per route ------------
+
+# Just enough DOM for the page's modules: elements, text, attributes, classes, events, forms by control name,
+# and attribute selectors. getElementById creates a plain element for ids the test didn't build.
+PAGE_PRELUDE = r"""
+class FakeNode {
+  constructor() { this.childNodes = []; this.parentNode = null; }
+  get textContent() { return this.childNodes.map((c) => c.textContent).join(""); }
+  set textContent(v) {
+    this.replaceChildren();
+    if (v !== null && v !== undefined && v !== "") this.append(String(v));
+  }
+  append(...nodes) {
+    for (const n of nodes.flat()) {
+      const node = n instanceof FakeNode ? n : new FakeText(String(n));
+      if (node.parentNode) node.parentNode.childNodes = node.parentNode.childNodes.filter((c) => c !== node);
+      node.parentNode = this;
+      this.childNodes.push(node);
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
+    this.append(...nodes);
+  }
+}
+class FakeText extends FakeNode {
+  constructor(text) { super(); this.data = text; }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = String(v); }
+}
+function descendants(root) {
+  const out = [];
+  const walk = (n) => { for (const c of n.childNodes) if (c instanceof FakeElement) { out.push(c); walk(c); } };
+  walk(root);
+  return out;
+}
+function matches(e, selector) {
+  // The last compound selector only (descendant combinators are ignored); brackets may hold spaces.
+  const last = /((?:\[[^\]]*\]|[^\s[])+)$/.exec(selector.trim())[1];
+  if (last.startsWith("#")) return e.id === last.slice(1);
+  const m = /^([a-z]*)((?:\[[^\]]+\])*)$/i.exec(last);
+  if (!m) return false;
+  if (m[1] && e.localName !== m[1].toLowerCase()) return false;
+  for (const [, k, v] of m[2].matchAll(/\[([^=\]]+)(?:=["']?([^"'\]]*)["']?)?\]/g)) {
+    if (!e.hasAttribute(k)) return false;
+    if (v !== undefined && e.getAttribute(k) !== v) return false;
+  }
+  return true;
+}
+class FakeElement extends FakeNode {
+  constructor(tag) {
+    super();
+    this.localName = tag.toLowerCase();
+    this.attrs = new Map();
+    this.listeners = {};
+    this.className = "";
+    this.style = {};
+    this.dataset = {};
+    this.value = "";
+    this.checked = false;
+    this.disabled = false;
+    this.hidden = false;
+    this.open = false;
+    this.clientWidth = 320;
+  }
+  get id() { return this.getAttribute("id") ?? ""; }
+  setAttribute(k, v) {
+    v = String(v);
+    if (k === "class") this.className = v;
+    else this.attrs.set(k, v);
+    if (k === "checked") this.checked = true;
+    if (k === "value") this.value = v;
+  }
+  getAttribute(k) { return k === "class" ? this.className : (this.attrs.get(k) ?? null); }
+  hasAttribute(k) { return k === "class" ? this.className !== "" : this.attrs.has(k); }
+  removeAttribute(k) { this.attrs.delete(k); }
+  get classList() {
+    const self = this;
+    const list = () => self.className.split(/\s+/).filter(Boolean);
+    return {
+      contains: (c) => list().includes(c),
+      add: (...cs) => { self.className = [...new Set([...list(), ...cs])].join(" "); },
+      remove: (...cs) => { self.className = list().filter((c) => !cs.includes(c)).join(" "); },
+      toggle: (c, force) => {
+        const want = force === undefined ? !list().includes(c) : Boolean(force);
+        self.className = (want ? [...new Set([...list(), c])] : list().filter((x) => x !== c)).join(" ");
+        return want;
+      },
+    };
+  }
+  addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+  removeEventListener() {}
+  // Fire an event; resolves once every (async) listener has finished.
+  fire(type) {
+    const ev = { type, target: this, currentTarget: this, preventDefault() {} };
+    return Promise.all((this.listeners[type] ?? []).map((fn) => fn(ev)));
+  }
+  get elements() {
+    return { namedItem: (n) => descendants(this).find((e) => e.getAttribute("name") === n) ?? null };
+  }
+  reset() { for (const e of descendants(this)) if (e.hasAttribute("name")) e.value = ""; }
+  querySelectorAll(selector) { return descendants(this).filter((e) => matches(e, selector)); }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+const body = new FakeElement("body");
+function byId(id) {
+  let found = descendants(body).find((e) => e.id === id);
+  if (!found) {
+    found = new FakeElement("div");
+    found.setAttribute("id", id);
+    body.append(found);
+  }
+  return found;
+}
+function addForm(id, names, values = {}) {
+  const form = new FakeElement("form");
+  form.setAttribute("id", id);
+  for (const name of names) {
+    const input = new FakeElement("input");
+    input.setAttribute("name", name);
+    input.value = values[name] ?? "";
+    form.append(input);
+  }
+  const submit = new FakeElement("button");
+  submit.setAttribute("type", "submit");
+  form.append(submit);
+  body.append(form);
+  return form;
+}
+const LEDGER_NAMES = ["id", "repo", "pr", "issue", "kind", "round", "provider", "model", "effort", "tokens",
+  "usd_estimate", "verdict", "blockers", "started_at", "ended_at", "note"];
+addForm("ledger-form", LEDGER_NAMES);
+addForm("free-add-form", ["provider", "expires_at", "note"]);
+addForm("free-use-form", ["provider"], { provider: "claude" });
+
+globalThis.Node = FakeNode;
+globalThis.window = globalThis;
+globalThis.document = {
+  body,
+  documentElement: new FakeElement("html"),
+  visibilityState: "visible",
+  createElement: (tag) => new FakeElement(tag),
+  createElementNS: (_ns, tag) => new FakeElement(tag),
+  createTextNode: (text) => new FakeText(String(text)),
+  getElementById: byId,
+  querySelector: (s) => (s.startsWith("meta") ? { content: "tok" } : body.querySelector(s)),
+  querySelectorAll: (s) => body.querySelectorAll(s),
+  addEventListener() {},
+};
+globalThis.confirm = () => true;
+globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+globalThis.matchMedia = () => ({ matches: false, addEventListener() {} });
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+globalThis.requestAnimationFrame = () => 0;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setInterval = () => 0; // no polling in tests
+globalThis.setTimeout = () => 0; // the toast's auto-hide
+globalThis.clearTimeout = () => {};
+globalThis.FormData = class {
+  constructor(form) { this.form = form; }
+  get(n) { return this.form.elements.namedItem(n)?.value ?? null; }
+};
+
+// fetch, answered per "METHOD /path"; a route may return a promise to hold its reply.
+const NOW = "2026-12-10T20:00:00Z";
+const calls = [];
+const routes = {
+  "GET /api/status": () => ({ now: NOW, schema_version: 1, providers: [], plans: [] }),
+  "GET /api/settings": () => ({ settings: [], overrides_path: "/tmp/overrides.json" }),
+  "GET /api/history": () => ({ now: NOW, range: "7d", series: [], credits: [] }),
+  "GET /api/resets": () => ({ now: NOW, windows: [], free_resets: [] }),
+  "GET /api/audit": () => ({ entries: [] }),
+  "GET /api/ledger/rollup": () => ({ prs: [] }),
+  "GET /api/ledger": () => ({ entries: [] }),
+};
+globalThis.fetch = async (url, init = {}) => {
+  const method = init.method ?? "GET";
+  const path = String(url).split("?")[0];
+  calls.push({ method, path, body: init.body ?? null });
+  const route = routes[`${method} ${path}`];
+  if (!route) return { ok: false, status: 404, text: async () => JSON.stringify({ error: `no route ${path}` }) };
+  const data = await route(init);
+  if (data && data.httpStatus) {
+    return { ok: false, status: data.httpStatus, text: async () => JSON.stringify({ error: data.error }) };
+  }
+  return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+};
+const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
+const held = () => {
+  let release;
+  const promise = new Promise((r) => { release = r; });
+  return { promise, release };
+};
+const statusCalls = () => calls.filter((c) => c.method === "GET" && c.path === "/api/status").length;
+const loadPage = async () => { await import(MAIN_URL); await flush(); };
+const out = {};
+"""
+
+
+def run_page(tmp_path: Path, body: str) -> dict:
+    """Load the real page (main.js) on the fake DOM after `body`'s set-up; `body` drives it and fills `out`."""
+    prelude = PAGE_PRELUDE.replace("MAIN_URL", json.dumps((JS / "main.js").as_uri()))
+    return _run_script(tmp_path, f"{prelude}\n{body}\nconsole.log(JSON.stringify(out));\n")
+
+
+PLAN_STATUS = """
+const plan = (decision, provider) => ({ now: NOW, schema_version: 1, providers: [], plans: [{ project: "p",
+  role: "coder", decision, provider, model: provider ? "gpt-6.2-sol" : null, effort: provider ? "high" : null,
+  wait_until: null, reasons: [] }] });
+"""
+
+
+def test_setting_change_marks_plans_updating_and_reloads_status(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + """
+        let allow = true;
+        let reply = () => plan("run", "codex");
+        routes["GET /api/status"] = () => reply();
+        routes["GET /api/settings"] = () => ({ overrides_path: "/x", settings: [
+          { key: "providers.codex.allow_credits", value: allow, source: "override", type: "bool" }] });
+        routes["PATCH /api/settings"] = (init) => {
+          allow = JSON.parse(init.body).value;
+          return { key: "providers.codex.allow_credits", value: allow, source: "override", type: "bool",
+            audit_error: "change saved, but its audit entry was not written (OperationalError)" };
+        };
+        await loadPage();
+        const plans = byId("plans");
+        out.before = plans.textContent;
+        const box = byId("settings-list");
+        const checkbox = () => box.querySelector("input[type=checkbox]");
+
+        // Turn credits off; hold the status reply to see what the page shows meanwhile.
+        const gate = held();
+        reply = () => gate.promise.then(() => plan("veto", null));
+        const seen = statusCalls();
+        checkbox().checked = false;
+        checkbox().fire("change");
+        await flush();
+        out.during = plans.textContent;
+        out.reloaded = statusCalls() - seen;
+        out.toast = byId("toast").textContent;
+        out.toastWarn = byId("toast").classList.contains("toast-warn");
+        gate.release();
+        await flush();
+        out.after = plans.textContent;
+
+        // A refused change leaves the plans alone and doesn't reload the status.
+        routes["PATCH /api/settings"] = () => ({ httpStatus: 400, error: "nope" });
+        const before = statusCalls();
+        checkbox().checked = true;
+        checkbox().fire("change");
+        await flush();
+        out.refused = plans.textContent;
+        out.refusedReloads = statusCalls() - before;
+        """,
+    )
+    assert out["before"] == "coderrunCodex · gpt-6.2-sol · high"
+    assert out["reloaded"] == 1
+    assert out["during"] == "coderupdating…"  # never the old "run" while the new status is on its way
+    assert out["after"] == "coderveto"
+    assert out["toastWarn"]
+    assert out["toast"].startswith("providers.codex.allow_credits saved. Warning: change saved")
+    assert out["refused"] == "coderveto" and out["refusedReloads"] == 0
+
+
+def test_free_reset_changes_and_refresh_reload_the_plans(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + """
+        let reply = () => plan("wait", null);
+        routes["GET /api/status"] = () => reply();
+        routes["POST /api/free-resets"] = () => ({ id: "fr-1", provider: "claude",
+          expires_at: "2026-12-20T18:00:00Z", note: null });
+        routes["POST /api/free-resets/use"] = () => ({ id: "fr-1", provider: "claude",
+          expires_at: "2026-12-20T18:00:00Z", note: null,
+          audit_error: "change saved, but its audit entry was not written (OperationalError)" });
+        await loadPage();
+        const plans = byId("plans");
+        const toast = byId("toast");
+
+        // Add: plans go to "updating…" until the status returns; a clean save is a plain toast.
+        let gate = held();
+        reply = () => gate.promise.then(() => plan("run", "claude"));
+        const add = byId("free-add-form");
+        add.elements.namedItem("provider").value = "claude";
+        add.elements.namedItem("expires_at").value = "2026-12-20T10:00:00";
+        add.fire("submit");
+        await flush();
+        out.addDuring = plans.textContent;
+        out.addToast = [toast.textContent, toast.classList.contains("toast-warn")];
+        gate.release();
+        await flush();
+        out.addAfter = plans.textContent;
+
+        // Use, twice in a row: the later status wins even when the earlier reply arrives last.
+        const first = held();
+        const second = held();
+        reply = () => first.promise.then(() => plan("run", "claude"));
+        byId("free-use-form").fire("submit");
+        await flush();
+        reply = () => second.promise.then(() => plan("veto", null));
+        byId("free-use-form").fire("submit");
+        await flush();
+        out.useDuring = plans.textContent;
+        out.useToast = [toast.textContent, toast.classList.contains("toast-warn")];
+        second.release();
+        await flush();
+        first.release();
+        await flush();
+        out.useAfter = plans.textContent;
+
+        // Refresh: "updating…" until the refreshed status arrives.
+        const refreshed = held();
+        routes["POST /api/refresh"] = () => refreshed.promise.then(() => plan("run", "codex"));
+        byId("refresh-btn").fire("click");
+        await flush();
+        out.refreshDuring = plans.textContent;
+        refreshed.release();
+        await flush();
+        out.refreshAfter = plans.textContent;
+        """,
+    )
+    assert out["addDuring"] == "coderupdating…" and out["addAfter"] == "coderrunClaude · gpt-6.2-sol · high"
+    assert out["addToast"] == ["Added a Claude free reset.", False]
+    assert out["useDuring"] == "coderupdating…"
+    assert out["useToast"][1] and out["useToast"][0].startswith("Used a Claude free reset. Warning: change saved")
+    assert out["useAfter"] == "coderveto"
+    assert out["refreshDuring"] == "coderupdating…" and out["refreshAfter"] == "coderrunCodex · gpt-6.2-sol · high"
+
+
+def test_ledger_edit_dialog_patches_only_what_the_user_changed(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const entry = { id: 5, repo: "example/app", pr: null, issue: null, kind: "review", round: 1,
+          provider: "codex", model: "gpt-6.2-sol", effort: "xhigh", tokens: 182000, usd_estimate: 0.0123,
+          verdict: "approve", blockers: 0, started_at: "2026-12-10T12:00:43Z", ended_at: "2026-12-10T12:03:19Z",
+          note: "old", quota_delta: null };
+        routes["GET /api/ledger"] = () => ({ entries: [entry] });
+        routes["PATCH /api/ledger/5"] = (init) => ({ ...entry, ...JSON.parse(init.body) });
+        await loadPage();
+        const edit = byId("ledger-rollup").querySelector("button[aria-label='Edit entry 5']");
+        await edit.fire("click");
+        const form = byId("ledger-form");
+        out.opened = byId("ledger-dialog").open;
+        out.populated = ["started_at", "usd_estimate", "kind"].map((n) => form.elements.namedItem(n).value);
+        form.elements.namedItem("note").value = "new";
+        await form.fire("submit");
+        await flush();
+        out.patches = calls.filter((c) => c.method === "PATCH").map((c) => JSON.parse(c.body));
+        // Saving again without touching anything sends nothing.
+        await edit.fire("click");
+        await form.fire("submit");
+        await flush();
+        out.patchCount = calls.filter((c) => c.method === "PATCH").length;
+        """,
+    )
+    assert out["opened"] is True
+    assert out["populated"] == ["2026-12-10T04:00:43", "0.0123", "review"]
+    # Only the note: the populated controls are the baseline, so untouched times and the price aren't re-sent.
+    assert out["patches"] == [{"note": "new"}]
+    assert out["patchCount"] == 1
+
+
+def test_audit_list_shows_readable_lines_with_json_only_in_details(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        routes["GET /api/audit"] = () => ({ entries: [
+          { at: NOW, actor: "web", action: "settings.set", target: "providers.claude.allow_credits",
+            old_json: JSON.stringify({ value: false, source: "default" }),
+            new_json: JSON.stringify({ value: true, source: "override" }) },
+          { at: NOW, actor: "cli", action: "ledger.add", target: "ledger/2", old_json: null,
+            new_json: JSON.stringify({ id: 2, kind: "review", round: 1, model: "gpt-6.2-sol" }) },
+        ] });
+        await loadPage();
+        const items = byId("audit-list").childNodes;
+        out.lines = items.map((li) =>
+          li.childNodes.filter((c) => c.localName !== "details").map((c) => c.textContent).join(""));
+        out.details = items.map((li) => li.querySelector("pre")?.textContent ?? null);
+        """,
+    )
+    lines = out["lines"]
+    assert len(lines) == 2
+    assert lines[0].endswith(" · web · settings · providers.claude.allow_credits: false → true"), lines[0]
+    assert lines[1].endswith(" · cli · ledger add #2 (review r1, gpt-6.2-sol)"), lines[1]
+    assert not any("{" in line or '"' in line for line in lines)  # no raw JSON in the visible line
+    assert '"value": true' in out["details"][0] and '"model": "gpt-6.2-sol"' in out["details"][1]

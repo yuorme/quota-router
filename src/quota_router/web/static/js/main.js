@@ -8,10 +8,17 @@ import { renderNow, tickCountdowns } from "./now.js";
 import { initResets, renderResets } from "./resets.js";
 import { makeCommit, renderAudit, renderSettings } from "./settings.js";
 
-const state = { status: null, settings: null, history: null, range: "7d" };
+// `updating`: plan inputs changed (a setting, a free reset, a refresh) and a fresh status hasn't arrived yet.
+const state = { status: null, settings: null, history: null, range: "7d", updating: false };
+// Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
+let statusSeq = 0;
 
 function report(section, err) {
   toast(`${section}: ${err.message}`, true);
+}
+
+function drawNow() {
+  if (state.status) renderNow(state.status, state.settings, state.updating);
 }
 
 function setUpdated() {
@@ -23,18 +30,30 @@ function setUpdated() {
 
 function applyStatus(status) {
   state.status = status;
+  state.updating = false;
   syncClock(status.now);
   setUpdated();
-  renderNow(status, state.settings);
+  drawNow();
 }
 
 async function loadStatus() {
+  const mine = ++statusSeq;
   try {
-    applyStatus(await api.status());
+    const status = await api.status();
+    if (mine === statusSeq) applyStatus(status);
   } catch (e) {
+    if (mine !== statusSeq) return;
     document.getElementById("updated").textContent = "Status unavailable";
     report("Status", e);
   }
+}
+
+// A saved setting or free-reset change alters what the planner decides: stop showing the old decisions at once
+// and reload the recorded status (the server re-plans it with the new inputs).
+function planInputsChanged() {
+  state.updating = true;
+  drawNow();
+  return loadStatus();
 }
 
 async function loadHistory() {
@@ -67,7 +86,7 @@ async function loadSettings() {
     state.settings = await api.settings();
     renderSettings(state.settings, commit);
     // stop_at and allow_credits shape the Now badges and the chart guides.
-    if (state.status) renderNow(state.status, state.settings);
+    drawNow();
     if (state.history) renderHistory(state.history, state.settings);
   } catch (e) {
     report("Settings", e);
@@ -83,21 +102,28 @@ async function loadLedger() {
   }
 }
 
-const commit = makeCommit(() => Promise.all([loadSettings(), loadAudit()]));
+const commit = makeCommit((saved) => Promise.all([loadSettings(), loadAudit(), saved ? planInputsChanged() : null]));
 
 async function refresh() {
   const btn = document.getElementById("refresh-btn");
   btn.disabled = true;
   btn.textContent = "Refreshing…";
+  state.updating = true;
+  drawNow();
+  const mine = ++statusSeq; // a poll that started earlier must not replace the refreshed status
   try {
     const fresh = await api.refresh();
     // The demo server echoes the request body; fall back to the recorded status.
-    if (fresh && Array.isArray(fresh.providers)) applyStatus(fresh);
-    else await loadStatus();
+    if (fresh && Array.isArray(fresh.providers)) {
+      if (mine === statusSeq) applyStatus(fresh);
+    } else {
+      await loadStatus();
+    }
     await Promise.all([loadHistory(), loadResets()]);
     toast("Readings refreshed.");
   } catch (e) {
     report("Refresh", e);
+    await loadStatus(); // nothing new was recorded: show the recorded status again
   } finally {
     btn.disabled = false;
     btn.textContent = "Refresh";
@@ -110,7 +136,7 @@ function start() {
     state.range = range;
     loadHistory();
   });
-  initResets(() => Promise.all([loadResets(), loadAudit()]));
+  initResets(() => Promise.all([loadResets(), loadAudit(), planInputsChanged()]));
   initLedger(() => Promise.all([loadLedger(), loadAudit()]));
 
   // Status first: it sets the clock the countdowns use.

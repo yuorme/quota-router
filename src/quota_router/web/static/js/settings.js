@@ -2,7 +2,7 @@
 
 import { api } from "./api.js";
 import { auditJson, auditWhat } from "./audit.js";
-import { el, localDateTime, providerName, swatch, toast, windowLabel } from "./fmt.js";
+import { el, localDateTime, providerName, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
 
 const ORDER = ["claude", "codex", "gemini", "general"];
 
@@ -137,16 +137,20 @@ export function renderAudit(data) {
   if (!entries.length) list.append(el("li", { class: "empty", text: "No changes recorded." }));
 }
 
+// `after(saved)` reloads what the change touches; `saved` is false when the PATCH failed (nothing changed).
 export function makeCommit(after) {
   return async (key, value, control) => {
     if (control) control.disabled = true;
+    let saved = false;
     try {
-      await api.patchSetting(key, value);
-      toast(value === null ? `${key} reset to config.` : `${key} saved.`);
-      await after();
+      const response = await api.patchSetting(key, value);
+      saved = true;
+      toastSaved(value === null ? `${key} reset to config.` : `${key} saved.`, response);
     } catch (e) {
       toast(e.message, true);
-      await after();
+    }
+    try {
+      await after(saved);
     } finally {
       if (control) control.disabled = false;
     }

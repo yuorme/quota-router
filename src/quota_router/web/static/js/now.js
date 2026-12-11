@@ -144,7 +144,24 @@ function providerBlock(p, settings) {
   return block;
 }
 
-function planItem(plan) {
+function planItem(plan, updating) {
+  if (updating) {
+    // A setting or free reset changed since this plan was made: don't show its old decision as current.
+    return el(
+      "li",
+      { class: "plan" },
+      el(
+        "div",
+        { class: "plan-head" },
+        el("span", { class: "plan-role", text: plan.role }),
+        el("span", {
+          class: "badge plan-updating",
+          text: "updating…",
+          attrs: { title: "A change affects this plan; reloading the status." },
+        }),
+      ),
+    );
+  }
   const head = el(
     "div",
     { class: "plan-head" },
@@ -180,7 +197,8 @@ function planItem(plan) {
   return li;
 }
 
-export function renderNow(status, settings) {
+// `updating`: plan inputs changed and a fresh status is on its way, so plans show "updating…", not a decision.
+export function renderNow(status, settings, updating = false) {
   const box = document.getElementById("now-providers");
   box.replaceChildren(...(status.providers ?? []).map((p) => providerBlock(p, settings)));
   if (!(status.providers ?? []).length) box.append(el("p", { class: "empty", text: "No readings recorded yet." }));
@@ -195,7 +213,7 @@ export function renderNow(status, settings) {
   }
   const project = plans.find((p) => p.project)?.project;
   projectEl.textContent = project ? `Project: ${project}` : "";
-  plansEl.replaceChildren(...plans.map(planItem));
+  plansEl.replaceChildren(...plans.map((p) => planItem(p, updating)));
   if (!plans.length) plansEl.append(el("li", { class: "empty", text: "The project defines no roles." }));
 }
 

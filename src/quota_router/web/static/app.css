@@ -290,6 +290,7 @@ input[type="checkbox"] {
 .plan-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .plan-role { font-weight: 700; }
 .plan-pick { color: var(--ink-2); font-size: 0.9rem; }
+.plan-updating { color: var(--ink-2); }
 .plan details summary { min-height: 36px; display: flex; align-items: center; cursor: pointer; font-size: 0.85rem; color: var(--muted); }
 .plan ul { margin: 0 0 4px; padding-left: 18px; font-size: 0.85rem; color: var(--ink-2); }
 
@@ -484,6 +485,7 @@ code {
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
 }
 .toast.toast-error { background: var(--critical); color: #ffffff; }
+.toast.toast-warn { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn); }
 
 .visually-hidden {
   position: absolute;

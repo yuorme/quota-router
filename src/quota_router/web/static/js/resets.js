@@ -15,6 +15,7 @@ import {
   svg,
   swatch,
   toast,
+  toastSaved,
   windowLabel,
 } from "./fmt.js";
 
@@ -171,8 +172,8 @@ export function initResets(reload) {
     const btn = addForm.querySelector("button[type=submit]");
     btn.disabled = true;
     try {
-      await api.addFreeReset(body);
-      toast(`Added a ${providerName(body.provider)} free reset.`);
+      const saved = await api.addFreeReset(body);
+      toastSaved(`Added a ${providerName(body.provider)} free reset.`, saved);
       addForm.reset();
       await reload();
     } catch (e) {
@@ -190,8 +191,8 @@ export function initResets(reload) {
     const btn = useForm.querySelector("button[type=submit]");
     btn.disabled = true;
     try {
-      await api.useFreeReset(provider);
-      toast(`Used a ${providerName(provider)} free reset.`);
+      const used = await api.useFreeReset(provider);
+      toastSaved(`Used a ${providerName(provider)} free reset.`, used);
       await reload();
     } catch (e) {
       toast(e.message, true);
