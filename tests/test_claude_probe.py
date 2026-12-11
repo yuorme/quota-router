@@ -6,6 +6,8 @@ import pytest
 from conftest import MAX_AGE, fixture_bytes
 from quota_router.config import Config
 from quota_router.model import ProviderReport, Status, Window, unknown
+from quota_router.planner import Decision, plan
+from quota_router.project import Candidate, Role
 from quota_router.sensors import claude, claude_probe, read_claude
 from quota_router.sensors._proc import RunResult
 
@@ -450,3 +452,25 @@ def test_overage_from_any_event_in_the_stream_is_kept():  # R3-3
     report, _ = stream("probe_overage_then_partial.jsonl")
     assert report.status is Status.OK
     assert report.details["is_using_overage"] is True
+
+
+def test_a_later_partial_event_does_not_drop_a_window_from_the_stream(tmp_path):  # #9 r1 B4
+    # The first event reports an extra window at 100% with a future reset; a later event lists only the required
+    # windows. The merged reading keeps the extra window, so plan() vetoes instead of running.
+    lines = LIVE.splitlines()
+    (i,) = [n for n, line in enumerate(lines) if b'"rate_limit_event"' in line]
+    first = json.loads(lines[i])
+    reset = int((NOW + timedelta(days=2)).timestamp())
+    first["rate_limit_info"]["unifiedWindows"]["secret_extra"] = {"utilization": 1.0, "resetsAt": reset}
+    stdout = b"\n".join([*lines[:i], json.dumps(first).encode(), *lines[i:]])
+    run = FakeRunner(RunResult(0, stdout, b""))
+    report = probe(tmp_path, run)
+    got = {w.name: w for w in report.windows}
+    assert set(got) == {"five_hour", "seven_day", "secret_extra"}
+    assert got["secret_extra"].used_percent == 100 and got["five_hour"].used_percent == 89
+    cached = json.loads((tmp_path / "state" / "claude-probe.json").read_text())
+    assert "secret_extra" in json.dumps(cached)  # the cache keeps the merged reading
+    merged = claude.select([report], NOW, MAX_AGE)
+    p = plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": merged}, {}, [], {}, NOW)
+    assert p.decision is not Decision.RUN
+    assert p.decision is Decision.VETO and "at 100%: further use draws on credits" in p.reasons[0]

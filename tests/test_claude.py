@@ -134,7 +134,7 @@ def windows_file(source: str, observed_ago: float, **extra: dict):
         "five_hour": {"used_percentage": 10, "resets_at": now + 3600, "source_at": at},
         "seven_day": {"used_percentage": 20, "resets_at": now + 86400, "source_at": at},
     }
-    data.update({name: {**w, "source_at": at} for name, w in extra.items()})
+    data.update({name: {"source_at": at, **w} for name, w in extra.items()})  # an extra may set its own time
     raw = json.dumps(data).encode()
     return claude.parse_rate_limits_file(raw, source=source, now=FRESH_NOW, max_age_seconds=MAX_AGE)
 
@@ -150,6 +150,18 @@ def test_extra_window_at_100_that_just_reset_does_not_merge_into_ok():
     assert r.reason.startswith("1 extra window(s) reset after the last reading, with no fresh reading since")
     assert "secret_extra" not in r.reason  # a vendor-chosen key never reaches the reason
     assert [w.name for w in r.windows] == ["five_hour", "seven_day"]
+
+
+def test_extra_window_read_exactly_max_age_ago_still_counts():  # #9 r1: pins `<= max_age`
+    # Fresh required windows; the extra window at 100% was read exactly max_age_seconds ago and has since reset.
+    # That reading is still within the bound, so the merge is stale; one second older and it is ignored.
+    now = int(FRESH_NOW.timestamp())
+    lapsed = {"used_percentage": 100, "resets_at": now - 1}
+    at_bound = windows_file("file:test", 10, secret_extra={**lapsed, "source_at": now - int(MAX_AGE)})
+    r = claude.select([at_bound], FRESH_NOW, MAX_AGE)
+    assert r.status is Status.STALE and r.reason.startswith("1 extra window(s) reset after the last reading")
+    past = windows_file("file:test", 10, secret_extra={**lapsed, "source_at": now - int(MAX_AGE) - 1})
+    assert claude.select([past], FRESH_NOW, MAX_AGE).status is Status.OK
 
 
 def test_extra_window_that_reset_is_covered_by_a_fresh_reading_of_it():
