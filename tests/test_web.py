@@ -1,6 +1,7 @@
 import contextlib
 import http.client
 import json
+import re
 import shutil
 import threading
 from datetime import timedelta
@@ -91,9 +92,11 @@ def env(tmp_path, monkeypatch):
     shutil.copy(EXAMPLES / ".quota-router.toml", tmp_path / ".quota-router.toml")
     config = tmp_path / "config.toml"
     config.write_text(
-        (EXAMPLES / "config.toml").read_text()
-        + f'\n[web]\nallowed_hosts = ["{TAILNET}"]\nproject = "{tmp_path / ".quota-router.toml"}"\n'
-        + '\n[prices."gpt-6.2-sol"]\nusd_per_mtok = 4.0\n'
+        "[providers.claude]\norchestrator = true\n"
+        'orchestrator_floor = { window = "five_hour", reserve = 20 }\nmax_concurrent = 2\n'
+        "[providers.codex]\nmax_concurrent = 5\n"
+        f'[web]\nallowed_hosts = ["{TAILNET}"]\nproject = "{tmp_path / ".quota-router.toml"}"\n'
+        '[prices."gpt-6.2-sol"]\nusd_per_mtok = 4.0\n'
     )
     static = tmp_path / "static"
     (static / "vendor").mkdir(parents=True)
@@ -496,3 +499,34 @@ def test_package_ships_demo_and_static_dirs():
 
     assert server.STATIC_DIR.name == "static" and server.DEMO_DIR.name == "demo"
     assert server.STATIC_DIR.parent == Path(server.__file__).parent
+
+
+def test_packaged_page_and_demo_fixtures(env):
+    """The shipped index.html gets the token, every page asset it references is served, and every GET endpoint
+    has a demo fixture."""
+    from quota_router.web import server as web_server
+
+    server, c = start(env, demo=True)
+    c.app.static_dir = web_server.STATIC_DIR
+    c.app.demo_dir = web_server.DEMO_DIR
+    try:
+        status, _, page = c.get("/")
+        assert status == 200 and f'content="{TOKEN}"'.encode() in page and b"{{QR_TOKEN}}" not in page
+        for ref in re.findall(rb'(?:src|href)="([^"#:]+)"', page):
+            assert c.get("/" + ref.decode().lstrip("./"))[0] == 200, ref
+        status, resp, _ = c.get("/js/main.js")
+        assert status == 200 and resp.getheader("Content-Type").startswith("text/javascript")
+        for path in (
+            "/api/status",
+            "/api/resets",
+            "/api/settings",
+            "/api/audit",
+            "/api/ledger",
+            "/api/ledger/rollup",
+        ):
+            assert c.get(path)[0] == 200, path
+        for rng in ("5h", "24h", "7d", "30d"):
+            assert c.get(f"/api/history?range={rng}")[0] == 200
+    finally:
+        server.shutdown()
+        server.server_close()
