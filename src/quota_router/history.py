@@ -1,7 +1,8 @@
 """Usage history for the web page: series per window, observed resets and a display-only projection.
 
 Pure functions over recorded points. The projection is for display only: the planner never reads it, and it is
-labelled as the pace so far, not a vendor number. It is a least-squares line over the current window's readings
+labelled as the pace so far, not a vendor number. (`pace.py` reuses the same fit, unclamped, as an advisory
+signal; see README "Pace".) It is a least-squares line over the current window's readings
 since its last reset, extended to the window's reset time and clamped to 0-100. The readings used start after
 the last reset marker, after the last reading whose own reset time had passed by the latest reading, and at or
 after the latest such reset time (a reset hidden by a recording gap). Fewer than PROJECTION_MIN_POINTS readings,
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from ._checks import finite_number
@@ -84,10 +86,34 @@ def current_window(points: list[Point]) -> list[Point]:
     return [p for p in points[start:] if deadline is None or p.at >= deadline]
 
 
-def projection(points: list[Point], now: datetime) -> dict | None:
+def since_last_reset(points: Iterable[Point]) -> list[Point]:
+    """One window's readings, oldest first and deduped, from the first reading after its last reset marker
+    (what `series` passes to `projection`)."""
+    pts = dedupe(sorted(points, key=lambda p: p.at))
+    found = resets(pts)
+    return pts[found[-1][0] :] if found else pts
+
+
+@dataclass(frozen=True)
+class Fit:
+    """A least-squares line over one window's current readings, not clamped."""
+
+    first: Point  # the first reading fitted (after `current_window`)
+    last: Point
+    reset: datetime  # the latest reading's reset time
+    slope: float  # percentage points per hour
+    readings: int
+    projected: float  # last.used_percent + slope * hours from the last reading to `reset`
+
+    @property
+    def basis_hours(self) -> float:
+        return (self.last.at - self.first.at).total_seconds() / 3600
+
+
+def fit(points: list[Point], now: datetime) -> Fit | None:
     """Least-squares line over `points` (the readings since the last reset marker, bounded further by
     `current_window`), extended to the latest reading's reset time. None when the reset time is unknown or
-    passed, or the readings are too few or too short."""
+    passed, or the readings are too few or too short. `projection` clamps it for display; pace does not."""
     if len(points) < PROJECTION_MIN_POINTS:
         return None
     last = points[-1]
@@ -107,15 +133,25 @@ def projection(points: list[Point], now: datetime) -> dict | None:
     sxx = sum((x - mean_x) ** 2 for x in xs)
     if sxx == 0:
         return None
-    slope = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True)) / sxx
+    slope = finite_number(sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True)) / sxx)
+    if slope is None:
+        return None
     hours_left = (reset - last.at).total_seconds() / 3600
     projected = finite_number(last.used_percent + slope * hours_left)
     if projected is None:
         return None
+    return Fit(first, last, reset, slope, n, projected)
+
+
+def projection(points: list[Point], now: datetime) -> dict | None:
+    """`fit`, clamped to 0-100 for display."""
+    f = fit(points, now)
+    if f is None:
+        return None
     return {
-        "from": [t(last.at), last.used_percent],
-        "to": [t(reset), round(min(100.0, max(0.0, projected)), 2)],
-        "basis_hours": round(xs[-1], 2),
+        "from": [t(f.last.at), f.last.used_percent],
+        "to": [t(f.reset), round(min(100.0, max(0.0, f.projected)), 2)],
+        "basis_hours": round(f.basis_hours, 2),
     }
 
 

@@ -22,6 +22,14 @@ max_concurrent = 5
 [providers.gemini]
 max_concurrent = 1
 
+# Advisory pace (`quota-router advise`, and the ranking in `plan`): each window's least-squares projection to
+# its reset from the recorded history (`quota-router record`). It never holds, vetoes or waits; it only reorders
+# candidates that can run now. These are the defaults.
+[pace]
+enabled = true
+margin_points = 15                          # hot at target + 15 or above, cold at target - 15 or below
+min_hours = { weekly = 12, five_hour = 1 }  # readings since the last reset must span this long
+
 # Local dashboard (`quota-router web`). It binds 127.0.0.1 only; see README.md "Web dashboard".
 [web]
 port = 8787
