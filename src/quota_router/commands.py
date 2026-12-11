@@ -23,8 +23,8 @@ from .free_resets import (
     use_free_reset,
 )
 from .jobs import JobLogError, default_jobs_path, job_to_dict, log_end, log_start, read_jobs, running_counts
-from .model import SCHEMA_VERSION, ProviderReport, Status, iso
-from .planner import Decision, Plan, plan, plan_to_dict, report_groups
+from .model import ProviderReport, Status, iso
+from .planner import PLAN_SCHEMA_VERSION, Decision, Plan, plan, plan_to_dict, report_groups
 from .project import PROJECT_FILE, Project, ProjectError, Role, find_project, load_project
 from .sensors import PROVIDERS, Sensor, collect_at
 
@@ -207,7 +207,7 @@ def format_plan(p: Plan, now: datetime) -> str:
 def cmd_plan(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> int:
     p, now = _plan_role(_project(args.project), args.role, args.exclude, cfg, now, sensors, paths)
     if args.json:
-        doc = {"schema_version": SCHEMA_VERSION, "generated_at": iso(now), **plan_to_dict(p)}
+        doc = {"schema_version": PLAN_SCHEMA_VERSION, "generated_at": iso(now), **plan_to_dict(p)}
         print(json.dumps(doc, indent=2))
     else:
         print(format_plan(p, now))

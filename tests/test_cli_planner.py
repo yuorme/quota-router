@@ -73,13 +73,22 @@ def plan_json(capsys, argv, paths, sensors=LIVE):
 def test_live_picture_coder_holds(capsys, paths, project):
     code, doc = plan_json(capsys, ["--role", "coder"], paths)
     assert code == cli.EXIT_NOT_OK == 3
-    assert doc["schema_version"] == 1 and doc["decision"] == "hold" and doc["provider"] is None
+    assert doc["schema_version"] == 2 and doc["decision"] == "hold" and doc["provider"] is None
     by_model = {c["model"]: c for c in doc["considered"]}
     assert by_model["gpt-6.2-sol"]["decision"] == "veto"
     assert by_model["gpt-6.2-astra"]["decision"] == "veto"
     assert by_model["gemini-4-neon"]["decision"] == "wait"
     assert by_model["gemini-4-neon"]["wait_until"] == "2026-12-14T06:40:50Z"
     assert by_model["opus"]["decision"] == "hold"
+
+
+def test_plan_json_schema_version_2_names_urgency_at_risk(capsys, paths, project):
+    # Version 2 renamed version 1's urgency.budget to at_risk; status --json stays at version 1.
+    _, doc = plan_json(capsys, ["--role", "reviewer"], paths, {**LIVE, "claude": claude_ok})
+    assert doc["schema_version"] == 2
+    assert set(doc["considered"][0]["urgency"]) == {"per_hour", "at_risk", "deadline"}
+    _, out = run(capsys, ["status", "--json"], paths, {**LIVE, "claude": claude_ok})
+    assert json.loads(out.out)["schema_version"] == 1
 
 
 def test_plan_runs_when_claude_is_fresh(capsys, paths, project):
@@ -162,6 +171,14 @@ def test_project_toml_error_exit_2(capsys, paths, tmp_path):
     (tmp_path / ".quota-router.toml").write_text("[roles.c\n")
     code, out = run(capsys, ["plan", "--role", "c"], paths)
     assert code == 2 and ".quota-router.toml" in out.err
+
+
+def test_empty_role_is_a_configuration_error(capsys, paths, tmp_path):
+    # README: an empty `candidates` list is a configuration error (exit 2), not a hold.
+    (tmp_path / ".quota-router.toml").write_text("[roles.c]\ncandidates = []\n")
+    code, out = run(capsys, ["plan", "--role", "c"], paths)
+    assert code == 2 and ".quota-router.toml" in out.err
+    assert "roles.c.candidates must be a non-empty list" in out.err and out.out == ""
 
 
 def test_user_config_policy_error_exit_2(capsys, paths, project):

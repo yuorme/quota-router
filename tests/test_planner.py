@@ -7,7 +7,7 @@ from quota_router.free_resets import FreeReset
 from quota_router.model import Credits, ProviderReport, Status, Window, unknown
 from quota_router.planner import Decision, Verdict, plan, plan_to_dict, urgency
 from quota_router.policy import Floor, ProviderPolicy
-from quota_router.project import Candidate, Role
+from quota_router.project import Candidate, ProjectError, Role
 
 
 def h(hours: float) -> datetime:
@@ -260,6 +260,22 @@ def test_one_of_two_blocking_windows_without_reset_holds():
     assert p.decision is Decision.HOLD and "no reset time reported for windows[1] seven_day" in p.reasons[0]
 
 
+@pytest.mark.parametrize("running", [0, 1])
+@pytest.mark.parametrize("unknown_first", [False, True])
+def test_any_blocking_window_without_reset_holds(unknown_first, running):
+    # Boundary for `if unknown_reset:` (#2 r1 mutant): one blocking window lacking a reset is enough to hold, in
+    # either position, and even when max_concurrent is reached (a wait with no time would hide the gap).
+    timed, untimed = win("five_hour", 96, 2), win("seven_day", 99.5, None)
+    windows = (untimed, timed) if unknown_first else (timed, untimed)
+    policies = {"claude": ProviderPolicy(max_concurrent=1)}
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", *windows)}, policies, running={"claude": running})
+    assert (p.decision, p.wait_until) == (Decision.HOLD, None)
+    (item,) = p.considered
+    assert item.verdict is Verdict.HOLD and item.wait_until is None
+    i = 0 if unknown_first else 1
+    assert item.reasons[-1] == f"no reset time reported for windows[{i}] seven_day"
+
+
 def test_group_limits_the_windows_that_count():
     report = rep(
         "gemini",
@@ -395,6 +411,16 @@ def test_free_reset_expiring_exactly_now_is_not_counted():
     assert (u.at_risk, u.deadline) == (60, h(50))
 
 
+def test_plan_with_a_free_reset_expiring_exactly_now():
+    # Boundary for `now < r.expires_at` (#2 r1 mutant): a reset expiring at the decision time is not a deadline
+    # (it would score at_risk / 0 hours), so plan() still runs and ranks on the weekly reset alone.
+    reports = {"codex": rep("codex", win("weekly", 40, 50)), "gemini": rep("gemini", win("weekly", 10, 100))}
+    p = run_plan(role(GEMINI, CODEX), reports, free_resets=[FreeReset("codex", NOW)])
+    assert p.candidate == CODEX  # 60 / 50 = 1.2 beats 90 / 100 = 0.9
+    codex = p.considered[1].urgency
+    assert (codex.at_risk, codex.deadline, codex.per_hour) == (60, h(50), pytest.approx(1.2))
+
+
 def test_expired_or_other_provider_free_resets_are_not_counted():
     resets = [FreeReset("codex", h(-1)), FreeReset("claude", h(10))]
     u = urgency([win("weekly", 40, 50)], resets, "codex", NOW)
@@ -502,9 +528,10 @@ def test_all_excluded_holds():
     assert p.decision is Decision.HOLD and p.reasons == ("every candidate is excluded",)
 
 
-def test_empty_role_holds():
-    p = run_plan(role(), {})
-    assert p.decision is Decision.HOLD and p.reasons == ("role r has no candidates",)
+def test_empty_role_is_a_configuration_error():
+    # One behaviour, as README and the parser state: an empty role is a configuration error, never a hold.
+    with pytest.raises(ProjectError, match=r"roles\.r\.candidates must be a non-empty list"):
+        role()
 
 
 def test_plan_to_dict_shape():
