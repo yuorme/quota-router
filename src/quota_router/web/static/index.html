@@ -157,7 +157,7 @@
       <label>Model <input type="text" name="model" required autocomplete="off"></label>
       <label>Effort <input type="text" name="effort" autocomplete="off"></label>
       <label>Tokens <input type="number" name="tokens" min="0" step="1" inputmode="numeric"></label>
-      <label>USD estimate <input type="number" name="usd_estimate" min="0" step="0.01" inputmode="decimal"></label>
+      <label>USD estimate <input type="number" name="usd_estimate" min="0" step="any" inputmode="decimal"></label>
       <label>Verdict
         <select name="verdict">
           <option value="">none</option>
@@ -166,8 +166,8 @@
         </select>
       </label>
       <label>Blockers <input type="number" name="blockers" min="0" step="1" inputmode="numeric"></label>
-      <label>Started (local) <input type="datetime-local" name="started_at"></label>
-      <label>Ended (local) <input type="datetime-local" name="ended_at"></label>
+      <label>Started (local) <input type="datetime-local" name="started_at" step="1"></label>
+      <label>Ended (local) <input type="datetime-local" name="ended_at" step="1"></label>
       <label class="span-2">Note <input type="text" name="note" maxlength="500" autocomplete="off"></label>
     </div>
     <p class="small muted">Leave USD empty to have the server price it from the tokens.</p>

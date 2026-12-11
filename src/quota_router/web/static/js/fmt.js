@@ -135,13 +135,14 @@ export function localDateTime(iso) {
   return t === null ? "–" : dateTimeFmt.format(t);
 }
 
-// <input type="datetime-local"> value <-> ISO UTC with Z
+// <input type="datetime-local" step="1"> value <-> ISO UTC with Z. Seconds are kept both ways.
 export function toLocalInput(iso) {
   const t = parseTime(iso);
   if (t === null) return "";
   const d = new Date(t);
   const pad = (n) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  const date = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${date}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 export function fromLocalInput(value) {

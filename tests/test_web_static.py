@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -184,3 +187,175 @@ def test_uplot_is_vendored_with_license() -> None:
     head = (vendor / "uPlot.iife.min.js").read_text(encoding="utf-8")[:80]
     assert "uPlot (v1.6.32)" in head
     assert "1.6.32" in (vendor / "README.md").read_text(encoding="utf-8")
+
+
+# --- behavior of the page's pure modules, run under Node when it is installed ------------------------------
+
+NODE = shutil.which("node")
+JS = STATIC / "js"
+
+
+def run_node(tmp_path: Path, body: str) -> dict:
+    """Run an ES module that imports the page's modules and prints one JSON result."""
+    if NODE is None:
+        pytest.skip("node is not installed")
+    imports = "\n".join(
+        f'import * as {name} from "{(JS / f"{name}.js").as_uri()}";' for name in ("fmt", "forms", "audit", "api")
+    )
+    script = tmp_path / "check.mjs"
+    script.write_text(
+        f"{imports}\nconst out = {{}};\n{body}\nconsole.log(JSON.stringify(out));\n", encoding="utf-8"
+    )
+    proc = subprocess.run(
+        [NODE, str(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env={**os.environ, "TZ": "America/Los_Angeles", "LANG": "en_US.UTF-8"},
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_ledger_edit_patches_only_changed_fields_and_keeps_seconds(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const entry = { repo: "example/app", pr: "731", kind: "review", round: "1", provider: "codex",
+          model: "gpt-6.2-sol", tokens: "182000", usd_estimate: "0.0123", note: "old",
+          started_at: fmt.toLocalInput("2026-12-10T12:00:43Z"),
+          ended_at: fmt.toLocalInput("2026-12-10T12:03:19Z") };
+        out.local = entry.started_at;
+        out.roundTrip = fmt.fromLocalInput(entry.started_at);
+        out.noteOnly = forms.ledgerPatch(entry, { ...entry, note: "new" });
+        out.untouched = forms.ledgerPatch(entry, { ...entry });
+        out.endedMoved = forms.ledgerPatch(entry, { ...entry, ended_at: "2026-12-10T04:05:06" });
+        """,
+    )
+    assert out["local"] == "2026-12-10T04:00:43"
+    assert out["roundTrip"] == "2026-12-10T12:00:43Z"
+    assert out["noteOnly"] == {"patch": {"note": "new"}, "errors": []}
+    assert out["untouched"] == {"patch": {}, "errors": []}
+    assert out["endedMoved"]["patch"] == {"ended_at": "2026-12-10T12:05:06Z"}
+
+
+def test_ledger_counts_use_safe_integers_and_prices_accept_any_value(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const c = (raw, min) => forms.parseCount(raw, min);
+        out.counts = ["1e3", "42", " 7 ", "", "1.5", "12abc", "9007199254740993", "-1"].map((r) => c(r, 0));
+        out.prZero = c("0", 1);
+        out.money = ["0.0123", "1e-3", "12", "-0.5", "abc"].map(forms.parseMoney);
+        out.create = forms.ledgerCreate({ repo: "example/app", kind: "code", provider: "claude", model: "opus",
+          tokens: "1e3", usd_estimate: "" });
+        out.bad = forms.ledgerPatch({ tokens: "5" }, { tokens: "1.5" });
+        """,
+    )
+    assert [c.get("value", "error") for c in out["counts"]] == [
+        1000,
+        42,
+        7,
+        None,
+        "error",
+        "error",
+        "error",
+        "error",
+    ]
+    assert "error" in out["prZero"]
+    assert [m.get("value", "error") for m in out["money"]] == [0.0123, 0.001, 12, "error", "error"]
+    assert out["create"]["body"] == {
+        "repo": "example/app",
+        "kind": "code",
+        "provider": "claude",
+        "model": "opus",
+        "tokens": 1000,
+    }
+    assert out["bad"]["patch"] == {} and out["bad"]["errors"] == ["tokens must be a whole number"]
+
+
+def test_ledger_dialog_controls_allow_seconds_and_any_price() -> None:
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert re.search(r'name="usd_estimate"[^>]*step="any"', html)
+    for name in ("started_at", "ended_at"):
+        assert re.search(rf'type="datetime-local" name="{name}"[^>]*step="1"', html), name
+    ledger = (JS / "ledger.js").read_text(encoding="utf-8")
+    assert "parseInt" not in ledger and "ledgerPatch(initial, current)" in ledger
+
+
+def test_audit_entries_render_as_readable_lines(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const t = () => "T";
+        const row = (action, target, old, nw) => ({ at: "2026-12-10T20:08:00Z", actor: "web", action, target,
+          old_json: old === undefined ? null : JSON.stringify(old),
+          new_json: nw === undefined ? null : JSON.stringify(nw) });
+        const job = { id: 2, kind: "review", round: 1, model: "gpt-6.2-sol", note: "a", tokens: 10,
+          updated_at: "x" };
+        out.lines = [
+          row("settings.set", "providers.claude.allow_credits", { value: false, source: "default" },
+              { value: true, source: "override" }),
+          row("settings.clear", "providers.codex.max_concurrent", { value: 3, source: "override" },
+              { value: 5, source: "config" }),
+          row("ledger.add", "ledger/2", undefined, job),
+          row("ledger.edit", "ledger/2", job, { ...job, note: "b", updated_at: "y" }),
+          row("ledger.delete", "ledger/2", job, undefined),
+          row("free_resets.add", "free_resets/fr-1", undefined,
+              { id: "fr-1", provider: "claude", expires_at: "2026-12-15T00:00:00Z", note: "promo" }),
+          row("free_resets.use", "free_resets/fr-1", { id: "fr-1", provider: "gemini" }, undefined),
+        ].map((e) => audit.auditLine(e, t));
+        out.fixture = FIXTURE.entries.map((e) => audit.auditLine(e, t));
+        out.json = audit.auditJson(row("settings.set", "k", { value: 1 }, { value: 2 }));
+        """.replace("FIXTURE", (DEMO / "audit.json").read_text(encoding="utf-8")),
+    )
+    assert out["lines"] == [
+        "T · web · settings · providers.claude.allow_credits: false → true",
+        "T · web · settings · providers.codex.max_concurrent: 3 → 5 (override removed)",
+        "T · web · ledger add #2 (review r1, gpt-6.2-sol)",
+        "T · web · ledger edit #2 (review r1, gpt-6.2-sol): note a → b",
+        "T · web · ledger delete #2 (review r1, gpt-6.2-sol)",
+        "T · web · free reset added · Claude, expires T, “promo”",
+        "T · web · free reset used · Gemini",
+    ]
+    # No raw JSON objects in any line built from the demo audit fixture; the JSON stays in the expander.
+    assert out["fixture"] and not any("{" in line or '"' in line for line in out["fixture"])
+    assert '"value": 1' in out["json"] and '"value": 2' in out["json"]
+
+
+def test_every_mutation_sends_json_content_type_and_object_body(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const calls = [];
+        globalThis.document = { querySelector: () => ({ content: "tok" }) };
+        globalThis.fetch = async (url, init) => {
+          calls.push({ url, method: init.method, headers: init.headers, body: init.body ?? null });
+          return { ok: true, status: 200, text: async () => "{}" };
+        };
+        await api.api.refresh();
+        await api.api.addFreeReset({ provider: "claude", expires_at: "2027-01-01T00:00:00Z" });
+        await api.api.useFreeReset("claude");
+        await api.api.patchSetting("claude.probe", null);
+        await api.api.addLedger({ repo: "r", kind: "code", provider: "claude", model: "opus" });
+        await api.api.patchLedger(3, { note: "x" });
+        await api.api.deleteLedger(3);
+        await api.api.status();
+        out.calls = calls;
+        out.methods = Object.keys(api.api).length;
+        out.empty = api.mutationBody(undefined);
+        out.rejects = [[], "x", 3].map((b) => {
+          try { api.mutationBody(b); return false; } catch { return true; }
+        });
+        """,
+    )
+    mutations = [c for c in out["calls"] if c["method"] != "GET"]
+    assert {c["method"] for c in mutations} == {"POST", "PATCH", "DELETE"} and len(mutations) == 7
+    for c in mutations:
+        assert c["headers"]["Content-Type"] == "application/json", c
+        assert c["headers"]["X-QR-Token"] == "tok", c
+        assert isinstance(json.loads(c["body"]), dict), c
+    get = next(c for c in out["calls"] if c["method"] == "GET")
+    assert get["body"] is None and "X-QR-Token" not in get["headers"]
+    assert out["empty"] == "{}" and out["rejects"] == [True, True, True]

@@ -396,6 +396,17 @@ input[type="checkbox"] {
 .audit li { padding: 6px 0; border-top: 1px solid var(--border); color: var(--ink-2); }
 .audit li:first-child { border-top: 0; }
 .audit code { font-size: 0.8rem; }
+.audit-json summary { min-height: var(--tap); display: inline-flex; align-items: center; cursor: pointer; color: var(--muted); font-size: 0.8rem; }
+.audit-json pre {
+  margin: 0 0 4px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .audit time { color: var(--muted); }
 
 code {
