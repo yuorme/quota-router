@@ -121,7 +121,7 @@ def start(env, **kw):
         **kw,
     )
     server = make_server(app, 0, (TAILNET,))
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
     thread.start()
     return server, Client(server, app)
 
