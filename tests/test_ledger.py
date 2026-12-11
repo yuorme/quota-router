@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -83,8 +84,10 @@ def test_edit_delete_and_audit(conn):
     audit = store.list_audit(conn, 10)
     assert [a["action"] for a in audit] == ["ledger.delete", "ledger.edit", "ledger.edit", "ledger.add"]
     assert [a["actor"] for a in audit] == ["web", "web", "web", "cli"]
-    assert audit[0]["target"] == "ledger/1" and audit[0]["new"] is None and audit[0]["old"]["note"] is None
-    assert audit[2]["old"]["tokens"] == 500_000 and audit[2]["new"]["tokens"] == 1_000_000
+    assert audit[0]["target"] == "ledger/1" and audit[0]["new_json"] is None
+    assert json.loads(audit[0]["old_json"])["note"] is None
+    assert json.loads(audit[2]["old_json"])["tokens"] == 500_000
+    assert json.loads(audit[2]["new_json"])["tokens"] == 1_000_000
 
 
 def test_entries_filter_and_order(conn):
@@ -150,7 +153,7 @@ def test_rollup(conn):
         "coder_usd": 3.0,
         "review_usd": 3.0,
         "blockers": 2,
-        "usd_per_blocker": 3.0,
+        "usd_per_blocker": 1.5,  # review $3 / 2 blockers
         "models": ["gpt-6.2-sol", "opus"],
         "first_at": "2026-12-10T10:00:00Z",
         "last_at": "2026-12-10T13:00:00Z",

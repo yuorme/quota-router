@@ -21,7 +21,6 @@ from .store import add_audit, db_time, nearest_windows, parse_db_time, transacti
 
 KINDS = ("code", "fix", "review", "plan", "data", "other")
 VERDICTS = ("approve", "request_changes")
-CODER_KINDS = ("code", "fix")
 QUOTA_DELTA_MAX_GAP = 30 * 60  # seconds; `record` runs every 10 minutes
 MAX_TEXT = 2000
 
@@ -238,7 +237,8 @@ def with_delta(conn: sqlite3.Connection, entry: dict) -> dict:
 
 
 def rollup(conn: sqlite3.Connection, *, repo: str | None = None) -> list[dict]:
-    """Per pull request (entries with a `pr`), newest activity first."""
+    """Per pull request (entries with a `pr`), newest activity first. `coder_usd` covers every job that isn't a
+    review; `usd_per_blocker` is review_usd / blockers."""
     where, args = ["deleted = 0", "pr IS NOT NULL"], []
     if repo is not None:
         where.append("repo = ?")
@@ -255,6 +255,7 @@ def rollup(conn: sqlite3.Connection, *, repo: str | None = None) -> list[dict]:
             return sum(values) if values else None
 
         usd = total("usd_estimate")
+        review_usd = _usd([r for r in items if r["kind"] == "review"])
         blockers = total("blockers")
         firsts = [r["started_at"] or r["created_at"] for r in items]
         lasts = [r["ended_at"] or r["started_at"] or r["created_at"] for r in items]
@@ -267,10 +268,13 @@ def rollup(conn: sqlite3.Connection, *, repo: str | None = None) -> list[dict]:
                 "jobs": len(items),
                 "tokens": total("tokens"),
                 "usd_estimate": None if usd is None else round(usd, 4),
-                "coder_usd": _usd([r for r in items if r["kind"] in CODER_KINDS]),
-                "review_usd": _usd([r for r in items if r["kind"] == "review"]),
+                "coder_usd": _usd([r for r in items if r["kind"] != "review"]),
+                "review_usd": review_usd,
                 "blockers": blockers,
-                "usd_per_blocker": round(usd / blockers, 4) if usd is not None and blockers else None,
+                # What review spent per blocker it found; null without blockers or review cost.
+                "usd_per_blocker": round(review_usd / blockers, 4)
+                if review_usd is not None and blockers
+                else None,
                 "models": sorted({r["model"] for r in items}),
                 "first_at": iso(parse_db_time(min(firsts)).replace(microsecond=0)),
                 "last_at": iso(parse_db_time(max(lasts)).replace(microsecond=0)),

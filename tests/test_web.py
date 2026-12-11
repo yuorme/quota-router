@@ -1,0 +1,498 @@
+import contextlib
+import http.client
+import json
+import shutil
+import threading
+from datetime import timedelta
+from pathlib import Path
+
+import pytest
+
+from conftest import MAX_AGE, NOW, fixture_bytes
+from quota_router import store
+from quota_router.commands import Paths
+from quota_router.model import ProviderReport, Status, Window
+from quota_router.sensors import codex, gemini
+from quota_router.sensors._proc import RunResult
+from quota_router.web.server import CSP, MAX_BODY, App, make_server
+
+EXAMPLES = Path(__file__).parent.parent / "examples"
+TOKEN = "test-token-123"
+TAILNET = "mac.tail1234.ts.net"
+
+
+def claude_ok(cfg, now):
+    windows = (
+        Window("five_hour", 10, now + timedelta(hours=3), "file:test", now),
+        Window("seven_day", 40, now + timedelta(days=4), "file:test", now),
+    )
+    return ProviderReport("claude", Status.OK, "file:test", observed_at=now, windows=windows)
+
+
+def codex_live(cfg, now):
+    return codex.parse_run(
+        RunResult(0, fixture_bytes("codex", "live_stdout.jsonl"), b""), now=now, max_age_seconds=MAX_AGE
+    )
+
+
+def gemini_live(cfg, now):
+    return gemini.parse_usage(fixture_bytes("gemini", "live.json"), now=now, max_age_seconds=MAX_AGE)
+
+
+SENSORS = {"claude": claude_ok, "codex": codex_live, "gemini": gemini_live}
+
+
+class Clock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class Client:
+    def __init__(self, server, app):
+        self.port = server.server_address[1]
+        self.app = app
+        self.host = f"127.0.0.1:{self.port}"
+
+    def request(self, method, path, body=None, *, token=TOKEN, host=None, headers=None, raw=None, ctype=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        if host is not False:
+            conn.putheader("Host", self.host if host is None else host)
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        if token is not None and method != "GET":
+            conn.putheader("X-QR-Token", token)
+        if data is not None:
+            conn.putheader("Content-Type", ctype or "application/json")
+            conn.putheader("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        if data is not None:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                conn.send(data)
+        resp = conn.getresponse()
+        payload = resp.read()
+        conn.close()
+        ctype_out = resp.getheader("Content-Type") or ""
+        parsed = json.loads(payload) if ctype_out == "application/json" else payload
+        return resp.status, resp, parsed
+
+    def get(self, path, **kw):
+        return self.request("GET", path, **kw)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.chdir(tmp_path)
+    shutil.copy(EXAMPLES / ".quota-router.toml", tmp_path / ".quota-router.toml")
+    config = tmp_path / "config.toml"
+    config.write_text(
+        (EXAMPLES / "config.toml").read_text()
+        + f'\n[web]\nallowed_hosts = ["{TAILNET}"]\nproject = "{tmp_path / ".quota-router.toml"}"\n'
+        + '\n[prices."gpt-6.2-sol"]\nusd_per_mtok = 4.0\n'
+    )
+    static = tmp_path / "static"
+    (static / "vendor").mkdir(parents=True)
+    (static / "index.html").write_text(
+        '<meta name="qr-token" content="{{QR_TOKEN}}"><script src="app.js"></script>'
+    )
+    (static / "app.js").write_text("console.log(1)")
+    (static / "vendor" / "uPlot.min.css").write_text("x{}")
+    (static / "notes.py").write_text("secret")
+    (tmp_path / "secret.js").write_text("outside")
+    return tmp_path
+
+
+def start(env, **kw):
+    clock = kw.pop("clock", Clock(NOW))
+    app = App(
+        config_path=env / "config.toml",
+        token=TOKEN,
+        sensors=SENSORS,
+        clock=clock,
+        paths=Paths(free_resets=env / "free-resets.toml", jobs=env / "jobs.jsonl"),
+        db_path=env / "state" / "quota-router" / "quota.db",
+        static_dir=env / "static",
+        demo_dir=env / "demo",
+        **kw,
+    )
+    server = make_server(app, 0, (TAILNET,))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, Client(server, app)
+
+
+@pytest.fixture
+def client(env):
+    server, c = start(env)
+    yield c
+    server.shutdown()
+    server.server_close()
+
+
+# --- static files and headers ------------------------------------------------------------------------
+
+
+def test_index_injects_token_with_security_headers(client):
+    status, resp, body = client.get("/")
+    assert status == 200
+    assert f'<meta name="qr-token" content="{TOKEN}">'.encode() in body
+    assert resp.getheader("Content-Type") == "text/html; charset=utf-8"
+    assert resp.getheader("Content-Security-Policy") == CSP
+    assert resp.getheader("X-Content-Type-Options") == "nosniff"
+    assert resp.getheader("Cache-Control") == "no-store"
+    assert resp.getheader("Access-Control-Allow-Origin") is None
+
+
+def test_static_files(client):
+    assert client.get("/app.js")[2] == b"console.log(1)"
+    assert client.get("/static/app.js")[2] == b"console.log(1)"
+    status, resp, _ = client.get("/vendor/uPlot.min.css")
+    assert status == 200 and resp.getheader("Content-Type") == "text/css; charset=utf-8"
+    for path in ("/notes.py", "/../secret.js", "/%2e%2e/secret.js", "/.hidden.js", "/missing.js", "/vendor/"):
+        assert client.get(path)[0] == 404, path
+
+
+def test_api_responses_have_security_headers(client):
+    status, resp, _ = client.get("/api/status")
+    assert status == 200
+    assert resp.getheader("Content-Type") == "application/json"
+    assert resp.getheader("Content-Security-Policy") == CSP
+    assert resp.getheader("X-Content-Type-Options") == "nosniff"
+    assert resp.getheader("Access-Control-Allow-Origin") is None
+
+
+# --- security checks -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["evil.example", "127.0.0.1", "127.0.0.1:1", "localhost", "", False])
+def test_wrong_host_is_refused(client, host):
+    status, _, body = client.get("/api/status", host=host)
+    assert status == 421 and body == {"error": "Host not allowed"}
+    assert client.get("/", host=host)[0] == 421
+
+
+@pytest.mark.parametrize("host", ["localhost:{port}", "127.0.0.1:{port}", TAILNET, TAILNET.upper()])
+def test_allowed_hosts(client, host):
+    assert client.get("/api/status", host=host.format(port=client.port))[0] == 200
+
+
+@pytest.mark.parametrize("token", [None, "", "wrong", TOKEN + "x"])
+def test_mutation_needs_token(client, token):
+    status, _, body = client.request("POST", "/api/refresh", {}, token=token)
+    assert status == 403 and "X-QR-Token" in body["error"]
+
+
+def test_get_needs_no_token(client):
+    assert client.get("/api/settings", token=None)[0] == 200
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", "http://localhost:1"])
+def test_foreign_origin_is_refused(client, origin):
+    status, _, body = client.request("POST", "/api/refresh", {}, headers={"Origin": origin})
+    assert status == 403 and "cross-origin" in body["error"]
+
+
+def test_same_origin_is_accepted(client):
+    status, _, _ = client.request("POST", "/api/refresh", {}, headers={"Origin": f"http://{client.host}"})
+    assert status == 200
+    status, _, _ = client.request("POST", "/api/refresh", host=TAILNET, headers={"Origin": f"https://{TAILNET}"})
+    assert status == 200
+
+
+@pytest.mark.parametrize("ctype", ["text/plain", "application/x-www-form-urlencoded", "multipart/form-data"])
+def test_non_json_body_is_415(client, ctype):
+    status, _, _ = client.request("POST", "/api/ledger", raw=b'{"repo": "x"}', ctype=ctype)
+    assert status == 415
+
+
+def test_oversize_body_is_413(client):
+    status, _, body = client.request("POST", "/api/ledger", raw=b" " * (MAX_BODY + 1))
+    assert status == 413 and "larger" in body["error"]
+
+
+def test_body_at_limit_is_read(client):
+    pad = MAX_BODY - len(b'{"note": ""}')
+    status, _, body = client.request("POST", "/api/free-resets/use", raw=b'{"note": "' + b"a" * pad + b'"}')
+    assert status == 400 and "unknown field" in body["error"]
+
+
+def test_invalid_json_is_400(client):
+    status, _, body = client.request("POST", "/api/ledger", raw=b"{nope")
+    assert status == 400 and body["error"] == "body is not valid JSON"
+    status, _, body = client.request("POST", "/api/ledger", raw=b'{"a": 1, "a": 2}')
+    assert status == 400
+
+
+@pytest.mark.parametrize("method", ["PUT", "OPTIONS"])
+def test_other_methods_are_405(client, method):
+    assert client.request(method, "/api/status")[0] == 405
+
+
+def test_unknown_api_path_and_wrong_method(client):
+    assert client.get("/api/nope")[0] == 404
+    assert client.request("DELETE", "/api/status")[0] == 405
+    assert client.request("POST", "/api/status", {})[0] == 405
+
+
+# --- status and refresh --------------------------------------------------------------------------------
+
+
+def test_status_before_any_record(client):
+    status, _, doc = client.get("/api/status")
+    assert status == 200 and doc["schema_version"] == 1 and doc["now"] == "2026-12-10T19:03:24Z"
+    assert [p["provider"] for p in doc["providers"]] == ["claude", "codex", "gemini"]
+    assert all(p["status"] == "unknown" and p["recorded_at"] is None for p in doc["providers"])
+    assert {p["decision"] for p in doc["plans"]} == {"hold"}
+
+
+def test_refresh_records_and_status_reads_the_store(env, client):
+    status, _, doc = client.request("POST", "/api/refresh")
+    assert status == 200
+    assert [p["status"] for p in doc["providers"]] == ["ok", "ok", "ok"]
+    status, _, doc = client.get("/api/status")
+    by = {p["provider"]: p for p in doc["providers"]}
+    assert by["claude"]["status"] == "ok" and by["claude"]["recorded_at"] == "2026-12-10T19:03:24Z"
+    assert by["codex"]["credits"]["balance"] is not None
+    roles = {p["role"]: p for p in doc["plans"]}
+    assert set(roles) >= {"coder", "reviewer"}
+    assert all(
+        set(p) == {"project", "role", "decision", "provider", "model", "effort", "wait_until", "reasons"}
+        for p in doc["plans"]
+    )
+    # An hour later, the recorded readings are stale: /api/status never reports an old reading as ok.
+    client.app.clock.now = NOW + timedelta(hours=1)
+    _, _, doc = client.get("/api/status")
+    assert {p["status"] for p in doc["providers"]} == {"stale"}
+
+
+def test_refresh_takes_no_body_and_one_at_a_time(client):
+    assert client.request("POST", "/api/refresh", {"x": 1})[0] == 400
+    client.app.refresh_lock.acquire()
+    try:
+        assert client.request("POST", "/api/refresh")[0] == 429
+    finally:
+        client.app.refresh_lock.release()
+
+
+def test_project_error_is_reported_not_raised(env, client):
+    (env / ".quota-router.toml").write_text("[roles.x]\ncandidates = []\n")
+    status, _, doc = client.get("/api/status")
+    assert status == 200 and doc["plans"] == [] and "candidates" in doc["plans_error"]
+
+
+def test_config_error_is_500_json(env, client):
+    (env / "config.toml").write_text("nope = 1\n")
+    status, _, doc = client.get("/api/settings")
+    assert status == 500 and doc["error"].startswith("config error")
+
+
+# --- history and resets --------------------------------------------------------------------------------
+
+
+def test_history(env, client):
+    reset1, reset2 = NOW - timedelta(hours=2), NOW + timedelta(hours=3)
+    with store.opened(client.app.db_path) as conn:
+        for i in range(30):  # 10-minute readings over the last five hours, with a reset two hours ago
+            at = NOW - timedelta(minutes=290 - 10 * i)
+            before = at < reset1
+            used = 50 + i if before else (i - 17) * 2.0
+            w = Window("five_hour", used, reset1 if before else reset2, "s", at)
+            credits_ = None
+            store.record(conn, [ProviderReport("claude", Status.OK, "s", observed_at=at, windows=(w,))], at)
+        from quota_router.model import Credits
+
+        for i, balance in enumerate(["100.5", "90.25"]):
+            at = NOW - timedelta(minutes=30 - 10 * i)
+            w = Window("weekly", 100, NOW + timedelta(days=2), "s", at, group="codex")
+            store.record(
+                conn,
+                [
+                    ProviderReport(
+                        "codex",
+                        Status.OK,
+                        "s",
+                        observed_at=at,
+                        windows=(w,),
+                        credits=Credits(True, False, balance),
+                    )
+                ],
+                at,
+            )
+        assert credits_ is None
+    status, _, doc = client.get("/api/history?range=5h")
+    assert status == 200 and doc["now"] == "2026-12-10T19:03:24Z" and doc["range"] == "5h"
+    by = {(s["provider"], s["window"]): s for s in doc["series"]}
+    claude = by[("claude", "five_hour")]
+    assert len(claude["points"]) == 30
+    assert claude["resets"] == ["2026-12-10T17:03:24Z"]
+    assert claude["current_reset"] == "2026-12-10T22:03:24Z"
+    proj = claude["projection"]
+    assert proj["to"][0] == "2026-12-10T22:03:24Z" and 0 <= proj["to"][1] <= 100 and proj["basis_hours"] > 0.5
+    assert by[("codex", "weekly")]["group"] == "codex" and by[("codex", "weekly")]["projection"] is None
+    assert doc["credits"] == [
+        {"provider": "codex", "points": [["2026-12-10T18:33:24Z", 100.5], ["2026-12-10T18:43:24Z", 90.25]]}
+    ]
+    for rng in ("24h", "7d", "30d"):
+        assert client.get(f"/api/history?range={rng}")[0] == 200
+    assert client.get("/api/history?range=1y")[0] == 400
+    assert client.get("/api/history?range=5h&range=7d")[0] == 400
+
+
+def test_resets_and_free_resets(env, client):
+    client.request("POST", "/api/refresh")
+    status, _, entry = client.request(
+        "POST", "/api/free-resets", {"provider": "claude", "expires_at": "2026-12-15T00:00:00Z", "note": "promo"}
+    )
+    assert status == 200
+    assert (
+        entry["provider"] == "claude"
+        and entry["expires_at"] == "2026-12-15T00:00:00Z"
+        and entry["note"] == "promo"
+    )
+    assert entry["expired"] is False and len(entry["id"]) == 12
+    status, _, doc = client.get("/api/resets")
+    times = [w["resets_at"] for w in doc["windows"] if w["resets_at"]]
+    assert times == sorted(times) and len(doc["windows"]) >= 4
+    assert set(doc["windows"][0]) == {"provider", "group", "window", "used_percent", "resets_at"}
+    assert doc["free_resets"] == [entry]
+    for bad in (
+        {"provider": "x", "expires_at": "2026-12-15T00:00:00Z"},
+        {"provider": "claude", "expires_at": "2026-12-15T00:00:00"},
+        {"provider": "claude", "expires_at": "2026-01-01T00:00:00Z"},
+        {"provider": "claude"},
+        {"provider": "claude", "expires_at": 5},
+        {"provider": "claude", "expires_at": "2026-12-15T00:00:00Z", "extra": 1},
+    ):
+        assert client.request("POST", "/api/free-resets", bad)[0] == 400, bad
+    status, _, used = client.request("POST", "/api/free-resets/use", {"provider": "claude"})
+    assert status == 200 and used == entry
+    assert client.request("POST", "/api/free-resets/use", {"provider": "claude"})[0] == 400
+    _, _, audit = client.get("/api/audit")
+    assert [a["action"] for a in audit["entries"]] == ["free_resets.use", "free_resets.add"]
+    assert audit["entries"][0]["actor"] == "web"
+
+
+# --- settings and audit --------------------------------------------------------------------------------
+
+
+def test_settings(env, client):
+    status, _, doc = client.get("/api/settings")
+    assert status == 200 and doc["overrides_path"] == str(env / "overrides.json")
+    by = {s["key"]: s for s in doc["settings"]}
+    assert by["providers.codex.max_concurrent"] == {
+        "key": "providers.codex.max_concurrent",
+        "value": 5,
+        "source": "config",
+        "type": "int",
+    }
+    assert by["providers.claude.orchestrator_floor.reserve"]["value"] == 20
+    status, _, s = client.request(
+        "PATCH", "/api/settings", {"key": "providers.codex.allow_credits", "value": True}
+    )
+    assert status == 200 and s == {
+        "key": "providers.codex.allow_credits",
+        "value": True,
+        "source": "override",
+        "type": "bool",
+    }
+    assert json.loads((env / "overrides.json").read_text())["values"] == {"providers.codex.allow_credits": True}
+    for bad in (
+        {"key": "providers.codex.allow_credits", "value": "yes"},
+        {"key": "providers.claude.stop_at.five_hour", "value": 0},
+        {"key": "providers.claude.orchestrator_floor.reserve", "value": 100},
+        {"key": "providers.codex.max_concurrent", "value": 0},
+        {"key": "web.port", "value": 1},
+        {"key": "providers.codex.allow_credits"},
+        {"key": 5, "value": 1},
+    ):
+        assert client.request("PATCH", "/api/settings", bad)[0] == 400, bad
+    status, _, s = client.request(
+        "PATCH", "/api/settings", {"key": "providers.codex.allow_credits", "value": None}
+    )
+    assert s["source"] == "default" and s["value"] is False
+    _, _, audit = client.get("/api/audit?limit=5")
+    entries = audit["entries"]
+    assert [e["action"] for e in entries] == ["settings.clear", "settings.set"]
+    assert entries[1]["target"] == "providers.codex.allow_credits"
+    assert json.loads(entries[1]["old_json"]) == {"value": False, "source": "default"}
+    assert json.loads(entries[1]["new_json"]) == {"value": True, "source": "override"}
+    assert client.get("/api/audit?limit=0")[0] == 400
+    assert client.get("/api/audit?limit=x")[0] == 400
+
+
+# --- ledger --------------------------------------------------------------------------------------------
+
+
+def test_ledger_endpoints(client):
+    body = {"repo": "o/r", "pr": 3, "kind": "code", "provider": "codex", "model": "gpt-6.2-sol", "tokens": 250000}
+    status, _, e = client.request("POST", "/api/ledger", body)
+    assert status == 201 and e["usd_estimate"] == 1.0 and e["quota_delta"] is None
+    review = {**body, "kind": "review", "tokens": 500000, "blockers": 1, "verdict": "request_changes"}
+    client.request("POST", "/api/ledger", review)
+    assert client.request("POST", "/api/ledger", {**body, "kind": "nap"})[0] == 400
+    status, _, doc = client.get("/api/ledger?repo=o/r&pr=3")
+    assert status == 200 and [x["kind"] for x in doc["entries"]] == ["review", "code"]
+    assert client.get("/api/ledger?pr=x")[0] == 400
+    status, _, e2 = client.request("PATCH", f"/api/ledger/{e['id']}", {"tokens": 500000})
+    assert status == 200 and e2["usd_estimate"] == 2.0
+    assert client.get(f"/api/ledger/{e['id']}")[2]["tokens"] == 500000
+    assert client.request("PATCH", f"/api/ledger/{e['id']}", {"verdict": "meh"})[0] == 400
+    assert client.request("PATCH", "/api/ledger/999", {"note": "x"})[0] == 404
+    _, _, roll = client.get("/api/ledger/rollup?repo=o/r")
+    p3 = roll["prs"][0]
+    assert (p3["usd_estimate"], p3["coder_usd"], p3["review_usd"], p3["usd_per_blocker"]) == (4.0, 2.0, 2.0, 2.0)
+    assert client.request("DELETE", f"/api/ledger/{e['id']}", {})[0] == 200  # the page sends {}
+    assert client.request("DELETE", f"/api/ledger/{e['id']}")[0] == 404
+    assert [x["kind"] for x in client.get("/api/ledger")[2]["entries"]] == ["review"]
+    assert client.request("PUT", f"/api/ledger/{e['id']}")[0] == 405
+
+
+def test_delete_needs_token(client):
+    assert client.request("DELETE", "/api/ledger/1", token=None)[0] == 403
+
+
+# --- demo mode -----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def demo(env):
+    d = env / "demo"
+    d.mkdir()
+    (d / "status.json").write_text('{"demo": "status"}')
+    (d / "history.json").write_text('{"demo": "history"}')
+    (d / "history_5h.json").write_text('{"demo": "history 5h"}')
+    (d / "ledger_rollup.json").write_text('{"demo": "rollup"}')
+    (d / "broken.json").write_text("{")
+    server, c = start(env, demo=True)
+    yield c
+    server.shutdown()
+    server.server_close()
+
+
+def test_demo_mode(env, demo):
+    assert demo.get("/api/status")[2] == {"demo": "status"}
+    assert demo.get("/api/history?range=5h")[2] == {"demo": "history 5h"}
+    assert demo.get("/api/history?range=7d")[2] == {"demo": "history"}
+    assert demo.get("/api/ledger/rollup")[2] == {"demo": "rollup"}
+    assert demo.get("/api/settings")[0] == 404
+    assert demo.get("/api/broken")[0] == 500
+    status, _, echo = demo.request("POST", "/api/ledger", {"repo": "x"})
+    assert status == 200 and echo == {"repo": "x"}
+    assert demo.request("PATCH", "/api/settings", {"key": "claude.probe", "value": True})[0] == 200
+    assert not (env / "overrides.json").exists()
+    assert not (env / "state" / "quota-router" / "quota.db").exists()
+    # The security checks still apply in demo mode.
+    assert demo.request("POST", "/api/ledger", {"repo": "x"}, token=None)[0] == 403
+    assert demo.get("/api/status", host="evil.example")[0] == 421
+
+
+def test_package_ships_demo_and_static_dirs():
+    from quota_router.web import server
+
+    assert server.STATIC_DIR.name == "static" and server.DEMO_DIR.name == "demo"
+    assert server.STATIC_DIR.parent == Path(server.__file__).parent

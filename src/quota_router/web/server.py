@@ -90,7 +90,7 @@ def new_token() -> str:
 def save_token(token: str, state_dir: Path | None = None) -> Path:
     state_dir = state_dir or default_state_dir()
     if not state_dir.exists():
-        state_dir.mkdir(parents=True, mode=0o700)
+        state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
     path = state_dir / TOKEN_FILE
     write_private_file(path, (token + "\n").encode("ascii"))
     return path

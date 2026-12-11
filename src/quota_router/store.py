@@ -7,7 +7,8 @@ the audit trail live in the same file.
 Every write runs in a `BEGIN IMMEDIATE` transaction with a busy timeout, so concurrent `record` runs, the web
 server and the ledger CLI serialize instead of failing or corrupting the file. Migrations are forward-only and
 run inside the same kind of transaction, re-reading the schema version once the write lock is held. The
-database file and its directory are created with modes 0600 and 0700.
+database file and its directory are created with modes 0600 and 0700. First-time setup (WAL mode and
+migrations) runs under an exclusive lock on the sibling `quota.db.lock`.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from ._lock import locked
 from .config import default_state_dir
 from .model import Credits, ProviderReport, Status, Window, report_to_dict, unknown
 
@@ -110,7 +112,7 @@ def _private_file(path: Path) -> None:
     """Create the directory (0700) and the database file (0600) before SQLite opens it; its -wal and -shm
     files take the database file's mode."""
     if not path.parent.exists():
-        path.parent.mkdir(parents=True, mode=0o700)
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     os.close(fd)
 
@@ -123,9 +125,13 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA foreign_keys = ON")
-        _migrate(conn)
+        # Switching to WAL returns "database is locked" without waiting when another connection is setting up
+        # at the same moment, so first-time setup is serialized by a file lock. WAL mode persists in the file.
+        if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal" or schema_version(conn) != SCHEMA_VERSION:
+            with locked(path):
+                conn.execute("PRAGMA journal_mode = WAL")
+                _migrate(conn)
     except BaseException:
         conn.close()
         raise
@@ -371,7 +377,14 @@ def add_audit(
     """Append one audit row. Call inside the transaction that makes the change when there is one."""
     conn.execute(
         "INSERT INTO audit (at, actor, action, target, old_json, new_json) VALUES (?, ?, ?, ?, ?, ?)",
-        (db_time(at), actor, action, target, json.dumps(old), json.dumps(new)),
+        (
+            db_time(at),
+            actor,
+            action,
+            target,
+            None if old is None else json.dumps(old),
+            None if new is None else json.dumps(new),
+        ),
     )
 
 
@@ -386,8 +399,8 @@ def list_audit(conn: sqlite3.Connection, limit: int) -> list[dict]:
             "actor": r["actor"],
             "action": r["action"],
             "target": r["target"],
-            "old": json.loads(r["old_json"]) if r["old_json"] is not None else None,
-            "new": json.loads(r["new_json"]) if r["new_json"] is not None else None,
+            "old_json": r["old_json"],  # JSON text, as stored
+            "new_json": r["new_json"],
         }
         for r in rows
     ]
