@@ -1,6 +1,8 @@
-"""Planner commands: `plan`, `log-job`, `jobs`, `free-resets`, and the planner part of `status`.
+"""Planner commands: `plan`, `advise`, `log-job`, `jobs`, `free-resets`, and the planner part of `status`.
 
 Exit codes for `plan`: 0 run, 4 wait, 3 hold, 5 every candidate vetoed, 2 usage or configuration error.
+`advise` is advisory: 0 always, 2 on a usage or configuration error (including a candidate missing a required
+group, as in `plan`).
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import pace as pacing
 from .config import Config
 from .free_resets import (
     DEFAULT_FREE_RESETS_PATH,
@@ -24,7 +27,18 @@ from .free_resets import (
 )
 from .jobs import JobLogError, default_jobs_path, job_to_dict, log_end, log_start, read_jobs, running_counts
 from .model import ProviderReport, Status, iso
-from .planner import PLAN_SCHEMA_VERSION, Decision, Plan, plan, plan_to_dict, report_groups
+from .pace import Assessment, PaceKey, PaceState, WindowPace
+from .planner import (
+    PLAN_SCHEMA_VERSION,
+    CandidatePace,
+    Considered,
+    Decision,
+    Plan,
+    Verdict,
+    plan,
+    plan_to_dict,
+    report_groups,
+)
 from .project import PROJECT_FILE, Project, ProjectError, Role, find_project, load_project
 from .sensors import PROVIDERS, Sensor, collect_at
 
@@ -36,6 +50,7 @@ EXIT_VETO = 5
 PLAN_EXIT = {Decision.RUN: EXIT_RUN, Decision.WAIT: EXIT_WAIT, Decision.HOLD: EXIT_HOLD, Decision.VETO: EXIT_VETO}
 
 PLANNER_ERRORS = (ProjectError, FreeResetError, JobLogError)
+ADVISE_SCHEMA = 1  # `advise --json` has its own schema version
 
 
 class UsageError(ValueError):
@@ -100,6 +115,10 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     use = fr_sub.add_parser("use", help="remove the soonest-expiring entry (after resetting in the vendor UI)")
     use.add_argument("--provider", required=True, choices=PROVIDERS)
 
+    adv = sub.add_parser("advise", help="each window's pace to its reset, and routing suggestions (advisory)")
+    adv.add_argument("--json", action="store_true", help=f"the JSON document (schema_version {ADVISE_SCHEMA})")
+    adv.add_argument("--project", type=Path, help=f"project config (default: nearest {PROJECT_FILE})")
+
 
 def _until(dt: datetime | None, now: datetime) -> str:
     if dt is None:
@@ -151,9 +170,11 @@ def _plan_role(
     paths: Paths,
     reports: dict[str, ProviderReport] | None = None,
     check_groups: bool = True,
+    pace_by_key: dict[PaceKey, WindowPace] | None = None,
 ) -> tuple[Plan, datetime]:
     """Plan one role. The decision time is collect_at's single clock reading, taken after every sensor returned
-    and used to finalize every report; the free resets and the job log are read after it."""
+    and used to finalize every report; the free resets and the job log are read after it. Pace is read from the
+    history (read-only) unless `pace_by_key` is given; any pace failure means no pace."""
     role = project.roles.get(role_name)
     if role is None:
         known = ", ".join(sorted(project.roles)) or "none"
@@ -171,7 +192,10 @@ def _plan_role(
         _check_groups(project, role, reports, skip)
     free = load_free_resets(paths.free_resets)
     running = running_counts(read_jobs(paths.jobs), now)  # after collection: jobs may start meanwhile
-    return plan(role, reports, cfg.providers, free, running, now, exclude), now
+    if pace_by_key is None:
+        assessed, _ = pacing.collect(paths.db, list(reports.values()), cfg.providers, free, cfg.pace, now)
+        pace_by_key = pacing.pace_map(assessed)
+    return plan(role, reports, cfg.providers, free, running, now, exclude, pace=pace_by_key), now
 
 
 def clock() -> datetime:
@@ -329,17 +353,25 @@ def status_extras(
     project_path: Path | None,
     all_providers: bool,
 ) -> list[str]:
-    """Free-reset lines and, inside a project, each role's candidates with their current decision."""
-    lines = format_free_resets(load_free_resets(paths.free_resets), now)
+    """Free-reset lines, the pace line of each provider and, inside a project, each role's candidates with their
+    current decision."""
+    free = load_free_resets(paths.free_resets)
+    lines = format_free_resets(free, now)
+    assessed, note = pacing.collect(paths.db, reports, cfg.providers, free, cfg.pace, now)
+    if cfg.pace.enabled:
+        lines += format_pace(reports, assessed, note)
     path = project_path or find_project(Path.cwd())
     if path is None or not all_providers:
         return lines
     project = _project(path)
     by_provider = {r.provider: r for r in reports}
+    by_key = pacing.pace_map(assessed)
     rows = [("ROLE", "PLAN", "CANDIDATE", "EFFORT", "DECISION", "UNTIL (UTC)")]
     for name in project.roles:
         # status shows a missing group as a hold rather than failing; `plan` reports it as a config error.
-        p, _ = _plan_role(project, name, [], cfg, now, None, paths, reports=by_provider, check_groups=False)
+        p, _ = _plan_role(
+            project, name, [], cfg, now, None, paths, reports=by_provider, check_groups=False, pace_by_key=by_key
+        )
         verdict = str(p.decision) + (f" {p.candidate.label}" if p.candidate else "")
         for i, item in enumerate(p.considered):
             rows.append(
@@ -353,3 +385,235 @@ def status_extras(
                 )
             )
     return [*lines, *([""] if lines else []), f"roles from {project.path}:", *_table(rows)]
+
+
+# --- pace: status lines and `advise` ---------------------------------------------------------------------------
+
+
+def _window_name(a: Assessment) -> str:
+    """Display only (like the GROUP column of `status`); reasons never carry vendor group names."""
+    return f"{a.group}/{a.window}" if a.group else a.window
+
+
+def _pace_detail(p: WindowPace) -> str:
+    text = f"{p.projected:.0f}% at reset vs target {p.target:g}%"
+    if p.hours_early is not None:
+        return f"{text}, reached ~{p.hours_early:.0f}h early"
+    if p.points_unused is not None:
+        return f"{text}, ~{p.points_unused:.0f} pts unused"
+    return text
+
+
+def format_pace(reports: list[ProviderReport], assessed: list[Assessment], note: str | None) -> list[str]:
+    """One pace line per provider for `status`."""
+    if note is not None:
+        return [f"pace: none ({note})"]
+    lines = []
+    for r in reports:
+        mine = [a for a in assessed if a.provider == r.provider]
+        if not mine:
+            why = f"the reading is {r.status}" if r.status is not Status.OK else "no weekly or five-hour window"
+            lines.append(f"pace: {r.provider}: none ({why})")
+            continue
+        parts = [
+            f"{_window_name(a)} none ({a.note})"
+            if a.pace is None
+            else f"{_window_name(a)} {pacing.state_text(a.pace.state)} ({_pace_detail(a.pace)})"
+            for a in mine
+        ]
+        lines.append(f"pace: {r.provider}: " + "; ".join(parts))
+    return lines
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    kind: str  # route, promote or warning
+    role: str
+    candidate: str  # the hot candidate (route, warning) or the cold one to promote
+    to: str | None  # route: the candidate to use instead
+    text: str
+
+
+def _hot_text(c: Considered) -> str:
+    hot = [p for _, p in c.pace.windows if p.state is PaceState.HOT and p.hours_early is not None]
+    p = max(hot, key=lambda p: p.hours_early)
+    return f"at this pace {p.provider} hits its {p.window} stop ~{p.hours_early:.0f}h before the reset"
+
+
+def _cold_text(cp: CandidatePace) -> str:
+    cold = [p for _, p in cp.windows if p.state is PaceState.COLD and p.window in pacing.WEEKLY_NAMES]
+    p = max(cold, key=lambda p: p.points_unused or 0.0)
+    resets = f" (+ {p.free_resets} free reset{'s' if p.free_resets != 1 else ''})" if p.free_resets else ""
+    return f"~{p.points_unused:.0f} points of {p.provider}'s {p.window}{resets} will expire unused"
+
+
+def suggest(plans: list[tuple[Role, Plan]]) -> list[Suggestion]:
+    """Advice from each role's plan (computed with pace), in role order:
+    - a role whose first candidate that can run now is hot, and that lists a cold or on-pace candidate that can
+      run now: route it there (cold first, then the role's order) until the next reset;
+    - a hot first candidate without such an alternative: a warning;
+    - a candidate whose provider pool is cold and that no role lists first: promote it in each role listing it.
+    """
+    out: list[Suggestion] = []
+    for role, p in plans:
+        runnable = [c for c in p.considered if c.verdict in (Verdict.RUN, Verdict.OUTRANKED)]
+        if not runnable or runnable[0].pace is None or runnable[0].pace.state is not PaceState.HOT:
+            continue
+        first = runnable[0]
+        alts = [c for c in runnable[1:] if c.pace is not None and c.pace.state is not PaceState.HOT]
+        alts.sort(key=lambda c: pacing.RANK[c.pace.state])  # stable: cold first, then the role's order
+        label = first.candidate.label
+        if alts:
+            to = alts[0]
+            out.append(
+                Suggestion(
+                    "route",
+                    role.name,
+                    label,
+                    to.candidate.label,
+                    f"route {role.name} to {to.candidate.label} until the next reset: {_hot_text(first)} "
+                    f"({to.candidate.label} is {pacing.state_text(to.pace.state)})",
+                )
+            )
+        else:
+            out.append(
+                Suggestion(
+                    "warning",
+                    role.name,
+                    label,
+                    None,
+                    f"{role.name}: {label} is hot and the role lists no cold or on-pace candidate that can run "
+                    f"now: {_hot_text(first)}",
+                )
+            )
+    first_pools = {(role.candidates[0].provider, role.candidates[0].group) for role, _ in plans}
+    for role, p in plans:
+        seen: set[str] = set()
+        for c in p.considered:
+            pool = (c.candidate.provider, c.candidate.group)
+            if c.pace is None or c.pace.state is not PaceState.COLD or pool in first_pools:
+                continue
+            label = c.candidate.label
+            if label in seen:
+                continue
+            seen.add(label)
+            out.append(
+                Suggestion(
+                    "promote",
+                    role.name,
+                    label,
+                    None,
+                    f"promote {label} in role {role.name} (it is a listed candidate): {_cold_text(c.pace)}",
+                )
+            )
+    return out
+
+
+def _assessment_dict(a: Assessment) -> dict:
+    base = {
+        "provider": a.provider,
+        "group": a.group,
+        "window": a.window,
+        "used_percent": a.used,
+        "resets_at": iso(a.resets_at),
+        "note": a.note,
+    }
+    if a.pace is None:
+        empty = ("state", "projected", "target", "free_resets", "per_hour", "hours_early", "points_unused")
+        return {**base, **dict.fromkeys(empty), "readings": None, "basis_hours": None}
+    d = pacing.window_pace_to_dict(a.pace)
+    return {**base, **{k: v for k, v in d.items() if k not in ("window", "group", "used_percent")}}
+
+
+def format_advice(
+    reports: list[ProviderReport],
+    assessed: list[Assessment],
+    note: str | None,
+    suggestions: list[Suggestion],
+    project: Project | None,
+    margin: float,
+    now: datetime,
+) -> str:
+    rows = [("PROVIDER", "GROUP", "WINDOW", "USED", "AT RESET", "TARGET", "PACE", "PTS/H", "RESETS (UTC)", "NOTE")]
+    for r in reports:
+        mine = [a for a in assessed if a.provider == r.provider]
+        if not mine:
+            why = f"the reading is {r.status}" if r.status is not Status.OK else "no weekly or five-hour window"
+            rows.append((r.provider, "-", "-", "-", "-", "-", "-", "-", "-", why))
+        for a in mine:
+            p = a.pace
+            if p is None:
+                cells = ("-", "-", "-", "-", a.note or "")
+            else:
+                extra = (
+                    f"~{p.hours_early:.0f}h early"
+                    if p.hours_early is not None
+                    else (f"~{p.points_unused:.0f} pts unused" if p.points_unused is not None else "")
+                )
+                if p.free_resets:
+                    extra = f"{extra}{'; ' if extra else ''}target counts {p.free_resets} free reset(s)"
+                state = pacing.state_text(p.state)
+                cells = (f"{p.projected:.0f}%", f"{p.target:g}%", state, f"{p.per_hour:.2f}", extra)
+            rows.append(
+                (
+                    a.provider,
+                    a.group or "-",
+                    a.window,
+                    f"{a.used:.1f}%".replace(".0%", "%"),
+                    cells[0],
+                    cells[1],
+                    cells[2],
+                    cells[3],
+                    _until(a.resets_at, now),
+                    cells[4],
+                )
+            )
+    lines = [f"pace (advisory; hot or cold beyond {margin:g} points of the target):", *_table(rows)]
+    if note is not None:
+        lines.append(f"note: {note}")
+    lines.append("")
+    if project is None:
+        lines.append(f"suggestions: none (no {PROJECT_FILE} found; pass --project PATH)")
+    elif not suggestions:
+        lines.append(f"suggestions for {project.path}: none")
+    else:
+        lines.append(f"suggestions for {project.path}:")
+        lines += [f"  - {s.text}" for s in suggestions]
+    return "\n".join(lines)
+
+
+def cmd_advise(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -> int:
+    """Advisory: exit 0 whatever the pace, 2 only on a usage or configuration error (raised to `cli.main`)."""
+    path = args.project or find_project(Path.cwd())
+    project = _project(path) if path is not None else None
+    reports, now = collect_at(cfg, now, None, sensors, clock=None if now else _clock)
+    free = load_free_resets(paths.free_resets)
+    assessed, note = pacing.collect(paths.db, reports, cfg.providers, free, cfg.pace, now)
+    suggestions: list[Suggestion] = []
+    if project is not None:
+        by_provider = {r.provider: r for r in reports}
+        by_key = pacing.pace_map(assessed)
+        plans = []
+        for name, role in project.roles.items():
+            # A candidate missing its required group is a configuration error here, as in `plan` (exit 2).
+            p, _ = _plan_role(project, name, [], cfg, now, None, paths, by_provider, pace_by_key=by_key)
+            plans.append((role, p))
+        suggestions = suggest(plans)
+    if args.json:
+        doc = {
+            "schema_version": ADVISE_SCHEMA,
+            "generated_at": iso(now),
+            "enabled": cfg.pace.enabled,
+            "margin_points": cfg.pace.margin_points,
+            "note": note,
+            "project": None if project is None else str(project.path),
+            "windows": [_assessment_dict(a) for a in assessed],
+            "suggestions": [
+                {"kind": s.kind, "role": s.role, "candidate": s.candidate, "to": s.to, "text": s.text}
+                for s in suggestions
+            ],
+        }
+        print(json.dumps(doc, indent=2))
+    else:
+        print(format_advice(reports, assessed, note, suggestions, project, cfg.pace.margin_points, now))
+    return 0

@@ -16,3 +16,10 @@ def fixture_bytes(provider: str, name: str) -> bytes:
 @pytest.fixture
 def fixtures() -> Path:
     return FIXTURES
+
+
+@pytest.fixture(autouse=True)
+def private_state_dir(monkeypatch, tmp_path_factory):
+    """Commands run with default paths (e.g. `status` reading the history for pace) see a temporary state
+    directory, never the user's ~/.local/state/quota-router."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("xdg-state")))

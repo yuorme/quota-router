@@ -31,6 +31,11 @@ usd_per_mtok = 4.0
 estimated = true
 source = "https://..."
 
+[pace]                         # advisory forecast; never gates (see pace.py)
+enabled = true
+margin_points = 15             # hot at target + 15 or above, cold at target - 15 or below
+min_hours = { weekly = 12, five_hour = 1 }   # readings since the last reset must span this long
+
 overrides.json beside the config file is layered on top (see overrides.py).
 """
 
@@ -63,6 +68,16 @@ class Price:
 
 
 @dataclass(frozen=True)
+class PaceSettings:
+    """`[pace]`: the advisory forecast (pace.py). It never gates; see README "Pace"."""
+
+    enabled: bool = True
+    margin_points: float = 15.0  # hot at target + margin or above, cold at target - margin or below
+    min_hours_weekly: float = 12.0  # readings since the last reset must span this long (weekly, seven_day)
+    min_hours_five_hour: float = 1.0
+
+
+@dataclass(frozen=True)
 class Config:
     max_age_seconds: float = 900.0
     claude_rate_limits_file: Path = field(default_factory=lambda: Path("~/.claude/rate-limits.json").expanduser())
@@ -84,6 +99,7 @@ class Config:
     web_project: Path | None = None
     web_keep_days: int = 90
     prices: dict[str, Price] = field(default_factory=dict)
+    pace: PaceSettings = field(default_factory=PaceSettings)
     # Keys set by overrides.json (after validation), for `status` to mark them.
     overrides: dict[str, object] = field(default_factory=dict)
 
@@ -132,7 +148,7 @@ def _text(value: object, key: str) -> str:
 def parse_config(data: dict) -> Config:
     """Build a Config from parsed TOML. Unknown keys are rejected so typos don't silently fall back."""
     allowed = {
-        "": {"max_age_seconds", "claude", "codex", "gemini", "providers", "web", "prices"},
+        "": {"max_age_seconds", "claude", "codex", "gemini", "providers", "web", "prices", "pace"},
         "claude": {
             "rate_limits_file",
             "probe",
@@ -178,7 +194,37 @@ def parse_config(data: dict) -> Config:
         kwargs.update(_web_section(data["web"]))
     if "prices" in data:
         kwargs["prices"] = _prices(data["prices"])
+    if "pace" in data:
+        kwargs["pace"] = _pace(data["pace"])
     return Config(**{**cfg.__dict__, **kwargs})
+
+
+def _pace(section: object) -> PaceSettings:
+    if not isinstance(section, dict):
+        raise ConfigError("[pace] must be a table")
+    for key in section:
+        if key not in {"enabled", "margin_points", "min_hours"}:
+            raise ConfigError(f"unknown key pace.{key}")
+    kwargs: dict[str, object] = {}
+    if "enabled" in section:
+        if not isinstance(section["enabled"], bool):
+            raise ConfigError(f"pace.enabled must be true or false, got {section['enabled']!r}")
+        kwargs["enabled"] = section["enabled"]
+    if "margin_points" in section:
+        margin = finite_number(section["margin_points"])
+        if margin is None or margin < 0:
+            got = section["margin_points"]
+            raise ConfigError(f"pace.margin_points must be a finite number of at least 0, got {got!r}")
+        kwargs["margin_points"] = margin
+    if "min_hours" in section:
+        table = section["min_hours"]
+        if not isinstance(table, dict):
+            raise ConfigError("pace.min_hours must be a table like { weekly = 12, five_hour = 1 }")
+        for key, value in table.items():
+            if key not in {"weekly", "five_hour"}:
+                raise ConfigError(f"unknown key pace.min_hours.{key} (known: weekly, five_hour)")
+            kwargs[f"min_hours_{key}"] = _positive(value, f"pace.min_hours.{key}")
+    return PaceSettings(**kwargs)
 
 
 def _web_section(section: object) -> dict[str, object]:

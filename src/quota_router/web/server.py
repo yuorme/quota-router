@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .. import history, ledger, store
+from .. import history, ledger, pace, store
 from ..commands import PLANNER_ERRORS, Paths, UsageError, _plan_role
 from ..config import Config, ConfigError, default_state_dir, load_layers, parse_config
 from ..free_resets import (
@@ -153,14 +153,28 @@ class App:
 
     def plans(self, cfg: Config, reports: list[ProviderReport], now: datetime) -> tuple[list[dict], str | None]:
         """Each role's plan for `[web] project`, from the given reports. A project error is reported, not
-        raised, so the rest of the page still works."""
+        raised, so the rest of the page still works. Pace is read once, from the database the page reads
+        (`db_path`), and shared by every role."""
         try:
             project = load_project(cfg.web_project)
             by_provider = {r.provider: r for r in reports}
+            free = load_free_resets(self.paths.free_resets)
+            db = (self.db_path or store.default_db_path()).expanduser()
+            assessed, _ = pace.collect(db, reports, cfg.providers, free, cfg.pace, now)
+            by_key = pace.pace_map(assessed)
             out = []
             for name in project.roles:
                 p, _ = _plan_role(
-                    project, name, [], cfg, now, None, self.paths, reports=by_provider, check_groups=False
+                    project,
+                    name,
+                    [],
+                    cfg,
+                    now,
+                    None,
+                    self.paths,
+                    reports=by_provider,
+                    check_groups=False,
+                    pace_by_key=by_key,
                 )
                 d = plan_to_dict(p)
                 out.append(

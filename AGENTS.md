@@ -21,7 +21,8 @@ See README.md for the commands, sensors and JSON schema.
 ## Rules
 - **Standard library only at runtime.** Python 3.12+. Dev tools (`pytest`, `ruff`) live in the `dev` extra.
 - **Vendor numbers only.** Never estimate usage from local logs, token counts, transcripts or burn rates. If a
-  vendor doesn't report a number, the answer is `unknown`.
+  vendor doesn't report a number, the answer is `unknown`. (Pace projects recorded vendor readings to the reset
+  for advice only; it never stands in for a reading.)
 - **Fail closed.** Validate every field you read. Missing or mistyped required fields, bad exits, timeouts and
   garbage output become `unknown` with a reason. Old data or a passed reset time is `stale`, never `ok`.
 - **Reasons are safe.** Failure reasons use schema field names and positional indexes only, never
@@ -33,9 +34,10 @@ See README.md for the commands, sensors and JSON schema.
 - **Pure core, thin I/O.** Parsers take bytes or dicts plus `now` and return data. Only the adapter edge
   (`sensors/_proc.py`, the file read in `sensors/claude.py`, the probe cache in `sensors/claude_probe.py`)
   touches the system; every subprocess has a timeout.
-- **The planner is a pure rule.** `planner.plan()` takes reports, limits, free resets, running counts and `now`
-  and reads nothing else. No LLM, no burn-rate history, no job-cost estimates: when unsure, `hold` or `wait`.
-  The rule in README.md ("Decision rule") and the code change together, with a test per branch.
+- **The planner is a pure rule.** `planner.plan()` takes reports, limits, free resets, running counts, `now` and
+  the optional pace map, and reads nothing else. No LLM and no job-cost estimates; burn rate only through the
+  pace rule below. When unsure, `hold` or `wait`. The rule in README.md ("Decision rule") and the code change
+  together, with a test per branch.
 - **No vendor credentials.** Never read or forward Claude.ai, ChatGPT or Google tokens, and never call vendor
   HTTP endpoints directly. Don't wrap `agy -p` or other commands that spend model quota; the only exception is
   the opt-in, cached Claude probe (`claude -p`, off by default).
@@ -46,11 +48,26 @@ See README.md for the commands, sensors and JSON schema.
   subprocesses). The JSON schema and exit codes are tested; changing them needs a `schema_version` bump and a
   README update.
 
-- **Dashboard data is display-only.** History, projections, the ledger and its prices never feed `plan()`.
+- **Dashboard data is display-only, except the pace signal.** History, projections, the ledger and its prices
+  never feed `plan()`, except the advisory pace (`pace.py`, read-only from the history; see "Pace" below).
   Settings change only through `overrides.json`, validated like `config.toml`, and every change is audited.
 - **The store is shared.** Every SQLite write is one `BEGIN IMMEDIATE` transaction; schema changes are new
   forward-only entries in `store.MIGRATIONS`. Tests never write outside temp dirs (`agent` tests pass `--dir`
   and a fake `launchctl`).
+
+## Pace (advisory forecast)
+- `pace` is a rough least-squares projection of each window to its reset. It is advisory: it may add a `pace:`
+  reason and reorder candidates that already pass every gate. It never changes `hold`, `veto` or `wait`, never
+  produces `run` for a candidate the gates did not pass, never creates a wait or a hold, and never touches
+  `stop_at`, the orchestrator floor or the credit veto.
+- Missing or thin data means no pace: the plan is exactly what the gates and urgency give.
+- Blocker test for any change to pace: a finding blocks only if (1) pace can turn a gated candidate or plan into
+  `run`; (2) a pace failure crashes `plan`/`advise`, changes an exit code or schema, or writes, deletes or rewrites
+  stored data; or (3) pace for one provider or window is applied to another. Everything else — a noisy slope, a
+  late or missing flag, a reorder a better forecast would not make, a threshold that seems off — is a non-blocking
+  note. Reviewers don't construct readings to make the slope wrong; it is known to be rough. Tag every finding
+  a/b/c/d (real costly risk / low-impact / out-of-model / caused by complexity). After two regressions in one
+  feature, revert it rather than patch again.
 
 ## Checks
 ```sh

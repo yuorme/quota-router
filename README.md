@@ -7,13 +7,15 @@ the orchestrator.
 
 Commands: the **sensors** (`status`, `doctor`) read the vendors' numbers, and the **planner** (`plan`,
 `log-job`, `jobs`, `free-resets`) picks a model for a job from per-project roles in `.quota-router.toml`; see
-[Planner](#planner). The **dashboard** (`record`, `web`, `agent`, `ledger`) keeps a usage history and a cost
+[Planner](#planner). `advise` says which windows are on course to run out early or leave quota unused, and how
+to move work between models; see [Pace](#pace-advisory). The **dashboard** (`record`, `web`, `agent`, `ledger`) keeps a usage history and a cost
 ledger and shows them on a local web page; see [Web dashboard](#web-dashboard).
 
 Design rules:
 
 - **Vendor numbers only.** Every percentage comes from the vendor's own report. Nothing is estimated from
-  local logs, token counts or burn rates.
+  local logs, token counts or burn rates. The advisory [pace](#pace-advisory) projects recorded vendor readings
+  to the window's reset; it never stands in for a reading and never gates a job.
 - **Fail closed.** A sensor that can't read fresh, well-formed data reports `unknown` with a reason, never a
   guessed number. Every window is checked on its own: one observed in the future, a repeated window, or a
   window with usage but no reset time makes the provider `unknown`. A window older than `max_age_seconds`
@@ -264,8 +266,8 @@ timeout_seconds = 20
 
 Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. The
 planner's `[providers.<name>]` tables are described under [Provider limits](#provider-limits-user-config), and the
-`[web]` and `[prices]` tables under [Web dashboard](#web-dashboard). `overrides.json` beside the config file is
-layered on top of it; see [Overrides](#overrides).
+`[web]` and `[prices]` tables under [Web dashboard](#web-dashboard), and `[pace]` under [Pace](#pace-advisory).
+`overrides.json` beside the config file is layered on top of it; see [Overrides](#overrides).
 
 ## `quota-router status`
 
@@ -278,8 +280,11 @@ only; at most one attempt per 60 seconds).
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal,
 rename or change of meaning bumps it. Each command's document has its own version: `status` is at version 1,
-and `plan` at version 2 (see [`quota-router plan`](#quota-router-plan)). Neither is released until the first
-tag.
+`plan` at version 3 (see [`quota-router plan`](#quota-router-plan)) and `advise` at version 1 (see
+[`quota-router advise`](#quota-router-advise)). None is released until the first tag.
+
+The text output (not `--json`) also prints the free-reset inventory, a pace line per provider (see
+[Pace](#pace-advisory); none when `[pace] enabled = false`) and, inside a project, each role's plan.
 
 ```json
 {
@@ -339,7 +344,8 @@ well-formed reply) and prints a fix for each failure.
 The planner answers one question deterministically: **for this job, which provider, model and effort should run
 it now, or when should it wait?** It spends quota you already pay for (and free resets) before it expires, never
 spends purchased credits unless you opt in, and keeps a floor for the orchestrator. It is plain code over the
-sensor readings: no LLM, no burn-rate history, no estimate of what a job will cost.
+sensor readings: no LLM and no estimate of what a job will cost. The one use of burn rate is the advisory
+[pace](#pace-advisory), which can only reorder candidates that already pass every gate.
 
 ### Provider limits (user config)
 
@@ -407,7 +413,8 @@ quota-router free-resets use --provider claude   # after resetting in the vendor
 ### Decision rule
 
 Inputs: the sensor reports, the provider limits, the free-reset inventory, the role's candidates, the
-`--exclude` models, the count of running jobs per provider (from the job log) and the current time.
+`--exclude` models, the count of running jobs per provider (from the job log), the current time and the
+advisory [pace](#pace-advisory) of each window (read-only from the history; none when it is missing or thin).
 
 `plan` reads the sensors with `collect_at()`, which takes one clock reading after every sensor has returned and
 finalizes every reading against it; that reading is the decision time. The free-reset inventory and the job log
@@ -449,6 +456,12 @@ by vendor group names, unrecognized window names or bucket ids (`status` shows t
 
    Ties keep the role's candidate order. A candidate without a weekly window (or whose weekly window has no reset
    time) has no urgency and ranks after every candidate that has one, in candidate order.
+
+   **Pace comes first, and only here.** Candidates that can run now are grouped by their pace: **cold** first,
+   then **on pace** or no pace, then **hot**, and urgency decides inside each group as above. A candidate's pace
+   comes from its own windows only (its provider and `group`, at the reading's reset time): hot if any of them is
+   hot, cold if a weekly window is cold, on pace otherwise. Each of them gets a `pace ...` reason. Pace never
+   changes steps 1 and 3.
 3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
    the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
    vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
@@ -468,11 +481,11 @@ and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6
 quota-router plan --role NAME [--exclude MODEL]... [--json] [--project PATH]
 ```
 
-Prints one assignment. With `--json` (`schema_version` 2):
+Prints one assignment. With `--json` (`schema_version` 3):
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "generated_at": "2026-12-10T22:53:14Z",
   "role": "coder",
   "decision": "hold",
@@ -480,12 +493,16 @@ Prints one assignment. With `--json` (`schema_version` 2):
   "reasons": ["claude/opus: claude is stale: ..."],
   "considered": [
     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": "codex", "decision": "veto",
-     "wait_until": null, "urgency": null,
+     "wait_until": null, "urgency": null, "pace": null,
      "reasons": ["windows[0] weekly at 100%: further use draws on credits",
                  "vendor reports ordinary_usage_allowed = false (credits only)"]},
     {"provider": "gemini", "model": "gemini-4-neon", "effort": "high", "group": "Gemini Models",
      "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
-     "reasons": ["windows[0] weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"]}
+     "reasons": ["windows[0] weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"],
+     "pace": {"state": "hot", "windows": [
+       {"window": "weekly", "group": "Gemini Models", "state": "hot", "used_percent": 99.92, "projected": 121.46,
+        "target": 99.0, "free_resets": 0, "per_hour": 0.27, "hours_early": 79.79, "points_unused": null,
+        "readings": 61, "basis_hours": 84.0}]}}
   ]
 }
 ```
@@ -494,15 +511,112 @@ Prints one assignment. With `--json` (`schema_version` 2):
 `wait_until` only for `wait` (and may be `null` then: re-plan when a running job ends). `considered` lists every
 candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, `veto` or `excluded`, plus its
 reasons and, for candidates that could run, `urgency` (`per_hour`, the highest deadline score; `at_risk`, the
-quota expiring by that `deadline`).
+quota expiring by that `deadline`). `pace` is `null` or the candidate's pace: its `state` (`hot`, `cold` or
+`on_pace`) and each paced window (as in [`advise --json`](#quota-router-advise)). It is shown for any candidate
+with an `ok` reading, but only candidates that can run now are ordered by it.
 
 Schema versions of the `plan` document: version 2 replaced version 1's `urgency.budget` (the weekly remainder
 plus 100 per counted free reset) with `urgency.at_risk` (the quota expiring unused by the highest-scoring
 deadline). Version 2's `deadline` and `per_hour` describe that highest-scoring deadline, where version 1 used
-the earliest one.
+the earliest one. Version 3 added `considered[].pace`, and pace may change which runnable candidate is chosen.
 
-Inside a project, `status` also prints the free-reset inventory and each role's candidates with their current
-decision. `status --json` is unchanged.
+Inside a project, `status` also prints the free-reset inventory, the pace line of each provider and each role's
+candidates with their current decision. `status --json` is unchanged.
+
+### Pace (advisory)
+
+Unused quota that expires is a loss, just like running out early. Pace says when a window's spend is far too
+high or too low for the time left before its reset. It is **advisory**: it may reorder candidates that already
+pass every gate and add a `pace` reason, and `advise` turns it into suggestions. It never holds, vetoes or makes
+a candidate wait, never runs a candidate the gates did not pass, and never changes `stop_at`, the orchestrator
+floor or the credit veto.
+
+For every `weekly`, `seven_day` and `five_hour` window of an `ok` reading, pace reads the history that
+`quota-router record` keeps (read-only: it never creates, migrates or writes the database) and fits the same
+least-squares line as the dashboard's projection, **unclamped**, over the readings of the current window since
+its last reset: the latest run of readings whose reset time is the live one (within an hour), so readings of a
+week ended early by a free reset never count, even when no drop in used% was recorded. Then:
+
+- `projected` = the live used% + slope × hours until the reset, but never below the live used% (usage never
+  falls within a window, so a window already at its target is never cold);
+- `target` = the window's `stop_at` (or `100 - reserve` when the orchestrator floor on that window is lower),
+  plus 100 for each free reset expiring after now and before that reset (weekly windows only, counted as
+  urgency counts them);
+- **hot** when `projected >= target + margin`: "reached ~X h early", the hours before the reset at which the
+  window reaches its target at this pace;
+- **cold** when `projected <= target - margin`: "~Y pts unused", that is `target - projected`;
+- **on pace** otherwise.
+
+**Thin data means no pace**, never a hold: fewer than 3 recorded readings of the current window, readings
+spanning less than `min_hours` (12 h for weekly windows, 1 h for five-hour; the dashboard's 30-minute floor does
+not apply to pace), recorded readings that belong to an earlier window (their reset time differs from the live
+one by more than an hour), no usable slope, no history
+database, a database of another schema version, or any error reading it. The plan is then exactly what the gates
+and urgency give.
+
+```toml
+[pace]
+enabled = true                              # false: no pace anywhere, and no history read
+margin_points = 15                          # finite, at least 0
+min_hours = { weekly = 12, five_hour = 1 }  # positive; weekly also covers seven_day
+```
+
+**Worked examples** (a seven-day window with `stop_at` 99 and the default margin of 15):
+
+- 40% used 3 days in (72 h), 96 h to the reset: slope 40 / 72 = 0.556 pts/h, projected 40 + 0.556 × 96 = 93%.
+  The target is 99 and 93 is within 15 points of it: **on pace**.
+- 60% used 3 days in: slope 0.833 pts/h, projected 60 + 0.833 × 96 = **140%**, at least 99 + 15: **hot**. The
+  window reaches 99% after (99 − 60) / 0.833 = 46.8 h, about **49 h before** the reset.
+- 10% used 4 days in (96 h), 72 h to the reset, and one free reset expiring before it: slope 10 / 96, projected
+  10 + 0.104 × 72 = 17.5%. The target is 99 + 100 = 199, so **cold**, with 199 − 17.5 ≈ **182 points** unused.
+
+### `quota-router advise`
+
+```
+quota-router advise [--json] [--project PATH]
+```
+
+Reads every sensor (as `status` does), then prints each window's pace: used, projected at the reset, target,
+state, slope, the reset, and the hours early or points unused (or why there is no pace). Inside a project (the
+nearest `.quota-router.toml`, or `--project`), it adds **suggestions** from each role's plan:
+
+- a role whose first candidate that can run now is **hot**, and that lists a **cold** or **on-pace** candidate
+  that can run now (cold first, then the role's order): "route `<role>` to `<provider/model>` until the next
+  reset";
+- a hot first candidate without such an alternative (a candidate without pace doesn't count): a warning;
+- a candidate whose pool is **cold** and that no role lists first: "promote `<provider/model>` in role `<R>`",
+  for each role listing it.
+
+`advise` always exits 0; a usage or configuration error (including the project, a candidate missing a required
+`group` as in `plan`, the free-reset inventory and the job log) exits 2. With `--json` (`schema_version` 1):
+
+```json
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-10T19:03:24Z",
+  "enabled": true,
+  "margin_points": 15.0,
+  "note": null,
+  "project": "/path/to/.quota-router.toml",
+  "windows": [
+    {"provider": "claude", "group": null, "window": "seven_day", "used_percent": 60.0,
+     "resets_at": "2026-12-14T19:03:24Z", "note": null, "state": "hot", "projected": 140.0, "target": 99.0,
+     "free_resets": 0, "per_hour": 0.8333, "hours_early": 49.2, "points_unused": null, "readings": 13,
+     "basis_hours": 72.0}
+  ],
+  "suggestions": [
+    {"kind": "route", "role": "reviewer", "candidate": "claude/opus", "to": "codex/gpt-6.2-sol",
+     "text": "route reviewer to codex/gpt-6.2-sol until the next reset: at this pace claude hits its seven_day stop ~49h before the reset (codex/gpt-6.2-sol is cold)"}
+  ]
+}
+```
+
+`note` says why no window has pace (pace disabled, no history, an unreadable history); each window's `note`
+says why that window has none, with `state` and the numbers `null`. `kind` is `route`, `promote` or `warning`;
+`to` is set for `route` only.
+
+Speaking in jobs ("≈ N jobs") from the ledger's median `quota_delta` is not implemented yet; suggestions speak in
+points and hold until the next reset.
 
 ### Job log
 
@@ -591,8 +705,9 @@ window's reset and clamped to 0-100%: the pace so far, for display only. The fit
 last one whose own reset time had passed by the latest reading, and every reading taken before the latest such
 reset time, so a reset hidden by a gap in the recordings (no drop seen) is not fitted across. A window missing
 from its provider's latest recorded snapshot (for example a Codex five-hour window that is no longer reported, or
-any window when the latest report is `unknown` or carries credits only) gets no projection. The planner never
-reads the history.
+any window when the latest report is `unknown` or carries credits only) gets no projection. The planner reads the
+history only for the advisory [pace](#pace-advisory), read-only, and applies it only to windows in the live
+reading.
 
 ### Overrides
 
@@ -655,7 +770,7 @@ and `/<path>`.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | `status`, `record`: every requested provider is `ok`. `doctor`: every check passed |
+| 0 | `status`, `record`: every requested provider is `ok`. `doctor`: every check passed. `advise`: always |
 | 1 | `doctor`: at least one check failed |
 | 2 | usage or configuration error |
 | 3 | `status`, `record`: at least one provider is `stale` or `unknown` (`record` saves it anyway). `plan`: hold |
@@ -663,13 +778,16 @@ and `/<path>`.
 | 5 | `plan`: every candidate vetoed |
 
 `plan` exits 0 when it picks a candidate to run. Errors in the user config, project config, free-reset inventory
-or job log are configuration errors (exit 2) with the file name and the problem.
+or job log are configuration errors (exit 2) with the file name and the problem. Pace never changes an exit
+code: a missing or unreadable history is no pace.
 
 ## Roadmap
 
 - Use the job log's measured deltas for reporting per role and model (still never for estimates the vendor
   doesn't make).
 - A CodexBar adapter as an alternative sensor.
+- Pace: "≈ N jobs" from the ledger's median `quota_delta` per provider, model and kind (once there are at least
+  5 jobs); a dashboard card for `advise`.
 
 ## License
 

@@ -1,8 +1,9 @@
 """The planner: which candidate of a role should run a job now, or when to wait. Pure and deterministic.
 
-`plan()` takes provider reports, per-provider policies, the free-reset inventory, running-job counts and `now`,
-and returns a Plan. It reads nothing and estimates nothing; the rule is documented in README.md ("Decision rule")
-and every branch is tested in tests/test_planner.py.
+`plan()` takes provider reports, per-provider policies, the free-reset inventory, running-job counts, `now` and
+an optional advisory pace map (pace.py), and returns a Plan. It reads nothing and estimates no job costs; the rule
+is documented in README.md ("Decision rule") and every branch is tested in tests/test_planner.py. Pace only
+reorders candidates that already pass every gate (AGENTS.md "Pace").
 """
 
 from __future__ import annotations
@@ -12,8 +13,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
+from . import pace as pacing
 from .free_resets import FreeReset
 from .model import NORMALIZED_NAMES, ProviderReport, Status, Window, iso
+from .pace import PaceKey, PaceState, WindowPace
 from .policy import ProviderPolicy
 from .project import Candidate, Role
 
@@ -21,8 +24,9 @@ WEEKLY_NAMES = ("weekly", "seven_day")
 
 # `plan --json` has its own schema version (`status --json` stays at model.SCHEMA_VERSION). Version 2 replaced
 # version 1's `urgency.budget` (weekly remainder plus every counted free reset) with `urgency.at_risk` (the quota
-# expiring unused by the highest-scoring deadline).
-PLAN_SCHEMA_VERSION = 2
+# expiring unused by the highest-scoring deadline). Version 3 added `considered[].pace`, and pace may reorder
+# candidates that can run now.
+PLAN_SCHEMA_VERSION = 3
 
 
 class Decision(StrEnum):
@@ -51,12 +55,27 @@ class Urgency:
 
 
 @dataclass(frozen=True)
+class CandidatePace:
+    """The advisory pace of a candidate's windows (only windows of its own pool, at the reading's reset)."""
+
+    state: PaceState
+    windows: tuple[tuple[str, WindowPace], ...]  # (positional label, pace)
+
+    @property
+    def reason(self) -> str:
+        return f"pace {pacing.state_text(self.state)}: " + "; ".join(
+            pacing.describe(label, p) for label, p in self.windows
+        )
+
+
+@dataclass(frozen=True)
 class Considered:
     candidate: Candidate
     verdict: Verdict
     reasons: tuple[str, ...]
     wait_until: datetime | None = None
     urgency: Urgency | None = None
+    pace: CandidatePace | None = None
 
 
 @dataclass(frozen=True)
@@ -236,7 +255,10 @@ def plan(
     running: Mapping[str, int],
     now: datetime,
     exclude: Iterable[str] = (),
+    pace: Mapping[PaceKey, WindowPace] | None = None,
 ) -> Plan:
+    """`pace` is advisory: it only reorders the candidates that can run now (cold, then on pace or no pace, then
+    hot; urgency inside each group) and adds a `pace` reason to them. The gates never see it."""
     notes: list[str] = []
     excluded = {m.casefold() for m in exclude}
     if excluded and not role.exclude_authors:
@@ -250,31 +272,39 @@ def plan(
             considered.append(Considered(c, Verdict.EXCLUDED, (f"{c.model} is excluded",)))
             continue
         policy = policies.get(c.provider, ProviderPolicy())
-        result = evaluate(c, reports.get(c.provider), policy, running.get(c.provider, 0), now)
+        report = reports.get(c.provider)
+        result = evaluate(c, report, policy, running.get(c.provider, 0), now)
+        cp = candidate_pace(report, c, pace)
         if result.verdict is Verdict.RUN:
             u = urgency(relevant_windows(reports[c.provider], c), free_resets, c.provider, now)
-            result = Considered(c, Verdict.RUN, (), None, u)
+            result = Considered(c, Verdict.RUN, (), None, u, cp)
             runnable.append(len(considered))
+        elif cp is not None:
+            result = Considered(c, result.verdict, result.reasons, result.wait_until, result.urgency, cp)
         considered.append(result)
 
     def finish(decision: Decision, chosen: Candidate | None, until: datetime | None, reasons: list[str]) -> Plan:
         return Plan(role.name, decision, chosen, until, tuple(notes + reasons), tuple(considered))
 
     if runnable:
-        # Rule 2: highest urgency first; no urgency ranks after every provider that has one; ties keep order.
-        def rank(pos: int) -> tuple[bool, float, int]:
-            u = considered[pos].urgency
-            return (u is None, -u.per_hour if u else 0.0, pos)
+        # Rule 2: pace group first (advisory: cold, then on pace or none, then hot); then highest urgency; no
+        # urgency ranks after every provider that has one; ties keep order.
+        def rank(pos: int) -> tuple[int, bool, float, int]:
+            item = considered[pos]
+            u = item.urgency
+            return (pace_rank(item), u is None, -u.per_hour if u else 0.0, pos)
 
         best_pos, *others = sorted(runnable, key=rank)
         best = considered[best_pos]
         for pos in others:
             item = considered[pos]
-            reason = _outranked_reason(item, best)
-            considered[pos] = Considered(item.candidate, Verdict.OUTRANKED, (reason,), None, item.urgency)
-        chosen = _chosen_reason(best)
-        considered[best_pos] = Considered(best.candidate, Verdict.RUN, (chosen,), None, best.urgency)
-        return finish(Decision.RUN, best.candidate, None, [chosen])
+            reasons = (_outranked_reason(item, best), *_pace_reasons(item))
+            considered[pos] = Considered(item.candidate, Verdict.OUTRANKED, reasons, None, item.urgency, item.pace)
+        chosen = [_chosen_reason(best), *_pace_reasons(best)]
+        considered[best_pos] = Considered(
+            best.candidate, Verdict.RUN, tuple(chosen), None, best.urgency, best.pace
+        )
+        return finish(Decision.RUN, best.candidate, None, chosen)
 
     if all(item.verdict is Verdict.EXCLUDED for item in considered):
         return finish(Decision.HOLD, None, None, ["every candidate is excluded"])
@@ -310,8 +340,39 @@ def _chosen_reason(item: Considered) -> str:
     return f"can run now; urgency {u.per_hour:.3g} pts/h ({u.at_risk:.4g} pts expire unused by {iso(u.deadline)})"
 
 
+def candidate_pace(
+    report: ProviderReport | None, candidate: Candidate, pace: Mapping[PaceKey, WindowPace] | None
+) -> CandidatePace | None:
+    """The pace of the candidate's own windows: an `ok` reading's windows in the candidate's group (or, without
+    a group, its ungrouped windows), each matched on provider, group, name and the reading's reset time. So a
+    pool's or another window's pace never applies to it."""
+    if not pace or report is None or report.status is not Status.OK:
+        return None
+    found = []
+    for w in report.windows:
+        if w.group != candidate.group:
+            continue
+        p = pace.get(pacing.pace_key(candidate.provider, w.group, w.name))
+        if p is not None and p.provider == candidate.provider and p.resets_at == w.resets_at:
+            found.append((_label(report, w), p))
+    state = pacing.combined_state(p for _, p in found)
+    return None if state is None else CandidatePace(state, tuple(found))
+
+
+def pace_rank(item: Considered) -> int:
+    return pacing.RANK[None if item.pace is None else item.pace.state]
+
+
+def _pace_reasons(item: Considered) -> list[str]:
+    return [] if item.pace is None else [item.pace.reason]
+
+
 def _outranked_reason(item: Considered, best: Considered) -> str:
     u, b = item.urgency, best.urgency
+    if pace_rank(best) < pace_rank(item):
+        mine = pacing.state_text(None if item.pace is None else item.pace.state)
+        theirs = pacing.state_text(None if best.pace is None else best.pace.state)
+        return f"can run now, but pace ranks {best.candidate.label} ({theirs}) before it ({mine})"
     if u is not None and b is not None and u.per_hour < b.per_hour:
         return f"can run now, but urgency {u.per_hour:.3g} < {b.per_hour:.3g} pts/h of {best.candidate.label}"
     if u is None and b is not None:
@@ -333,6 +394,12 @@ def considered_to_dict(item: Considered) -> dict:
         "urgency": None
         if u is None
         else {"per_hour": round(u.per_hour, 4), "at_risk": round(u.at_risk, 4), "deadline": iso(u.deadline)},
+        "pace": None
+        if item.pace is None
+        else {
+            "state": str(item.pace.state),
+            "windows": [pacing.window_pace_to_dict(p) for _, p in item.pace.windows],
+        },
     }
 
 
