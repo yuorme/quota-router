@@ -7,7 +7,8 @@ the orchestrator.
 
 Commands: the **sensors** (`status`, `doctor`) read the vendors' numbers, and the **planner** (`plan`,
 `log-job`, `jobs`, `free-resets`) picks a model for a job from per-project roles in `.quota-router.toml`; see
-[Planner](#planner).
+[Planner](#planner). The **dashboard** (`record`, `web`, `agent`, `ledger`) keeps a usage history and a cost
+ledger and shows them on a local web page; see [Web dashboard](#web-dashboard).
 
 Design rules:
 
@@ -36,6 +37,25 @@ included usage: also check the flags in `details` (for example Codex `ordinary_u
 - There is no local attacker. Nobody plants FIFOs, rolls the clock back or crafts hostile JSON.
 - The bar for a fix: anything that could make a planner act on a wrong reading, or spend more than about $1 of
   credits, is material. A glitch that heals itself within one status line refresh is not.
+
+The web dashboard adds one more party: **other web sites open in your browser** can send requests to the local
+server, and DNS rebinding can point a foreign name at 127.0.0.1. So the server:
+
+- binds `127.0.0.1` only; remote access goes through `tailscale serve`, never a public port, and there is no login
+  system of its own;
+- answers only requests whose `Host` is `127.0.0.1:<port>`, `localhost:<port>` or a `[web] allowed_hosts` entry
+  (otherwise 421);
+- requires, on every mutation (POST, PATCH, DELETE), the `X-QR-Token` header equal to a random token generated at
+  start (403 otherwise). The token is written into the page as `<meta name="qr-token">` and saved with mode 0600
+  as `web-token` in the state directory;
+- refuses a mutation whose `Origin`, when present, isn't the request's own scheme and host (403);
+- accepts only JSON bodies (`Content-Type: application/json`, else 415) of at most 64 KiB (else 413);
+- sends no CORS headers, so other origins can't read its answers, and sends
+  `Content-Security-Policy: default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;
+  frame-ancestors 'none'`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` on every response.
+
+Anyone who can reach an allowed host (for example every device on your tailnet) can read the page, and can change
+settings once they load the page and its token. Share the tailnet accordingly.
 
 Out of scope, given that model:
 
@@ -217,7 +237,9 @@ timeout_seconds = 20
 ```
 
 Binaries are looked up on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. The
-planner's `[providers.<name>]` tables are described under [Provider limits](#provider-limits-user-config).
+planner's `[providers.<name>]` tables are described under [Provider limits](#provider-limits-user-config), and the
+`[web]` and `[prices]` tables under [Web dashboard](#web-dashboard). `overrides.json` beside the config file is
+layered on top of it; see [Overrides](#overrides).
 
 ## `quota-router status`
 
@@ -475,14 +497,119 @@ record. Both files and their locks are created with mode 0600: the log is append
 replaced atomically through a private temporary file. A duplicate key in the inventory's TOML is an error
 (exit 2).
 
+## Web dashboard
+
+A local page with five cards: **Now** (every window's usage, reset countdown, credits and each role's current
+plan), **Usage history** (a chart per provider with observed resets and a projection), **Resets** (upcoming window
+resets and free-reset expiries), **Settings** (the editable overrides and their audit trail) and **Cost ledger**
+(per-PR cost, rounds and blockers). It is plain HTML, CSS and JavaScript with [uPlot](https://github.com/leeoniya/uPlot)
+vendored in the package: no CDN, no build step.
+
+### Setup
+
+```sh
+quota-router record                 # one reading of every provider into the history database
+quota-router web                    # http://127.0.0.1:8787/ (Ctrl-C to stop)
+quota-router web --demo             # the same page answered from built-in demo data
+quota-router agent install          # macOS: record every 10 minutes and keep `web` running (launchd)
+quota-router agent status
+quota-router agent uninstall
+```
+
+`agent install` writes `~/Library/LaunchAgents/dev.quota-router.record.plist` (runs `record` every 600 seconds) and
+`dev.quota-router.web.plist` (keeps `web` running), and loads both with `launchctl bootstrap gui/<uid>`. Both run
+the Python that ran `install`, with your `PATH`, `HOME` and `XDG_*` variables, and log to
+`$XDG_STATE_HOME/quota-router/logs/`. Re-run `install` after moving the virtual environment or changing the port;
+`--no-launchctl` only writes the files.
+
+**Remote access (phone).** Install [Tailscale](https://tailscale.com) on the Mac and the phone, then:
+
+```sh
+tailscale serve --bg 8787          # https://<mac>.<tailnet>.ts.net/ -> http://127.0.0.1:8787
+```
+
+and add the name the browser will send as `Host` to the config, then restart `web` (`agent install` again):
+
+```toml
+[web]
+port = 8787
+allowed_hosts = ["mac.tail1234.ts.net"]    # exactly as in the URL, without https://
+project = "~/repos/my-project/.quota-router.toml"   # optional: show this project's role plans
+```
+
+Never use `tailscale funnel` or another public tunnel: the page has no login of its own.
+
+### History
+
+`quota-router record` runs every sensor once (as `status` does, so the Claude probe follows its usual guards) and
+saves each provider's reading to `$XDG_STATE_HOME/quota-router/quota.db` (SQLite in WAL mode, mode 0600). It exits
+as `status` does. Concurrent runs are safe: every write is one `BEGIN IMMEDIATE` transaction with a busy timeout,
+and first-time setup runs under a file lock.
+
+The page reads the **latest recorded** reading (`/api/status`), re-checked against the current time, so a reading
+older than `max_age_seconds` shows as `stale`; **Refresh** runs a live collection and records it. In the history
+chart a **reset** is a drop in used% together with a later reset time. The **projection** is a least-squares line
+over the current window's readings since its last reset (at least 3 readings spanning 30 minutes), extended to the
+window's reset and clamped to 0-100%: the pace so far, for display only. The planner never reads the history.
+
+### Overrides
+
+The Settings card writes `overrides.json` beside `config.toml` (by default `~/.config/quota-router/`); `config.toml`
+is never rewritten:
+
+```json
+{"version": 1, "values": {"providers.codex.allow_credits": true, "providers.claude.stop_at.five_hour": 90}}
+```
+
+Editable keys: `claude.probe`, and per provider `allow_credits`, `stop_at.<window>`, `max_concurrent` and, where
+`config.toml` sets an `orchestrator_floor`, `orchestrator_floor.reserve`. Each override is checked exactly like
+the same value in `config.toml`; an invalid file, an unknown key or a bad value is a configuration error (exit 2)
+naming the file and the key. `status` lists the values that are overridden. Every change from the page, every
+free-reset change and every ledger change is recorded in the `audit` table.
+
+### Cost ledger
+
+```sh
+quota-router ledger add --repo owner/repo --pr 12 --kind review --round 1 --provider claude --model opus \
+  --effort high --tokens 182000 --started 2026-12-10T18:00:00Z --ended 2026-12-10T18:40:00Z \
+  --verdict request_changes --blockers 2
+quota-router ledger list [--repo R] [--pr N] [--json]
+quota-router ledger edit ID --note "..." [--clear FIELD]
+quota-router ledger rm ID                 # soft delete
+quota-router ledger rollup [--repo R] [--json]
+```
+
+`--kind` is `code`, `fix`, `review`, `plan`, `data` or `other`. Unless `--usd` is given, `usd_estimate` is
+`tokens` times the model's blended API-equivalent price from the config:
+
+```toml
+[prices."opus"]
+usd_per_mtok = 10.0       # USD per million tokens, input and output blended
+estimated = true
+source = "how the figure was derived"
+```
+
+The ledger also shows each job's `quota_delta`: the provider's windows in the recorded reading nearest before
+`started_at` and nearest after `ended_at` (each within 30 minutes; otherwise null). The rollup per PR gives rounds,
+jobs, tokens, `coder_usd` (every job that isn't a review), `review_usd`, blockers and `usd_per_blocker`
+(`review_usd / blockers`).
+
+### JSON API
+
+All under `/api/`, JSON in and out, errors as `{"error": "..."}` with a 4xx or 5xx status. `GET /api/status`,
+`POST /api/refresh`, `GET /api/history?range=5h|24h|7d|30d`, `GET /api/resets`, `POST /api/free-resets`,
+`POST /api/free-resets/use`, `GET|PATCH /api/settings`, `GET /api/audit?limit=`, `GET|POST /api/ledger`,
+`GET|PATCH|DELETE /api/ledger/<id>`, `GET /api/ledger/rollup?repo=`. Static files are served from `/` (index.html)
+and `/<path>`.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| 0 | `status`: every requested provider is `ok`. `doctor`: every check passed |
+| 0 | `status`, `record`: every requested provider is `ok`. `doctor`: every check passed |
 | 1 | `doctor`: at least one check failed |
 | 2 | usage or configuration error |
-| 3 | `status`: at least one requested provider is `stale` or `unknown`. `plan`: hold |
+| 3 | `status`, `record`: at least one provider is `stale` or `unknown` (`record` saves it anyway). `plan`: hold |
 | 4 | `plan`: wait |
 | 5 | `plan`: every candidate vetoed |
 
