@@ -35,7 +35,7 @@ function lanes(data) {
 }
 
 function windowName(w) {
-  const pool = w.group && w.group !== w.provider ? ` ${w.group}` : "";
+  const pool = w.group && w.group !== w.provider ? ` · ${w.group}` : "";
   return `${providerName(w.provider)}${pool} ${windowLabel(w.window)}`;
 }
 

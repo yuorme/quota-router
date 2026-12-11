@@ -1,0 +1,133 @@
+// Entry point: loads every section, wires the Refresh button, and keeps countdowns current.
+
+import { api } from "./api.js";
+import { localDateTime, localTime, syncClock, toast } from "./fmt.js";
+import { initHistory, renderHistory } from "./history.js";
+import { initLedger, renderLedger } from "./ledger.js";
+import { renderNow, tickCountdowns } from "./now.js";
+import { initResets, renderResets } from "./resets.js";
+import { makeCommit, renderAudit, renderSettings } from "./settings.js";
+
+const state = { status: null, settings: null, history: null, range: "7d" };
+
+function report(section, err) {
+  toast(`${section}: ${err.message}`, true);
+}
+
+function setUpdated() {
+  const node = document.getElementById("updated");
+  const s = state.status;
+  node.textContent = s?.now ? `As of ${localTime(s.now)}` : "No reading yet";
+  node.title = s?.now ? localDateTime(s.now) : "";
+}
+
+function applyStatus(status) {
+  state.status = status;
+  syncClock(status.now);
+  setUpdated();
+  renderNow(status, state.settings);
+}
+
+async function loadStatus() {
+  try {
+    applyStatus(await api.status());
+  } catch (e) {
+    document.getElementById("updated").textContent = "Status unavailable";
+    report("Status", e);
+  }
+}
+
+async function loadHistory() {
+  try {
+    state.history = await api.history(state.range);
+    renderHistory(state.history, state.settings);
+  } catch (e) {
+    report("History", e);
+  }
+}
+
+async function loadResets() {
+  try {
+    renderResets(await api.resets());
+  } catch (e) {
+    report("Resets", e);
+  }
+}
+
+async function loadAudit() {
+  try {
+    renderAudit(await api.audit(50));
+  } catch (e) {
+    report("Audit", e);
+  }
+}
+
+async function loadSettings() {
+  try {
+    state.settings = await api.settings();
+    renderSettings(state.settings, commit);
+    // stop_at and allow_credits shape the Now badges and the chart guides.
+    if (state.status) renderNow(state.status, state.settings);
+    if (state.history) renderHistory(state.history, state.settings);
+  } catch (e) {
+    report("Settings", e);
+  }
+}
+
+async function loadLedger() {
+  try {
+    const [rollup, ledger] = await Promise.all([api.rollup(), api.ledger({ limit: 500 })]);
+    renderLedger(rollup, ledger);
+  } catch (e) {
+    report("Ledger", e);
+  }
+}
+
+const commit = makeCommit(() => Promise.all([loadSettings(), loadAudit()]));
+
+async function refresh() {
+  const btn = document.getElementById("refresh-btn");
+  btn.disabled = true;
+  btn.textContent = "Refreshing…";
+  try {
+    const fresh = await api.refresh();
+    // The demo server echoes the request body; fall back to the recorded status.
+    if (fresh && Array.isArray(fresh.providers)) applyStatus(fresh);
+    else await loadStatus();
+    await Promise.all([loadHistory(), loadResets()]);
+    toast("Readings refreshed.");
+  } catch (e) {
+    report("Refresh", e);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Refresh";
+  }
+}
+
+function start() {
+  document.getElementById("refresh-btn").addEventListener("click", refresh);
+  state.range = initHistory((range) => {
+    state.range = range;
+    loadHistory();
+  });
+  initResets(() => Promise.all([loadResets(), loadAudit()]));
+  initLedger(() => Promise.all([loadLedger(), loadAudit()]));
+
+  // Status first: it sets the clock the countdowns use.
+  loadStatus().then(() => Promise.all([loadSettings(), loadHistory(), loadResets(), loadAudit(), loadLedger()]));
+
+  setInterval(() => {
+    if (document.visibilityState === "visible") tickCountdowns();
+  }, 30000);
+  // Pick up new recorded snapshots (the recorder runs every 10 minutes).
+  setInterval(() => {
+    if (document.visibilityState !== "visible") return;
+    loadStatus();
+    loadResets();
+  }, 120000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") tickCountdowns();
+  });
+}
+
+start();

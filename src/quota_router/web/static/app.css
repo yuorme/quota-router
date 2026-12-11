@@ -122,10 +122,12 @@ h2 { font-size: 1.15rem; }
   margin: 0 auto;
   padding: 16px 16px calc(32px + env(safe-area-inset-bottom));
 }
+/* Phone: the column wrappers vanish and the cards stack in DOM order. */
+.col { display: contents; }
 @media (min-width: 900px) {
   .grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  .col { display: grid; gap: var(--gap); align-content: start; min-width: 0; }
   .card-wide { grid-column: 1 / -1; }
-  #now { grid-row: span 2; }
 }
 
 .card {
@@ -386,7 +388,7 @@ input[type="checkbox"] {
 .setting-control { grid-area: control; display: flex; align-items: center; gap: 6px; }
 .setting-control label.check { display: inline-flex; align-items: center; justify-content: center; min-width: var(--tap); min-height: var(--tap); cursor: pointer; }
 .setting-control input[type="number"] { width: 6.5em; text-align: right; }
-.setting-unit { color: var(--muted); font-size: 0.9rem; }
+.setting-unit { color: var(--muted); font-size: 0.9rem; min-width: 1em; }
 .setting-meta { grid-area: meta; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 0.8rem; color: var(--muted); }
 .src-override { background: var(--warn-bg); color: var(--warn); }
 

@@ -44,7 +44,7 @@ function deltaText(qd) {
   if (!Array.isArray(qd) || !qd.length) return null;
   return qd
     .map((d) => {
-      const pool = d.group && d.group !== d.provider ? ` ${d.group}` : "";
+      const pool = d.group && d.group !== d.provider ? ` · ${d.group}` : "";
       return `${providerName(d.provider)}${pool} ${windowLabel(d.window)} ${pct(d.before)} → ${pct(d.after)}`;
     })
     .join("; ");
@@ -109,7 +109,7 @@ function rollupRows(r, entries) {
   const mine = entries.filter((e) => e.repo === r.repo && e.pr === r.pr);
   const toggle = el("button", {
     class: "btn-link",
-    text: open ? `Hide ${mine.length} entries` : `Show ${mine.length} entries`,
+    text: `${open ? "Hide" : "Show"} ${mine.length} ${mine.length === 1 ? "entry" : "entries"}`,
     attrs: { type: "button", "aria-expanded": String(open) },
     on: {
       click: () => {

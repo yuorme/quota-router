@@ -77,8 +77,10 @@ function alignSeries(list) {
   return [xs, ...ys];
 }
 
-function drawLabel(ctx, text, x, y, align, color, dpr) {
+function drawLabel(ctx, text, x, y, align, color, dpr, minY = 0) {
   ctx.font = `600 ${11 * dpr}px system-ui, -apple-system, sans-serif`;
+  // Too close to the top of the plot: put the label under the line instead.
+  if (y - 14 * dpr < minY) y += 16 * dpr;
   ctx.textAlign = align;
   ctx.textBaseline = "bottom";
   const w = ctx.measureText(text).width;
@@ -140,7 +142,7 @@ function overlayPlugin(list, settings) {
             ctx.stroke();
             ctx.setLineDash([]);
             const onRight = i % 2 === 0;
-            drawLabel(ctx, `${label} ${pct(stop)}`, onRight ? left + width - 4 * dpr : left + 4 * dpr, y, onRight ? "right" : "left", ink, dpr);
+            drawLabel(ctx, `${label} ${pct(stop)}`, onRight ? left + width - 4 * dpr : left + 4 * dpr, y, onRight ? "right" : "left", ink, dpr, top);
             i += 1;
           }
 
@@ -190,8 +192,9 @@ function buildMain(node, list, range, settings, data) {
       const long = isLongWindow(s.window);
       return {
         label: windowLabel(s.window),
-        stroke: long ? color : alpha(color, 0.6),
-        width: long ? 2 : 1.5,
+        // Over a week or more the five-hour sawtooth recedes so the weekly trend reads first.
+        stroke: long ? color : alpha(color, span > 86400 ? 0.35 : 0.6),
+        width: long ? 2 : span > 86400 ? 1 : 1.5,
         spanGaps: false,
         points: { show: false },
         value: (_u, v) => (v === null || v === undefined ? "–" : pct(v, 1)),

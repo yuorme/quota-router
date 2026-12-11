@@ -70,7 +70,8 @@ function settingRow(s, commit) {
       },
     });
     control.append(input);
-    if (s.type === "percent") control.append(el("span", { class: "setting-unit", text: "%" }));
+    // An empty unit keeps whole-number inputs aligned with the percent ones.
+    control.append(el("span", { class: "setting-unit", text: s.type === "percent" ? "%" : "", attrs: { "aria-hidden": "true" } }));
   }
   const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: s.key }));
   if (s.source === "override") {
