@@ -1,0 +1,16 @@
+{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [{
+        "name": "Gemini Models",
+        "buckets": [
+          {"id": "weekly", "window": "weekly", "remaining_fraction": 1},
+          {"id": "five", "window": "5h", "remaining_fraction": 1},
+          {"id": "extra", "window": "", "remaining_fraction": 0.8, "reset_time": "2026-12-14T06:40:50Z"}
+        ]
+      }]
+    }
+  }
+}

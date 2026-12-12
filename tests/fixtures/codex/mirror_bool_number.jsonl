@@ -1,0 +1,2 @@
+{"id":1,"result":{}}
+{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":0},"individualLimit":{"remainingPercent":false}},"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":0},"individualLimit":{"remainingPercent":0}}}}}

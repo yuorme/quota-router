@@ -103,6 +103,7 @@ def test_expired_reset_is_stale():
         ("wrong_type.json", "expected a number"),
         ("out_of_range.json", "outside 0-1"),
         ("empty_windows.json", "no buckets"),
+        ("empty_window_name.json", "groups[0].buckets[2].window: empty"),
         ("status_error.json", "status other than SUCCESS"),
         ("duplicate_bucket.json", "duplicate bucket id"),  # B8
         ("used_without_reset.json", "5% used but has no reset time"),  # B8

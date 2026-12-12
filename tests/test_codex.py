@@ -80,6 +80,7 @@ def test_expired_reset_is_stale():
         ("duplicate_ids.jsonl", "two replies with the same id"),  # B6
         ("bool_id.jsonl", "id is not an integer"),  # F5
         ("mirror_raw_mismatch.jsonl", "does not match its rateLimitsByLimitId bucket"),  # R3-2
+        ("mirror_bool_number.jsonl", "does not match its rateLimitsByLimitId bucket"),
         ("unsolicited_error.jsonl", "sent an error reply"),  # R3-4
         ("unexpected_id.jsonl", "unexpected reply id"),  # R3-4
         ("nan_constant.jsonl", "not JSON"),  # R3-4

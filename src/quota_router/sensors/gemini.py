@@ -68,6 +68,8 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                     raise ParseError(f"{bpath}.id: duplicate bucket id")
                 bucket_ids.add(bucket_id)
                 window = string(req(bucket, "window", bpath), f"{bpath}.window")
+                if not window:
+                    raise ParseError(f"{bpath}.window: empty")
                 remaining = number(req(bucket, "remaining_fraction", bpath), f"{bpath}.remaining_fraction")
                 if not 0 <= remaining <= 1:
                     raise ParseError(f"{bpath}.remaining_fraction: outside 0-1")
