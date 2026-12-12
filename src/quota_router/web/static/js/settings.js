@@ -2,7 +2,7 @@
 
 import { api } from "./api.js";
 import { auditJson, auditWhat } from "./audit.js";
-import { el, localDateTime, providerName, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
+import { el, localDateTime, providerName, reportError, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
 
 const ORDER = ["claude", "codex", "gemini", "general"];
 
@@ -147,7 +147,7 @@ export function makeCommit(after) {
       saved = true;
       toastSaved(value === null ? `${key} reset to config.` : `${key} saved.`, response);
     } catch (e) {
-      toast(e.message, true);
+      reportError(e);
     }
     try {
       await after(saved);

@@ -289,8 +289,11 @@ def test_allowed_hosts(client, host):
 
 @pytest.mark.parametrize("token", [None, "", "wrong", TOKEN + "x"])
 def test_mutation_needs_token(client, token):
-    status, _, body = client.request("POST", "/api/refresh", {}, token=token)
-    assert status == 403 and "X-QR-Token" in body["error"]
+    status, resp, body = client.request("POST", "/api/refresh", {}, token=token)
+    assert status == 403
+    assert body == {"error": "missing or wrong X-QR-Token", "code": "invalid_page_token"}
+    assert_security_headers(resp)
+    assert all(p["recorded_at"] is None for p in client.get("/api/status")[2]["providers"])
 
 
 def test_get_needs_no_token(client):
@@ -300,7 +303,7 @@ def test_get_needs_no_token(client):
 @pytest.mark.parametrize("origin", ["https://evil.example", "null", "http://localhost:1"])
 def test_foreign_origin_is_refused(client, origin):
     status, _, body = client.request("POST", "/api/refresh", {}, headers={"Origin": origin})
-    assert status == 403 and "cross-origin" in body["error"]
+    assert status == 403 and body == {"error": "cross-origin request refused"}
 
 
 def test_same_origin_is_accepted(client):
@@ -981,11 +984,11 @@ def test_headers_without_get_all_read_as_no_host(client):
     handler.command = "GET"
     handler.path = "/api/status"
     errors = []
-    handler.error = lambda status, message: errors.append((status, message))
+    handler.error = lambda status, message, *, code: errors.append((status, message, code))
     assert handler.header_values("Host") == []
     assert handler.host() is None
     handler.handle_request("GET")
-    assert errors == [(421, "Host not allowed")]
+    assert errors == [(421, "Host not allowed", None)]
 
 
 def test_absolute_form_target_is_400(client):

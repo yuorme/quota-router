@@ -113,6 +113,21 @@ h2 { font-size: 1.15rem; }
 .brand { font-size: 1.1rem; white-space: nowrap; }
 .updated { margin: 0; flex: 1; min-width: 0; font-size: 0.85rem; color: var(--muted); }
 
+.reload-banner:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 10px;
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.reload-banner p { margin: 0; }
+.reload-banner .btn { flex: none; white-space: nowrap; }
+.topbar-reload { max-width: 1368px; margin: 0 auto 8px; width: calc(100% - 32px); }
+
 /* Layout */
 .grid {
   display: grid;

@@ -78,10 +78,11 @@ SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, *, code: str | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.code = code
 
 
 def new_token() -> str:
@@ -611,9 +612,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, status: int, payload: object) -> None:
         self.send(status, json.dumps(payload).encode("utf-8"), "application/json")
 
-    def error(self, status: int, message: str) -> None:
+    def error(self, status: int, message: str, *, code: str | None = None) -> None:
         self.close_connection = True
-        self.send_json(status, {"error": message})
+        payload = {"error": message}
+        if code is not None:
+            payload["code"] = code
+        self.send_json(status, payload)
 
     # --- checks ----------------------------------------------------------------------------------------
 
@@ -634,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
         """Token, Origin, Content-Type and size; returns the body, which must be a complete JSON object."""
         tokens = self.header_values("X-QR-Token")
         if len(tokens) != 1 or not hmac.compare_digest(tokens[0].encode(), self.app.token.encode()):
-            raise ApiError(403, "missing or wrong X-QR-Token")
+            raise ApiError(403, "missing or wrong X-QR-Token", code="invalid_page_token")
         origins = self.header_values("Origin")
         if len(origins) > 1 or (origins and origins[0] not in (f"http://{host}", f"https://{host}")):
             raise ApiError(403, "cross-origin request refused")
@@ -697,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = self.app.route(method, path, query, body)
             self.send_json(status, payload)
         except ApiError as e:
-            self.error(e.status, e.message)
+            self.error(e.status, e.message, code=e.code)
         except Exception as e:  # never leak a traceback to the page
             self.error(500, f"internal error ({type(e).__name__})")
             if not self.app.quiet:

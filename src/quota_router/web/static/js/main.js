@@ -1,7 +1,7 @@
 // Entry point: loads every section, wires the Refresh button, and keeps countdowns current.
 
 import { api } from "./api.js";
-import { localDateTime, localTime, syncClock, toast } from "./fmt.js";
+import { localDateTime, localTime, reportError, syncClock, toast } from "./fmt.js";
 import { initHistory, renderHistory } from "./history.js";
 import { initLedger, renderLedger } from "./ledger.js";
 import { renderNow, tickCountdowns } from "./now.js";
@@ -14,10 +14,6 @@ const state = { status: null, settings: null, history: null, range: "7d", updati
 let statusSeq = 0;
 // Refreshes whose POST (the collection) hasn't completed yet.
 let refreshing = 0;
-
-function report(section, err) {
-  toast(`${section}: ${err.message}`, true);
-}
 
 function drawNow() {
   if (state.status) renderNow(state.status, state.settings, state.updating);
@@ -49,7 +45,7 @@ async function loadStatus() {
   } catch (e) {
     if (mine !== statusSeq) return;
     document.getElementById("updated").textContent = "Status unavailable";
-    report("Status", e);
+    reportError(e, "Status");
   }
 }
 
@@ -66,7 +62,7 @@ async function loadHistory() {
     state.history = await api.history(state.range);
     renderHistory(state.history, state.settings);
   } catch (e) {
-    report("History", e);
+    reportError(e, "History");
   }
 }
 
@@ -74,7 +70,7 @@ async function loadResets() {
   try {
     renderResets(await api.resets());
   } catch (e) {
-    report("Resets", e);
+    reportError(e, "Resets");
   }
 }
 
@@ -82,7 +78,7 @@ async function loadAudit() {
   try {
     renderAudit(await api.audit(50));
   } catch (e) {
-    report("Audit", e);
+    reportError(e, "Audit");
   }
 }
 
@@ -94,7 +90,7 @@ async function loadSettings() {
     drawNow();
     if (state.history) renderHistory(state.history, state.settings);
   } catch (e) {
-    report("Settings", e);
+    reportError(e, "Settings");
   }
 }
 
@@ -103,7 +99,7 @@ async function loadLedger() {
     const [rollup, ledger] = await Promise.all([api.rollup(), api.ledger({ limit: 500 })]);
     renderLedger(rollup, ledger);
   } catch (e) {
-    report("Ledger", e);
+    reportError(e, "Ledger");
   }
 }
 
@@ -123,7 +119,7 @@ async function refresh() {
     await api.refresh();
     ok = true;
   } catch (e) {
-    report("Refresh", e);
+    reportError(e, "Refresh");
   } finally {
     refreshing -= 1;
   }
@@ -142,6 +138,9 @@ async function refresh() {
 
 function start() {
   document.getElementById("refresh-btn").addEventListener("click", refresh);
+  for (const button of document.querySelectorAll("[data-reload-page]")) {
+    button.addEventListener("click", () => window.location.reload());
+  }
   state.range = initHistory((range) => {
     state.range = range;
     loadHistory();
