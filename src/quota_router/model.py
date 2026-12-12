@@ -70,6 +70,17 @@ CLOCK_SKEW_SECONDS = 60  # an observation further in the future than this is not
 NORMALIZED_NAMES = ("five_hour", "seven_day", "weekly")
 
 
+# Gemini (agy) leaves `reset_time` off a five-hour bucket that is barely used (the window seems to start at first
+# use). Only that case may keep a window with `resets_at = None`: Gemini, five_hour, and below this used percent.
+# A five-hour bucket at or above it, a weekly bucket, and every other provider stay fatal. Keyed on the report's
+# provider, which survives the store round trip, so every later `finalize` (web server, planner) agrees.
+GEMINI_IDLE_FIVE_HOUR_PERCENT = 5.0
+
+
+def _reset_optional(provider: str, w: Window) -> bool:
+    return provider == "gemini" and w.name == "five_hour" and w.used_percent < GEMINI_IDLE_FIVE_HOUR_PERCENT
+
+
 def _label(i: int, w: Window) -> str:
     """Reasons name windows by position plus our own normalized name; vendor-chosen keys never appear."""
     return f"windows[{i}] {w.name}" if w.name in NORMALIZED_NAMES else f"windows[{i}]"
@@ -87,8 +98,9 @@ def _merge_reasons(*parts: str | None) -> str | None:
 def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> ProviderReport:
     """Apply the shared fail-closed rules to a report, checking EVERY window against `now`.
 
-    unknown (numbers dropped): duplicate window identities; a non-zero window with no reset time; an
-    observation more than CLOCK_SKEW_SECONDS in the future.
+    unknown (numbers dropped): duplicate window identities; a non-zero window with no reset time (except an idle
+    Gemini five-hour window, see GEMINI_IDLE_FIVE_HOUR_PERCENT); an observation more than CLOCK_SKEW_SECONDS in
+    the future.
     stale (numbers kept): an observation older than max_age_seconds; a reset time that has passed.
     Idempotent, so it can run again with a later `now` (after a subprocess returns).
     """
@@ -102,7 +114,7 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
         if key in seen:
             fatal.append(f"duplicate window {_label(i, w)}")
         seen.add(key)
-        if w.used_percent > 0 and w.resets_at is None:
+        if w.used_percent > 0 and w.resets_at is None and not _reset_optional(report.provider, w):
             fatal.append(f"{_label(i, w)} is {w.used_percent:g}% used but has no reset time")
         age = (now - w.observed_at).total_seconds()
         if age < -CLOCK_SKEW_SECONDS:
