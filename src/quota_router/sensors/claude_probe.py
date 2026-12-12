@@ -34,7 +34,7 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, finalize, unknown
@@ -232,6 +232,10 @@ def _fingerprint(env: dict[str, str]) -> str:
     return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
+def _clock() -> datetime:
+    return datetime.now(UTC)
+
+
 def _not_future(t: datetime, now: datetime) -> bool:
     return (t - now).total_seconds() <= CLOCK_SKEW_SECONDS
 
@@ -278,11 +282,15 @@ def _last_attempt(path: Path, now: datetime) -> tuple[datetime | None, str | Non
         return None, "the attempt record can't be read"
     try:
         data = obj(loads(raw), "attempt")
-        attempted = epoch_seconds(data.get("attempted_at"), "attempt.attempted_at")
+        value = data.get("attempted_at")
+        attempted = epoch_seconds(value, "attempt.attempted_at")
     except ValueError:
         return None, "the attempt record is malformed"
     if not _not_future(attempted, now):
         return None, "the attempt record is in the future"
+    if type(value) is int:
+        # The old writer discarded the fraction, so the attempt may have been at the end of this second.
+        attempted += timedelta(seconds=1)
     return attempted, None
 
 
@@ -364,25 +372,30 @@ def read(
         veto = _veto(cached_report, now)
         if veto:
             return without_probe(cached_report, f"{veto}; a probe would be billed as extra usage")
-        last, problem = _last_attempt(attempt_path, now)
+        checked_at = _clock()
+        last, problem = _last_attempt(attempt_path, checked_at)
         if problem:
             return without_probe(cached_report, f"{problem}; delete {attempt_path.name} to allow probing")
         cooldown = FORCE_FLOOR_SECONDS if force else min_interval_seconds
-        if last is not None and (now - last).total_seconds() < cooldown:
+        if last is not None and (checked_at - last).total_seconds() < cooldown:
             return without_probe(
                 cached_report, f"last attempt at {last:%H:%M:%S}Z is within the {cooldown:g}s cooldown"
             )
-        try:
-            _write_json(attempt_path, {"attempted_at": now.timestamp()})
-        except OSError as e:
-            return without_probe(cached_report, f"cannot record the probe attempt ({e.strerror})")
+        argv = probe_argv(binary, model)
+        cwd = tempfile.gettempdir()
         # Invalidate before launching, while the lock is held. A new reading might supersede the old
         # one when the filesystem can no longer publish it.
         try:
             state_file.unlink(missing_ok=True)
         except OSError as e:
             return without_probe(cached_report, f"cannot invalidate the prior probe reading ({e.strerror})")
-        result = (run or run_command)(probe_argv(binary, model), timeout, cwd=tempfile.gettempdir(), env=env)
+        try:
+            _write_json(attempt_path, {"attempted_at": _clock().timestamp()})
+        except OSError as e:
+            if cached is not None and cached_report.status is not Status.UNKNOWN:
+                save_cache(state_file, cached.event, cached.observed_at, fingerprint)
+            return without_probe(cached_report, f"cannot record the probe attempt ({e.strerror})")
+        result = (run or run_command)(argv, timeout, cwd=cwd, env=env)
         report, event = parse_run(result, now=now, max_age_seconds=max_age_seconds)
         if event is not None:
             save_cache(state_file, event, now, fingerprint)

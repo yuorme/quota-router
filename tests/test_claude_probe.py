@@ -4,15 +4,17 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from conftest import MAX_AGE, fixture_bytes
+from quota_router import sensors
 from quota_router.config import Config
 from quota_router.model import Status
 from quota_router.planner import Decision, plan
 from quota_router.project import Candidate, Role
-from quota_router.sensors import claude_probe, read_claude
+from quota_router.sensors import claude_probe
 from quota_router.sensors._proc import RunResult
 
 # The live probe fixture was captured at this moment.
@@ -110,7 +112,13 @@ def probe(tmp_path, run, now=NOW, **kw):
         "max_age_seconds": MAX_AGE,
         "run": run,
     }
-    return claude_probe.read(**{**args, **kw})
+    with patch.object(claude_probe, "_clock", return_value=now):
+        return claude_probe.read(**{**args, **kw})
+
+
+def read_claude(cfg, now):
+    with patch.object(claude_probe, "_clock", return_value=now):
+        return sensors.read_claude(cfg, now)
 
 
 def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
@@ -173,6 +181,22 @@ def test_cooldown_at_fractional_attempt_boundary(tmp_path, interval):
 
     probe(tmp_path, bad, now=deadline, min_interval_seconds=interval)
     assert len(bad.calls) == 2
+
+
+def test_legacy_attempt_cooldown_uses_end_of_recorded_second(tmp_path):
+    attempt = cache_file(tmp_path).with_suffix(".json.attempt")
+    attempt.parent.mkdir()
+    attempt.write_text(json.dumps({"attempted_at": int(NOW.timestamp())}))
+    run = FakeRunner(RunResult(1, b"", b""))
+
+    deadline = NOW + timedelta(seconds=901)
+    for early in (NOW + timedelta(seconds=900.1), deadline - timedelta(microseconds=1)):
+        skipped = probe(tmp_path, run, now=early)
+        assert "within the 900s cooldown" in skipped.reason
+        assert not run.calls
+
+    probe(tmp_path, run, now=deadline)
+    assert len(run.calls) == 1
 
 
 def test_refresh_honors_a_60s_floor(tmp_path):  # B2
@@ -295,6 +319,43 @@ def make_cfg(tmp_path, **kw):
         "claude_probe_state_file": tmp_path / "probe.json",
     }
     return Config(**{**base, **kw})
+
+
+def test_cooldown_starts_after_delayed_binary_lookup(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, claude_probe_min_interval_seconds=0.25)
+    current = NOW
+    launches = []
+    real_resolve = sensors.resolve_binary
+
+    def clock():
+        return current
+
+    def delayed_lookup(name):
+        nonlocal current
+        if not launches:
+            current += timedelta(milliseconds=350)
+        return real_resolve(name)
+
+    def failing_probe(argv, timeout, *, cwd, env):
+        launches.append(current)
+        return RunResult(1, b"", b"")
+
+    monkeypatch.setattr(sensors, "resolve_binary", delayed_lookup)
+    monkeypatch.setattr(claude_probe, "_clock", clock)
+    monkeypatch.setattr(claude_probe, "run_command", failing_probe)
+
+    (first,), _ = sensors.collect_at(cfg, providers=["claude"], clock=clock)
+    assert first.status is Status.UNKNOWN and "claude probe exited 1" in first.reason
+    assert launches == [NOW + timedelta(milliseconds=350)]
+
+    current += timedelta(milliseconds=4)
+    (second,), _ = sensors.collect_at(cfg, providers=["claude"], clock=clock)
+    assert second.status is Status.UNKNOWN and "within the 0.25s cooldown" in second.reason
+    assert len(launches) == 1
+
+    current = launches[0] + timedelta(milliseconds=250)
+    sensors.collect_at(cfg, providers=["claude"], clock=clock)
+    assert len(launches) == 2
 
 
 def test_read_claude_uses_probe_and_cache_by_default(tmp_path, monkeypatch):
