@@ -166,6 +166,19 @@ def test_plan_json_with_an_idle_gemini_five_hour_is_gated_by_the_weekly_window(c
     assert doc["considered"][0]["urgency"]["deadline"] == "2026-12-14T06:40:50Z"
 
 
+def test_plan_holds_when_five_hour_alias_replaces_raw_5h(capsys, paths, tmp_path):
+    def sensor(cfg, now):
+        return gemini.parse_usage(
+            fixture_bytes("gemini", "five_hour_alias.json"), now=now, max_age_seconds=MAX_AGE
+        )
+
+    (tmp_path / ".quota-router.toml").write_text(GEMINI_ROLE)
+    (tmp_path / "config.toml").write_text("")
+    code, doc = plan_json(capsys, ["--role", "g"], paths, {**LIVE, "gemini": sensor})
+    assert code == 3 and doc["decision"] == "hold"
+    assert any("missing its five_hour bucket" in reason for reason in doc["reasons"])
+
+
 def test_plan_holds_when_the_idle_five_hour_is_configured_to_stop_below_its_usage(capsys, paths, tmp_path):
     # A user stop_at at or below the window's 0.37% blocks it; without a reset time the plan holds, not crashes.
     (tmp_path / ".quota-router.toml").write_text(GEMINI_ROLE)
@@ -184,7 +197,7 @@ def test_advise_gives_no_pace_to_the_reset_less_window(capsys, paths, tmp_path):
             at = NOW - timedelta(minutes=30 * (7 - i))
             store.record(conn, [sensors["gemini"](None, at)], at)
     code, out = run(capsys, ["advise", "--json"], paths, sensors)
-    assert code in (0, 3)
+    assert code == 0
     rows = [a for a in json.loads(out.out)["windows"] if a["provider"] == "gemini" and a["window"] == "five_hour"]
     assert rows and all(r["resets_at"] is None and r["state"] is None for r in rows)
     assert all(r["note"] == "no future reset time" for r in rows)

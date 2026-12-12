@@ -18,7 +18,8 @@ Design rules:
   to the window's reset; it never stands in for a reading and never gates a job.
 - **Fail closed.** A sensor that can't read fresh, well-formed data reports `unknown` with a reason, never a
   guessed number. Every window is checked on its own: one observed in the future, a repeated window, or a
-  window with usage but no reset time makes the provider `unknown`. A window older than `max_age_seconds`
+  window with usage but no reset time makes the provider `unknown`. The reset-time rule has one exception for
+  [Gemini’s `5h` bucket below 5% usage](#gemini-antigravity). A window older than `max_age_seconds`
   (default 15 minutes), or read before its reset time passed, makes it `stale`. Freshness is re-checked after
   each vendor command returns. Any parser error, including ones not anticipated, becomes `unknown`.
 - **Only complete exchanges count.** A vendor command must exit cleanly with well-formed output. Reasons give

@@ -57,6 +57,15 @@ def test_idle_five_hour_bucket_without_reset_keeps_the_reading_ok():  # issue #1
     assert got[("Claude and GPT models", "five_hour")].resets_at is None
 
 
+def test_idle_five_hour_without_reset_in_claude_and_gpt_pool():
+    doc = json.loads(fixture_bytes("gemini", "idle_five_hour_no_reset.json"))
+    doc["command"]["data"]["groups"][1]["buckets"][1]["remaining_fraction"] = 0.99
+    r = parse_bytes(json.dumps(doc).encode())
+    assert r.status is Status.OK, r.reason
+    five = next(w for w in r.windows if w.group == "Claude and GPT models" and w.name == "five_hour")
+    assert five.used_percent == pytest.approx(1) and five.resets_at is None
+
+
 def test_just_below_the_threshold_is_still_exempt():
     r = parse_bytes(idle_json(five_remaining=0.9501))  # 4.99% used
     assert r.status is Status.OK, r.reason
