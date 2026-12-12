@@ -183,10 +183,13 @@ def test_refresh_honors_a_60s_floor(tmp_path):  # B2
     assert len(run.calls) == 2
 
 
-def test_held_lock_means_no_probe(tmp_path):  # B2
+@pytest.mark.parametrize("explicit_default", [False, True], ids=["unset", "explicit-default"])
+def test_held_lock_means_no_probe(tmp_path, monkeypatch, explicit_default):  # B2
     import fcntl
 
     state = cache_file(tmp_path)
+    if explicit_default:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
     state.parent.mkdir()
     fd = os.open(str(state) + ".lock", os.O_RDWR | os.O_CREAT)
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -516,6 +519,42 @@ def test_probe_skips_when_prior_cache_cannot_be_invalidated(tmp_path, monkeypatc
     assert stale.status is Status.STALE and len(run.calls) == 1
     assert "cannot invalidate the prior probe reading" in stale.reason
     assert state.is_file()
+
+
+def test_default_profile_spellings_share_cache_and_cooldown(tmp_path, monkeypatch):
+    profile = tmp_path / "resolved-profile"
+    profile.mkdir()
+    default_dir = tmp_path / ".claude"
+    default_dir.symlink_to(profile)
+    run = FakeRunner(OK_RUN)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path, max_age_seconds=30)
+
+    initial = read_claude(cfg, NOW)
+    assert claude_plan(initial).decision is Decision.RUN and len(run.calls) == 1
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    run.result = RunResult(0, live_stream(exhausted), b"")
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
+    cached = read_claude(cfg, NOW + timedelta(seconds=1))
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == NOW
+    assert len(run.calls) == 1
+
+    deadline = NOW + timedelta(seconds=cfg.claude_probe_min_interval_seconds)
+    early = read_claude(cfg, deadline - timedelta(seconds=1))
+    assert early.status is Status.STALE and "900s cooldown" in early.reason
+    assert len(run.calls) == 1
+
+    updated = read_claude(cfg, deadline)
+    assert len(run.calls) == 2 and run.calls[1][2]["CLAUDE_CONFIG_DIR"] == str(profile.resolve())
+    assert claude_plan(updated, deadline).decision is Decision.VETO
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    returned_at = deadline + timedelta(seconds=1)
+    returned = read_claude(cfg, returned_at)
+    assert returned.source == claude_probe.CACHE_SOURCE and returned.observed_at == deadline
+    assert len(run.calls) == 2
+    assert claude_plan(returned, returned_at).decision is Decision.VETO
 
 
 def test_shared_state_uses_only_active_profile_readings(tmp_path, monkeypatch):

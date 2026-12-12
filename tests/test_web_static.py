@@ -111,6 +111,8 @@ def test_status_fixture_shape() -> None:
     assert {p["provider"] for p in status["providers"]} == {"claude", "codex", "gemini"}
     for p in status["providers"]:
         assert p["status"] in {"ok", "stale", "unknown"}
+        if p["provider"] == "claude":
+            assert {w["observed_at"] for w in p["windows"]} == {p["observed_at"]}
         for w in p["windows"]:
             assert 0 <= w["used_percent"] <= 100
             assert w["resets_at"] is None or ISO_Z.match(w["resets_at"])

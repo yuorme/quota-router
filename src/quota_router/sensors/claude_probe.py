@@ -223,12 +223,10 @@ class CachedReading:
 
 
 def _profile_state_file(base: Path, config_dir: Path | None) -> Path:
-    """Keep cache, attempt and lock files separate for each Claude configuration directory."""
+    """Key the cache, attempt and lock files by the resolved Claude configuration directory."""
     if config_dir is None:
-        identity = b"default:" + os.fsencode((Path.home() / ".claude").resolve())
-    else:
-        identity = b"configured:" + os.fsencode(config_dir)
-    profile_id = hashlib.sha256(identity).hexdigest()
+        config_dir = (Path.home() / ".claude").resolve()
+    profile_id = hashlib.sha256(os.fsencode(config_dir)).hexdigest()
     return base.with_stem(f"{base.stem}.{profile_id}")
 
 
