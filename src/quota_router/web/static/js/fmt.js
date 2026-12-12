@@ -1,5 +1,7 @@
 // Formatting, the server clock and a tiny DOM builder. No inline styles: classes and CSSOM only.
 
+import { PageTokenError } from "./api.js";
+
 let clockOffsetMs = 0;
 
 // Countdowns use the server's clock (demo fixtures carry a fixed "now").
@@ -234,4 +236,14 @@ export function toastSaved(message, response) {
   const problem = response && typeof response.audit_error === "string" ? response.audit_error : null;
   if (problem) toast(`${message} Warning: ${problem}.`, "warn");
   else toast(message);
+}
+
+export function reportError(error, section) {
+  if (error instanceof PageTokenError) {
+    for (const banner of document.querySelectorAll("[data-reload-banner]")) banner.hidden = false;
+    const dialog = document.querySelector("dialog[open]");
+    dialog?.querySelector("[data-reload-banner]")?.scrollIntoView({ block: "nearest" });
+    return;
+  }
+  toast(section ? `${section}: ${error.message}` : error.message, true);
 }

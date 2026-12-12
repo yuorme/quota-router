@@ -19,6 +19,10 @@
     <p class="updated" id="updated" aria-live="polite">Loading…</p>
     <button type="button" class="btn btn-primary" id="refresh-btn">Refresh</button>
   </div>
+  <div class="reload-banner topbar-reload" data-reload-banner hidden>
+    <p role="alert">The quota-router server restarted. Reload this page, then try again.</p>
+    <button type="button" class="btn" data-reload-page>Reload</button>
+  </div>
 </header>
 
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
@@ -174,6 +178,10 @@
     <div class="dialog-actions">
       <button type="button" class="btn" id="ledger-cancel">Cancel</button>
       <button type="submit" class="btn btn-primary" value="save">Save</button>
+    </div>
+    <div class="reload-banner" data-reload-banner hidden>
+      <p role="alert">The quota-router server restarted. Reload this page, then try again.</p>
+      <button type="button" class="btn" data-reload-page>Reload</button>
     </div>
   </form>
 </dialog>

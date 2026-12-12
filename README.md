@@ -715,6 +715,9 @@ any window when the latest report is `unknown` or carries credits only) gets no 
 history only for the advisory [pace](#pace-advisory), read-only, and applies it only to windows in the live
 reading.
 
+If the web server restarts while the dashboard is open, the next attempted change shows a **Reload** banner.
+Reload the page to get the new token, then try the action again yourself.
+
 ### Overrides
 
 The Settings card writes `overrides.json` beside `config.toml` (by default `~/.config/quota-router/`); `config.toml`
@@ -766,7 +769,8 @@ jobs, tokens, `coder_usd` (every job that isn't a review), `review_usd`, blocker
 
 ### JSON API
 
-All under `/api/`, JSON in and out, errors as `{"error": "..."}` with a 4xx or 5xx status. `GET /api/status`,
+All under `/api/`, JSON in and out, errors as `{"error": "..."}` with a 4xx or 5xx status. A mutation refused by
+the `X-QR-Token` check returns 403 with an additional `"code": "invalid_page_token"` field. `GET /api/status`,
 `POST /api/refresh`, `GET /api/history?range=5h|24h|7d|30d`, `GET /api/resets`, `POST /api/free-resets`,
 `POST /api/free-resets/use`, `GET|PATCH /api/settings`, `GET /api/audit?limit=`, `GET|POST /api/ledger`,
 `GET|PATCH|DELETE /api/ledger/<id>`, `GET /api/ledger/rollup?repo=`. Static files are served from `/` (index.html)

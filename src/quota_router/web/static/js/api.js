@@ -18,6 +18,8 @@ export class ApiError extends Error {
   }
 }
 
+export class PageTokenError extends ApiError {}
+
 async function request(method, path, body) {
   const headers = { Accept: "application/json" };
   const init = { method, headers, credentials: "same-origin", cache: "no-store" };
@@ -43,6 +45,9 @@ async function request(method, path, body) {
   }
   if (!res.ok) {
     const msg = data && typeof data.error === "string" ? data.error : `HTTP ${res.status}`;
+    if (method !== "GET" && res.status === 403 && data?.code === "invalid_page_token") {
+      throw new PageTokenError(msg, res.status);
+    }
     throw new ApiError(msg, res.status);
   }
   return data;

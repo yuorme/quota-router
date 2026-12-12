@@ -12,6 +12,7 @@ import {
   providerClass,
   providerCode,
   providerName,
+  reportError,
   svg,
   swatch,
   toast,
@@ -177,7 +178,7 @@ export function initResets(reload) {
       addForm.reset();
       await reload();
     } catch (e) {
-      toast(e.message, true);
+      reportError(e);
     } finally {
       btn.disabled = false;
     }
@@ -195,7 +196,7 @@ export function initResets(reload) {
       toastSaved(`Used a ${providerName(provider)} free reset.`, used);
       await reload();
     } catch (e) {
-      toast(e.message, true);
+      reportError(e);
     } finally {
       btn.disabled = false;
     }

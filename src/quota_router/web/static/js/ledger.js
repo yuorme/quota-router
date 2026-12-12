@@ -10,6 +10,7 @@ import {
   parseTime,
   pct,
   providerName,
+  reportError,
   swatch,
   toLocalInput,
   toast,
@@ -191,7 +192,7 @@ async function removeEntry(e) {
     toast(`Entry ${e.id} deleted.`);
     await reload();
   } catch (err) {
-    toast(err.message, true);
+    reportError(err);
   }
 }
 
@@ -264,7 +265,7 @@ export function initLedger(reloadFn) {
       dialog.close();
       await reload();
     } catch (err) {
-      toast(err.message, true);
+      reportError(err);
     } finally {
       btn.disabled = false;
     }

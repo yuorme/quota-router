@@ -46,6 +46,8 @@ class PageParser(HTMLParser):
         self.style_tags = 0
         self.handlers: list[str] = []
         self.metas: dict[str, str] = {}
+        self.reload_banners: list[bool] = []
+        self.reload_button_types: list[str | None] = []
         self._in_script = False
         self._script_has_src = False
         self._script_body: list[str] = []
@@ -59,6 +61,10 @@ class PageParser(HTMLParser):
             self.style_tags += 1
         if tag == "meta" and a.get("name"):
             self.metas[a["name"]] = a.get("content") or ""
+        if "data-reload-banner" in a:
+            self.reload_banners.append("hidden" in a)
+        if tag == "button" and "data-reload-page" in a:
+            self.reload_button_types.append(a.get("type"))
         if tag == "script":
             self._in_script = True
             self._script_has_src = bool(a.get("src"))
@@ -156,6 +162,11 @@ def test_settings_fixture_types() -> None:
 
 def test_index_has_token_placeholder(page: PageParser) -> None:
     assert page.metas.get("qr-token") == "{{QR_TOKEN}}"
+
+
+def test_reload_banners_start_hidden_and_their_buttons_do_not_submit_forms(page: PageParser) -> None:
+    assert page.reload_banners == [True, True]
+    assert page.reload_button_types == ["button", "button"]
 
 
 def test_index_has_no_inline_scripts_or_styles(page: PageParser) -> None:
@@ -551,7 +562,8 @@ globalThis.fetch = async (url, init = {}) => {
   if (!route) return { ok: false, status: 404, text: async () => JSON.stringify({ error: `no route ${path}` }) };
   const data = await route(init);
   if (data && data.httpStatus) {
-    return { ok: false, status: data.httpStatus, text: async () => JSON.stringify({ error: data.error }) };
+    const { httpStatus, ...body } = data;
+    return { ok: false, status: httpStatus, text: async () => JSON.stringify(body) };
   }
   return { ok: true, status: 200, text: async () => JSON.stringify(data) };
 };
@@ -572,6 +584,60 @@ def run_page(tmp_path: Path, body: str) -> dict:
     """Load the real page (main.js) on the fake DOM after `body`'s set-up; `body` drives it and fills `out`."""
     prelude = PAGE_PRELUDE.replace("MAIN_URL", json.dumps((JS / "main.js").as_uri()))
     return _run_script(tmp_path, f"{prelude}\n{body}\nconsole.log(JSON.stringify(out));\n")
+
+
+def test_token_refusal_shows_reload_without_replaying_the_mutation(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const banner = byId("reload-banner");
+        banner.setAttribute("data-reload-banner", "");
+        banner.hidden = true;
+        const reload = new FakeElement("button");
+        reload.setAttribute("data-reload-page", "");
+        banner.append(reload);
+        let reloads = 0;
+        window.location = { reload: () => { reloads += 1; } };
+        await loadPage();
+        const refresh = byId("refresh-btn");
+        const toast = byId("toast");
+        out.initiallyHidden = banner.hidden;
+
+        // Same HTTP status and the familiar message are insufficient without the token code.
+        routes["POST /api/refresh"] = () => ({ httpStatus: 403, error: "missing or wrong X-QR-Token" });
+        await refresh.fire("click");
+        out.ordinaryError = [banner.hidden, toast.textContent];
+
+        // Even a token code does not classify a different status or a GET as a rejected mutation.
+        routes["POST /api/refresh"] = () => ({ httpStatus: 400, code: "invalid_page_token" });
+        await refresh.fire("click");
+        out.wrongStatusHidden = banner.hidden;
+        const statusRoute = routes["GET /api/status"];
+        routes["GET /api/status"] = () => ({ httpStatus: 403, code: "invalid_page_token", error: "Read refused" });
+        poll();
+        await flush();
+        out.readError = [banner.hidden, toast.textContent];
+        routes["GET /api/status"] = statusRoute;
+
+        calls.length = 0;
+        toast.textContent = "";
+        routes["POST /api/refresh"] = () => ({
+          httpStatus: 403, code: "invalid_page_token", error: "Token refused",
+        });
+        await refresh.fire("click");
+        poll();
+        await flush();
+        out.beforeClick = [banner.hidden, toast.textContent, reloads];
+        await reload.fire("click");
+        out.afterClick = [reloads, calls.filter((c) => c.method !== "GET").length];
+        """,
+    )
+    assert out["initiallyHidden"]
+    assert out["ordinaryError"] == [True, "Refresh: missing or wrong X-QR-Token"]
+    assert out["wrongStatusHidden"]
+    assert out["readError"] == [True, "Status: Read refused"]
+    assert out["beforeClick"] == [False, "", 0]
+    assert out["afterClick"] == [1, 1]
 
 
 PLAN_STATUS = """
