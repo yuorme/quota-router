@@ -745,6 +745,79 @@ def test_free_reset_changes_and_refresh_reload_the_plans(tmp_path: Path) -> None
     assert out["refreshDuring"] == "coderupdating…" and out["refreshAfter"] == "coderrunCodex · gpt-6.2-sol · high"
 
 
+def test_saved_with_warning_toast_survives_a_failed_reload(tmp_path: Path) -> None:
+    # #7: a change saved without its audit row shows a warning toast; the status and audit reloads that follow
+    # fail. The load error is shown beside the warning, not in its place.
+    out = run_page(
+        tmp_path,
+        """
+        const timers = [];
+        globalThis.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+        const warning = "change saved, but its audit entry was not written (OperationalError)";
+        routes["GET /api/settings"] = () => ({ overrides_path: "/x", settings: [
+          { key: "claude.probe", value: false, source: "default", type: "bool" }] });
+        routes["PATCH /api/settings"] = () => ({ key: "claude.probe", value: true, source: "override",
+          type: "bool", audit_error: warning });
+        routes["POST /api/free-resets/use"] = () => ({ id: "fr-1", provider: "claude",
+          expires_at: "2026-12-20T18:00:00Z", note: null, audit_error: warning });
+        await loadPage();
+        const toast = byId("toast");
+        const shown = () => ({ text: toast.textContent, lines: toast.childNodes.map((c) => c.textContent),
+          error: toast.classList.contains("toast-error"), warn: toast.classList.contains("toast-warn"),
+          hidden: toast.hidden });
+        const down = () => ({ httpStatus: 503, error: "database is locked" });
+
+        // Setting saved with a warning; the status and audit reloads fail.
+        routes["GET /api/status"] = down;
+        routes["GET /api/audit"] = down;
+        const checkbox = byId("settings-list").querySelector("input[type=checkbox]");
+        checkbox.checked = true;
+        await checkbox.fire("change");
+        await flush();
+        out.setting = shown();
+
+        // An info toast replaces the warning; a later error then stands alone.
+        routes["GET /api/status"] = () => ({ now: NOW, schema_version: 1, providers: [], plans: [] });
+        routes["POST /api/refresh"] = () => ({ now: NOW, schema_version: 1, providers: [], plans: [] });
+        await byId("refresh-btn").fire("click");
+        await flush();
+        out.info = shown();
+        routes["GET /api/status"] = down;
+        poll();
+        await flush();
+        out.errorAfterInfo = shown();
+
+        // Free reset used with a warning, then the status reload fails: same.
+        routes["GET /api/audit"] = () => ({ entries: [] });
+        await byId("free-use-form").fire("submit");
+        await flush();
+        out.freeReset = shown();
+
+        // Once the toast has timed out, the warning is gone: a later error stands alone.
+        timers.at(-1)();
+        out.timedOut = shown();
+        poll();
+        await flush();
+        out.errorAfterTimeout = shown();
+        """,
+    )
+    warning = "change saved, but its audit entry was not written (OperationalError)"
+    setting = out["setting"]
+    assert setting["lines"][0] == f"claude.probe saved. Warning: {warning}."
+    assert setting["lines"][1] in ("Status: database is locked", "Audit: database is locked")
+    assert setting["error"] and not setting["warn"] and not setting["hidden"]
+    assert out["info"]["text"] == "Readings refreshed." and not out["info"]["warn"]
+    assert out["errorAfterInfo"]["text"] == "Status: database is locked" and out["errorAfterInfo"]["error"]
+    assert out["freeReset"]["lines"] == [
+        f"Used a Claude free reset. Warning: {warning}.",
+        "Status: database is locked",
+    ]
+    assert out["freeReset"]["error"] and not out["freeReset"]["hidden"]
+    assert out["timedOut"]["hidden"]
+    assert out["errorAfterTimeout"]["text"] == "Status: database is locked"
+    assert not out["errorAfterTimeout"]["hidden"]
+
+
 def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None:
     out = run_page(
         tmp_path,

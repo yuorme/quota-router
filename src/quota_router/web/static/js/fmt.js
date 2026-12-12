@@ -202,19 +202,29 @@ export function decisionBadge(decision) {
 }
 
 let toastTimer = null;
+// The message of a warning toast while it is on screen. An error that follows it (a reload after the save that
+// failed) is shown beside it, not in its place, so the warning isn't lost. Info and new warnings replace it.
+let shownWarning = null;
+
 // tone: false (info), true (error) or "warn" (the change happened, but something about it needs attention).
 export function toast(message, tone = false) {
   const t = document.getElementById("toast");
   if (!t) return;
   const isError = tone === true;
   const isWarn = tone === "warn";
-  t.textContent = message;
+  if (isError && shownWarning !== null) {
+    t.replaceChildren(el("div", { text: shownWarning }), el("div", { text: message }));
+  } else {
+    shownWarning = isWarn ? message : null;
+    t.textContent = message;
+  }
   t.classList.toggle("toast-error", isError);
   t.classList.toggle("toast-warn", isWarn);
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     t.hidden = true;
+    shownWarning = null;
   }, isError || isWarn ? 7000 : 3500);
 }
 
