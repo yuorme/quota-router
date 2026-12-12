@@ -137,18 +137,18 @@ Guards on spending:
   `probe_min_interval_seconds` (default 900). With `--refresh`, it waits at least 60 seconds. If another
   probe holds the lock, the attempt record is unreadable or in the future, or the attempt can't be recorded,
   no probe runs.
-- The last cached reading, even when stale, vetoes a probe while any window at 100% awaits its reset. If the
+- A matching cached reading, even when stale, vetoes a probe while any window at 100% awaits its reset. If the
   reading reports overage, the veto lasts until the last exhausted window resets, or the last reported
   window resets if none were at 100%.
 
-`probe_state_file` sets the base path for cache files. A suffix derived from the resolved `CLAUDE_CONFIG_DIR`
-(default `~/.claude`) scopes the attempt record and lock to the directory. The first read after upgrading
-starts with an empty profile cache. Cache files store the observation time, normalized windows and billing
-flags with mode 0600. Cached readings treat empty and unset `CLAUDE_CONFIG_DIR` as the default login,
-distinguish a nonempty setting, and account for the macOS Keychain username. Switching logins during
-cooldown yields `unknown` if the selected login has no usable reading.
-If a probe is blocked or fails, the sensor can use the last valid reading for that login. If a probe succeeds
-but its result cannot be saved, later reads wait for a usable reading.
+The Claude probe uses one cache at `probe_state_file`, with a sibling lock and attempt record. Multiple
+Claude profiles are unsupported. If `CLAUDE_CONFIG_DIR` or `HOME` differs from the settings used for the
+cached reading, Claude reports `unknown` until a probe succeeds after the shared cooldown. The cache
+stores a fingerprint of the raw settings alongside the observation time, windows and billing flags, with
+mode 0600.
+An empty `CLAUDE_CONFIG_DIR` shares the unset fingerprint. The first read after upgrading starts with an
+empty cache. If a probe fails, the sensor can restore a matching prior reading. If a successful probe cannot
+save its result, later reads wait for a usable reading.
 
 **Credentials.** The official `claude` CLI handles its own stored login and contacts Anthropic. quota-router
 passes an environment limited to `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`,

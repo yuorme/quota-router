@@ -7,6 +7,8 @@ See README.md for the commands, sensors and JSON schema.
 - The tool runs on the user's own machine, as the user.
 - Vendor CLIs are trusted, but they may return malformed, partial or contradictory data, which must fail closed.
 - Several `quota-router` calls from the user's own processes may run at the same time.
+- Multiple Claude profiles are unsupported. If `CLAUDE_CONFIG_DIR` or `HOME` differs from the cached reading's
+  settings, Claude reports `unknown` until a probe succeeds after the shared cooldown. See [Claude](README.md#claude).
 - There is no local attacker planting FIFOs, rolling clocks back or crafting hostile JSON.
 - Web dashboard: other sites in the user's browser may send requests to the local server (including via DNS
   rebinding). The server binds 127.0.0.1 only; checks `Host` against the allowed set; requires `X-QR-Token` and a

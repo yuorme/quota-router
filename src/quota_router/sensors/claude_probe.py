@@ -32,11 +32,7 @@ import fcntl
 import hashlib
 import json
 import os
-import pwd
-import re
-import sys
 import tempfile
-import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -49,8 +45,7 @@ PROVIDER = "claude"
 SOURCE = "claude -p rate_limit_event"
 CACHE_SOURCE = "claude probe cache"
 KNOWN_MINUTES = {"five_hour": 300, "seven_day": 10080}
-CACHE_VERSION = 1
-USES_KEYCHAIN = sys.platform == "darwin"
+CACHE_VERSION = 2
 FORCE_FLOOR_SECONDS = 60
 HINT = "run `claude -p hi` to see details"
 ENV_ALLOWLIST = (
@@ -93,7 +88,10 @@ def probe_argv(binary: str, model: str) -> list[str]:
 
 def probe_env(environ) -> dict[str, str]:
     """Only allowlisted variables; others' values are never even read."""
-    return {k: environ[k] for k in list(environ) if k in ENV_ALLOWLIST or k.startswith(ENV_PREFIXES)}
+    env = {k: environ[k] for k in list(environ) if k in ENV_ALLOWLIST or k.startswith(ENV_PREFIXES)}
+    if env.get("CLAUDE_CONFIG_DIR") == "":
+        del env["CLAUDE_CONFIG_DIR"]
+    return env
 
 
 @fail_closed(PROVIDER, "probe event")
@@ -225,41 +223,13 @@ def normalized_event(event: dict) -> dict:
 class CachedReading:
     observed_at: datetime
     event: dict
+    fingerprint: str
 
 
-def _keychain_account(env: dict[str, str]) -> str:
-    """The account name used by Claude Code's Keychain lookup."""
-    username = env.get("USER")
-    if not username:
-        try:
-            username = pwd.getpwuid(os.geteuid()).pw_name
-        except KeyError:
-            username = "claude-code-user"
-    return username if re.fullmatch(r"[a-zA-Z0-9._-]+", username) else "claude-code-user"
-
-
-def _probe_state_files(base: Path, cwd: str, env: dict[str, str]) -> tuple[Path, Path]:
-    """Prepare the child's profile environment and derive its directory and reading state paths."""
-    configured_dir = env.pop("CLAUDE_CONFIG_DIR", None)
-    profile = Path(configured_dir or "~/.claude")
-    if profile.parts[:1] == ("~",):
-        home = Path(env["HOME"]) if "HOME" in env else Path(pwd.getpwuid(os.geteuid()).pw_dir)
-        profile = home.joinpath(*profile.parts[1:])
-    else:
-        profile = profile.expanduser()
-    # Claude Code normalizes the config path to NFC. Relative paths start at the child's cwd.
-    absolute = Path(unicodedata.normalize("NFC", str(Path(cwd) / profile)))
-    directory = unicodedata.normalize("NFC", str(absolute.resolve()))
-    if configured_dir:
-        env["CLAUDE_CONFIG_DIR"] = directory
-
-    profile_id = hashlib.sha256(directory.encode()).hexdigest()
-    directory_state = base.with_stem(f"{base.stem}.{profile_id}")
-    # Even at the same directory, a nonempty CLAUDE_CONFIG_DIR can select a different Keychain service.
-    account = _keychain_account(env) if USES_KEYCHAIN else None
-    identity = json.dumps([directory, bool(configured_dir), account]).encode()
-    login_id = hashlib.sha256(identity).hexdigest()
-    return directory_state, base.with_stem(f"{base.stem}.{login_id}.reading")
+def _fingerprint(env: dict[str, str]) -> str:
+    # JSON null distinguishes unset from an empty HOME. The probe treats an empty CLAUDE_CONFIG_DIR as unset.
+    values = (env.get("CLAUDE_CONFIG_DIR"), env.get("HOME"))
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
 
 
 def _not_future(t: datetime, now: datetime) -> bool:
@@ -273,22 +243,24 @@ def load_cache(path: Path, now: datetime) -> CachedReading | None:
         version = data.get("version") if isinstance(data, dict) else None
         if type(version) is not int or version != CACHE_VERSION:
             return None
+        fingerprint = string(req(data, "fingerprint", "cache"), "cache.fingerprint")
         observed = epoch_seconds(data.get("observed_at"), "cache.observed_at")
         event = obj(data.get("event"), "cache.event")
     except OSError, ValueError:
         return None
     if event.get("type") != "rate_limit_event" or not _not_future(observed, now):
         return None
-    return CachedReading(observed, event)
+    return CachedReading(observed, event, fingerprint)
 
 
 def _write_json(path: Path, payload: dict) -> None:
     write_private_file(path, (json.dumps(payload) + "\n").encode())
 
 
-def save_cache(path: Path, event: dict, observed_at: datetime) -> None:
+def save_cache(path: Path, event: dict, observed_at: datetime, fingerprint: str) -> None:
     payload = {
         "version": CACHE_VERSION,
+        "fingerprint": fingerprint,
         "observed_at": int(observed_at.timestamp()),
         "event": normalized_event(event),
     }
@@ -343,16 +315,14 @@ def read(
 ) -> ProviderReport:
     """Return a fresh probe when allowed and safe, else the validated cached reading."""
 
-    cwd = tempfile.gettempdir()
     env = probe_env(os.environ)
-    try:
-        directory_state, cache_path = _probe_state_files(state_file, cwd, env)
-    except OSError, ValueError, KeyError, RuntimeError:
-        return unknown(PROVIDER, SOURCE, "cannot resolve the Claude configuration directory")
+    fingerprint = _fingerprint(env)
 
     def cached_view(cached: CachedReading | None) -> ProviderReport:
         if cached is None:
             return unknown(PROVIDER, CACHE_SOURCE, "no cached probe reading")
+        if cached.fingerprint != fingerprint:
+            return unknown(PROVIDER, CACHE_SOURCE, "cached probe reading is for a different Claude environment")
         return parse_event(
             cached.event,
             source=CACHE_SOURCE,
@@ -363,21 +333,21 @@ def read(
 
     def without_probe(cached_report: ProviderReport, why: str) -> ProviderReport:
         if cached_report.status is Status.UNKNOWN:
-            return unknown(PROVIDER, SOURCE, f"no probe reading: {why}")
+            return unknown(PROVIDER, SOURCE, f"{cached_report.reason}; probe skipped: {why}")
         if cached_report.status is Status.OK:
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; probe skipped: {why}")
 
-    cached_report = cached_view(load_cache(cache_path, now))
+    cached_report = cached_view(load_cache(state_file, now))
     if cached_report.status is Status.OK and not force:
         return cached_report
     if binary is None:
         return without_probe(cached_report, "claude binary not found; install Claude Code or set [claude] binary")
 
-    lock_path = directory_state.with_name(directory_state.name + ".lock")
-    attempt_path = directory_state.with_name(directory_state.name + ".attempt")
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    attempt_path = state_file.with_name(state_file.name + ".attempt")
     try:
-        directory_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK, 0o600)
     except OSError as e:
         return without_probe(cached_report, f"cannot use the probe state directory ({e.strerror})")
@@ -387,7 +357,7 @@ def read(
         except OSError:
             return without_probe(cached_report, "another probe is running")
         # Everything that decides whether to spend is re-read under the lock: another process may have probed.
-        cached = load_cache(cache_path, now)
+        cached = load_cache(state_file, now)
         cached_report = cached_view(cached)
         if cached_report.status is Status.OK and not force:
             return cached_report
@@ -409,17 +379,17 @@ def read(
         # Invalidate before launching, while the lock is held. A new reading might supersede the old
         # one when the filesystem can no longer publish it.
         try:
-            cache_path.unlink(missing_ok=True)
+            state_file.unlink(missing_ok=True)
         except OSError as e:
             return without_probe(cached_report, f"cannot invalidate the prior probe reading ({e.strerror})")
-        result = (run or run_command)(probe_argv(binary, model), timeout, cwd=cwd, env=env)
+        result = (run or run_command)(probe_argv(binary, model), timeout, cwd=tempfile.gettempdir(), env=env)
         report, event = parse_run(result, now=now, max_age_seconds=max_age_seconds)
         if event is not None:
-            save_cache(cache_path, event, now)
+            save_cache(state_file, event, now, fingerprint)
             return report
         if cached is None or cached_report.status is Status.UNKNOWN:
             return report
-        save_cache(cache_path, cached.event, cached.observed_at)
+        save_cache(state_file, cached.event, cached.observed_at, fingerprint)
         if cached_report.status is Status.OK:
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; new probe failed: {report.reason}")
