@@ -70,7 +70,7 @@ async function loadResets() {
   try {
     renderResets(await api.resets());
   } catch (e) {
-    reportError(e, "Resets");
+    reportError(e, "Free resets");
   }
 }
 

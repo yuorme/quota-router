@@ -1,4 +1,4 @@
-// "Resets" card: a 7-day timeline (one lane per provider), the upcoming list, and the free-reset forms.
+// "Free resets" card: the free-reset inventory and its add/use forms. Window resets are on the usage history chart.
 
 import { api } from "./api.js";
 import {
@@ -8,113 +8,12 @@ import {
   localTime,
   nowMs,
   parseTime,
-  pct,
-  providerClass,
-  providerCode,
   providerName,
   reportError,
-  svg,
   swatch,
   toast,
   toastSaved,
-  windowLabel,
 } from "./fmt.js";
-
-const DAY = 86400000;
-const SPAN = 7 * DAY;
-let last = null;
-
-function lanes(data) {
-  const order = ["claude", "codex", "gemini"];
-  const seen = new Set();
-  for (const w of data.windows ?? []) seen.add(w.provider);
-  for (const f of data.free_resets ?? []) seen.add(f.provider);
-  return [...seen].sort((a, b) => {
-    const ia = order.indexOf(a);
-    const ib = order.indexOf(b);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || String(a).localeCompare(String(b));
-  });
-}
-
-function windowName(w) {
-  const pool = w.group && w.group !== w.provider ? ` · ${w.group}` : "";
-  return `${providerName(w.provider)}${pool} ${windowLabel(w.window)}`;
-}
-
-function renderTimeline(data) {
-  const box = document.getElementById("resets-timeline");
-  const width = Math.max(280, Math.floor(box.clientWidth || 320));
-  const provs = lanes(data);
-  const laneH = 34;
-  const labelW = 34;
-  const top = 6;
-  const axisH = 22;
-  const height = top + provs.length * laneH + axisH;
-  const now = nowMs();
-  const x0 = labelW + 8;
-  const x1 = width - 10;
-  const xOf = (t) => x0 + ((t - now) / SPAN) * (x1 - x0);
-
-  const root = svg("svg", {
-    viewBox: `0 0 ${width} ${height}`,
-    width,
-    height,
-    role: "img",
-    "aria-label": "Window resets and free-reset expiries over the next 7 days; the list below has the details",
-  });
-
-  // Day gridlines at local midnights.
-  const start = new Date(now);
-  start.setHours(24, 0, 0, 0);
-  const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short" });
-  for (let t = start.getTime(); t < now + SPAN; t += DAY) {
-    const x = xOf(t);
-    root.append(svg("line", { class: "tl-gridline", x1: x, x2: x, y1: top, y2: top + provs.length * laneH }));
-    if (x < x1 - 14) {
-      root.append(svg("text", { class: "tl-day", x: x + 3, y: height - 6 }, dayFmt.format(t)));
-    }
-  }
-  const axisY = top + provs.length * laneH;
-  root.append(svg("line", { class: "tl-axis", x1: x0, x2: x1, y1: axisY, y2: axisY }));
-  root.append(svg("line", { class: "tl-now", x1: x0, x2: x0, y1: top, y2: axisY }));
-  root.append(svg("text", { class: "tl-day", x: x0 - 2, y: height - 6, "text-anchor": "end" }, "now"));
-
-  provs.forEach((p, i) => {
-    const cy = top + i * laneH + laneH / 2;
-    root.append(
-      svg("text", { class: "tl-lane-label", x: 0, y: cy + 4 }, svg("title", {}, providerName(p)), providerCode(p)),
-    );
-    const g = svg("g", { class: providerClass(p) });
-    for (const w of data.windows ?? []) {
-      if (w.provider !== p) continue;
-      const t = parseTime(w.resets_at);
-      if (t === null || t < now || t > now + SPAN) continue;
-      g.append(
-        svg(
-          "circle",
-          { class: "tl-mark", cx: xOf(t), cy, r: 7 },
-          svg("title", {}, `${windowName(w)} resets ${localTime(w.resets_at)} (${countdown(w.resets_at)})`),
-        ),
-      );
-    }
-    for (const f of data.free_resets ?? []) {
-      if (f.provider !== p) continue;
-      const t = parseTime(f.expires_at);
-      if (t === null || t < now || t > now + SPAN) continue;
-      const x = xOf(t);
-      const r = 8;
-      g.append(
-        svg(
-          "polygon",
-          { class: "tl-mark-free", points: `${x},${cy - r} ${x + r},${cy} ${x},${cy + r} ${x - r},${cy}` },
-          svg("title", {}, `${providerName(p)} free reset expires ${localTime(f.expires_at)} (${countdown(f.expires_at)})`),
-        ),
-      );
-    }
-    root.append(g);
-  });
-  box.replaceChildren(root);
-}
 
 function resetItem(provider, what, iso, extra) {
   return el(
@@ -127,17 +26,6 @@ function resetItem(provider, what, iso, extra) {
 }
 
 export function renderResets(data) {
-  last = data;
-  renderTimeline(data);
-  const list = document.getElementById("resets-list");
-  const windows = (data.windows ?? []).filter((w) => w.resets_at);
-  list.replaceChildren(
-    ...windows.map((w) =>
-      resetItem(w.provider, `${windowName(w)} · ${pct(w.used_percent)} used`, w.resets_at, localTime(w.resets_at)),
-    ),
-  );
-  if (!windows.length) list.append(el("li", { class: "empty", text: "No reset times reported." }));
-
   const free = document.getElementById("free-resets-list");
   const fr = data.free_resets ?? [];
   free.replaceChildren(
@@ -201,10 +89,4 @@ export function initResets(reload) {
       btn.disabled = false;
     }
   });
-
-  let pending = 0;
-  new ResizeObserver(() => {
-    cancelAnimationFrame(pending);
-    pending = requestAnimationFrame(() => last && renderTimeline(last));
-  }).observe(document.getElementById("resets-timeline"));
 }

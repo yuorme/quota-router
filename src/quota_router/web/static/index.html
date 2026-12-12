@@ -45,8 +45,8 @@
       <h2 id="history-title">Usage history</h2>
     </div>
     <div class="controls">
-      <div class="chips" id="history-providers" role="radiogroup" aria-label="Provider"></div>
-      <div class="segmented" id="history-ranges" role="radiogroup" aria-label="Range">
+      <div class="chips" id="history-providers" role="radiogroup" aria-label="Quotas"></div>
+      <div class="segmented" id="history-ranges" role="radiogroup" aria-label="Past range">
         <button type="button" role="radio" data-range="5h" aria-checked="false">5h</button>
         <button type="button" role="radio" data-range="24h" aria-checked="false">24h</button>
         <button type="button" role="radio" data-range="7d" aria-checked="true">7d</button>
@@ -66,13 +66,10 @@
 
 </div>
 <div class="col col-b">
-  <section class="card" id="resets" aria-labelledby="resets-title">
+  <section class="card" id="free-resets" aria-labelledby="free-resets-title">
     <div class="card-head">
-      <h2 id="resets-title">Resets, next 7 days</h2>
+      <h2 id="free-resets-title">Free resets</h2>
     </div>
-    <div class="timeline" id="resets-timeline"></div>
-    <ul class="reset-list" id="resets-list"></ul>
-    <h3 class="subhead">Free resets</h3>
     <ul class="reset-list" id="free-resets-list"></ul>
     <details class="form-details">
       <summary>Add a free reset</summary>
@@ -81,7 +78,7 @@
           <select name="provider" required>
             <option value="claude">Claude</option>
             <option value="codex">Codex</option>
-            <option value="gemini">Gemini</option>
+            <option value="gemini">AGY</option>
           </select>
         </label>
         <label>Expires (your local time)
@@ -102,7 +99,7 @@
           <select name="provider" required>
             <option value="claude">Claude</option>
             <option value="codex">Codex</option>
-            <option value="gemini">Gemini</option>
+            <option value="gemini">AGY</option>
           </select>
         </label>
         <button type="submit" class="btn">Use one</button>
