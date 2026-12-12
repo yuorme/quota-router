@@ -84,4 +84,6 @@ See README.md for the commands, sensors and JSON schema.
 - GitHub keeps auto-merge enabled when new commits are pushed. Before any push to a pull request with auto-merge on,
   disable it first (`gh pr merge N --disable-auto`). If the head changes anyway, the orchestrator disables it at once.
   Either way it stays off until a reviewer approves the new head.
+- Only the owner and agents the orchestrator dispatches push to pull request branches. The orchestrator never enables
+  auto-merge while an agent that may push to that pull request is still running, so no push can race the enable.
 - Only pull requests whose issue is labelled `needs-human` wait for the user to merge; open those as drafts.
