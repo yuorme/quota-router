@@ -120,8 +120,7 @@ def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: 
     selected = optional(mirror, "limitId", "result.rateLimits", string) or "codex"
     by_id = res.get("rateLimitsByLimitId")
     extra: dict[str, str | int | bool | None] = {}
-    mirror_parsed = _snapshot(mirror, "result.rateLimits", selected, now)
-    windows, credits, flags = mirror_parsed
+    windows, credits, flags = _snapshot(mirror, "result.rateLimits", selected, now)
     if by_id is not None:
         buckets = obj(by_id, "result.rateLimitsByLimitId")
         if selected not in buckets:
@@ -129,11 +128,11 @@ def parse_rate_limits_result(result: object, *, now: datetime, max_age_seconds: 
         windows = []
         # Paths use positions, never the vendor's bucket keys.
         for i, (limit_id, snap) in enumerate(sorted(buckets.items())):
-            ws, c, f = _snapshot(snap, f"result.rateLimitsByLimitId[{i}]", limit_id, now)
+            ws, _, f = _snapshot(snap, f"result.rateLimitsByLimitId[{i}]", limit_id, now)
             windows.extend(ws)
             if limit_id == selected:
-                # Compare only after both copies passed typed validation (0 is not false).
-                if (ws, c, f) != mirror_parsed or snap != mirror:  # typed AND raw: fields we don't read count too
+                # Sorted JSON ignores object key order and distinguishes false from 0 even in unread fields.
+                if json.dumps(snap, sort_keys=True) != json.dumps(mirror, sort_keys=True):
                     raise ParseError("result.rateLimits: does not match its rateLimitsByLimitId bucket")
             else:
                 for key in ("rate_limit_reached_type", "spend_control_reached"):
