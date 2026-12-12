@@ -3,11 +3,20 @@
 import { PageTokenError } from "./api.js";
 
 let clockOffsetMs = 0;
+let snapshotTime = null;
 
 // Countdowns use the server's clock (demo fixtures carry a fixed "now").
 export function syncClock(serverNowIso) {
   const t = Date.parse(serverNowIso);
-  if (Number.isFinite(t)) clockOffsetMs = t - Date.now();
+  // Status and History are independent reads and can complete in either order.
+  if (Number.isFinite(t) && (snapshotTime === null || t >= snapshotTime)) {
+    snapshotTime = t;
+    clockOffsetMs = t - Date.now();
+  }
+}
+
+export function snapshotMs() {
+  return snapshotTime ?? Date.now();
 }
 
 export function nowMs() {
@@ -90,8 +99,17 @@ export function windowLabel(w) {
 
 // In prose, translate window references while preserving model ids, user notes and configuration keys.
 export function reasonLabel(reason) {
-  return reason
-    .replace(/(windows\[\d+\] |configured window )(five_hour|weekly|seven_day)\b/g,
+  // A custom configured key can contain spaces, punctuation, or words that themselves look like a reason.
+  return reason.split(/(configured window .*? is not in the reading)/s).map(reasonPartLabel).join("");
+}
+
+function reasonPartLabel(part) {
+  if (part.startsWith("configured window ")) {
+    return part.replace(/^configured window (five_hour|weekly|seven_day)(?= (?:\(orchestrator floor\) )?is not in the reading$)/,
+      (_, name) => `configured window ${windowLabel(name)}`);
+  }
+  return part
+    .replace(/(windows\[\d+\] )(five_hour|weekly|seven_day)(?=\s|[,);]|$)/g,
       (_, prefix, name) => prefix + windowLabel(name))
     .replace(/(no fresh |missing its )([\w, ]+?)( window| bucket)\b/g,
       (_, prefix, names, suffix) => prefix + names.split(", ").map(windowLabel).join(", ") + suffix)

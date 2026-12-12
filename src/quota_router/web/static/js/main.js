@@ -65,6 +65,7 @@ async function loadHistory() {
   try {
     const history = await api.history(range);
     if (mine !== historySeq) return;
+    syncClock(history.now);
     state.history = { ...history, range };
     renderHistory(state.history, state.settings, state.status);
   } catch (e) {

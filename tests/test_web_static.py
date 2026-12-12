@@ -513,7 +513,8 @@ def test_chart_label_rows_and_stop_labels(tmp_path: Path) -> None:
 def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
     out = run_node(
         tmp_path,
-        """
+        f'import {{ stopAt }} from "{(JS / "now.js").as_uri()}";\n'
+        + """
         out.names = [
           fmt.providerName("gemini"), fmt.groupName("gemini", "Gemini Models"),
           fmt.groupName("gemini", "Claude and GPT models"), fmt.groupName("gemini", "3p"),
@@ -524,7 +525,12 @@ def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
         ];
         out.classes = [fmt.providerClass("gemini", "Gemini Models"),
           fmt.providerClass("gemini", "Claude and GPT models"), fmt.providerClass("gemini"),
-          fmt.providerClass("claude", "Claude and GPT models"), fmt.providerClass("x")];
+          fmt.providerClass("claude", "Claude and GPT models"), fmt.providerClass("x"),
+          fmt.providerClass("constructor"), fmt.providerClass("gemini", "constructor")];
+        out.unknownStop = stopAt(null, "gemini", "constructor");
+        globalThis.document = {documentElement: {}};
+        globalThis.getComputedStyle = () => ({getPropertyValue: (name) => name});
+        out.colorTokens = [fmt.providerColor("constructor"), fmt.providerColor("gemini", "constructor")];
         """,
     )
     assert out["names"] == [
@@ -542,7 +548,9 @@ def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
         "constructor",
         "constructor",
     ]
-    assert out["classes"] == ["p-gemini", "p-agy-claude", "p-gemini", "p-claude", "p-other"]
+    assert out["classes"] == ["p-gemini", "p-agy-claude", "p-gemini", "p-claude", "p-other", "p-other", "p-gemini"]
+    assert out["unknownStop"] == 100
+    assert out["colorTokens"] == ["--c-other", "--c-gemini"]
     css = (STATIC / "app.css").read_text(encoding="utf-8")
     assert css.count("--c-agy-claude:") == 2  # light and dark
     assert ".p-agy-claude { --pc: var(--c-agy-claude); }" in css
@@ -614,6 +622,7 @@ class FakeElement extends FakeNode {
     this.open = false;
     this.clientWidth = 320;
   }
+  focus() { document.activeElement = this; }
   get id() { return this.getAttribute("id") ?? ""; }
   setAttribute(k, v) {
     v = String(v);
@@ -1171,9 +1180,6 @@ def test_audit_list_shows_readable_lines_with_json_only_in_details(tmp_path: Pat
 
 # Capture the chart options and data delivered to uPlot by the page.
 CHART_PRELUDE = """
-const COLORS = { "--c-claude": "#eb6834", "--c-codex": "#1baf7a", "--c-gemini": "#2a78d6",
-  "--c-agy-claude": "#47418c", "--c-other": "#6250d6", "--ink": "#0b0b0b", "--ink-2": "#52514e",
-  "--surface": "#fcfcfb", "--grid": "#e1e0d9" };
 globalThis.getComputedStyle = () => ({ getPropertyValue: (k) => COLORS[k] ?? "" });
 globalThis.devicePixelRatio = 1;
 const plots = [];
@@ -1191,10 +1197,10 @@ const rangeButton = (range) => {
   return button;
 };
 function canvas(plot, width = 320) {
-  const paths = [];
+  const paths = [], labels = [];
   let path;
   const ctx = {
-    save() {}, restore() {}, rect() {}, clip() {}, fillRect() {}, fillText() {},
+    save() {}, restore() {}, rect() {}, clip() {}, fillRect() {}, fillText(text) { labels.push(text); },
     measureText: (t) => ({ width: t.length * 6 }),
     setLineDash(dash) { this.dash = dash; },
     beginPath() { path = []; },
@@ -1209,13 +1215,15 @@ function canvas(plot, width = 320) {
     for (const plugin of plot.opts.plugins) for (const hook of plugin.hooks[name] ?? []) hook(u);
   };
   hooks("draw");
-  return { paths, hooks, u };
+  return { paths, labels, hooks, u };
 }
 """
 
 
 def run_chart_page(tmp_path: Path, body: str) -> dict:
-    return run_page(tmp_path, CHART_PRELUDE + body)
+    light_css = (STATIC / "app.css").read_text().split("@media", 1)[0]
+    colors = dict(re.findall(r"(--[\w-]+): (#[0-9a-fA-F]{6});", light_css))
+    return run_page(tmp_path, f"const COLORS = {json.dumps(colors)};\n" + CHART_PRELUDE + body)
 
 
 def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp_path: Path) -> None:
@@ -1240,7 +1248,9 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
         out.caption = byId("history-caption").textContent;
 
         // Run the overlay's draw hook on a recording canvas: collect the vertical lines right of "now".
-        const {{ paths, u: {{ bbox }} }} = canvas(main, 1000);
+        const {{ paths, labels, u: {{ bbox }} }} = canvas(main, 1000);
+        out.stopLabels = labels.filter((label) => label.startsWith("stop ")).join(" ");
+        out.shortStroke = main.opts.series.find((s) => s.label === "AGY-Claude 5H").stroke;
         const lines = paths.filter((p) => p.path.length === 2 && p.path[0][0] === p.path[1][0])
           .map((p) => ({{ px: p.path[0][0], color: p.color, dashed: p.dash.length > 0 }}));
         const nowPx = x.fwd(now) * bbox.width;
@@ -1274,6 +1284,8 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
         "AGY-Claude 5H",
     ]
     assert out["ariaLabel"] == "All quotas: usage over the last 7d and resets over the next 7 days"
+    assert out["shortStroke"] == "#47418c"  # opaque 5H trace in the light-theme pool color
+    assert all(name in out["stopLabels"] for name in ("Claude 7D", "Codex 7D", "AGY 5H"))
     assert out["nowLine"] == [["#0b0b0b", False]]  # "now" is marked by a solid ink line
     # Each window's reported reset: seconds after now, its series' color, dashed.
     assert out["future"] == [
@@ -1495,3 +1507,163 @@ def test_settings_audit_and_ledger_use_dashboard_window_labels(tmp_path: Path) -
     assert "AGY 7D stop threshold" in out["audit"]
     assert all(s in out["ledger"] for s in ("Claude 5H", "Claude 7D", "Codex 7D"))
     assert (STATIC / "index.html").read_text().count('<option value="gemini">AGY</option>') == 3
+
+
+def test_fractional_reset_keeps_projection_only_for_matching_history_second(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const from = [NOW, 20], to = ["2026-12-10T22:00:00Z", 80];
+        let reset = "2026-12-10T22:00:00.500000Z";
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{provider: "claude", status: "ok",
+          windows: [{name: "five_hour", used_percent: 20, resets_at: reset}]}]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
+          points: [from], projection: {from, to, basis_hours: 1}}]});
+        await loadPage();
+        const shown = () => ({
+          line: canvas(usagePlot()).paths.some((p) => p.path[0][1] === 80 && p.path.at(-1)[1] === 20),
+          caption: byId("history-caption").textContent.includes("reaches 80% at its reset"),
+        });
+        out.sameSecond = shown();
+        reset = "2026-12-10T21:59:59.999999Z";
+        poll();
+        await flush();
+        out.differentSecond = shown();
+        """,
+    )
+    assert out["sameSecond"] == {"line": True, "caption": True}
+    assert out["differentSecond"] == {"line": False, "caption": False}
+
+
+def test_new_history_after_failed_status_poll_advances_chart_time(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const status = {now: NOW, providers: [{provider: "claude", status: "ok", windows: [
+          {name: "five_hour", used_percent: 10, resets_at: "2026-12-10T21:00:00Z"},
+          {name: "seven_day", used_percent: 25, resets_at: "2026-12-10T23:00:00Z"}]}]};
+        routes["GET /api/status"] = () => status;
+        let at = NOW;
+        routes["GET /api/history"] = () => ({now: at, series: [{provider: "claude",
+          window: "five_hour", points: [[at, 10]]}]});
+        await loadPage();
+        routes["GET /api/status"] = () => ({httpStatus: 503, error: "unavailable"});
+        at = "2026-12-10T22:00:00Z";
+        poll();
+        await flush();
+        const plot = usagePlot();
+        out.last = plot.data[0].at(-1);
+        out.position = plot.opts.scales.x.fwd(out.last);
+        out.caption = byId("history-caption").textContent;
+        """,
+    )
+    assert out["last"] == 1796940000  # 22:00Z, from the poll's new History response
+    assert out["position"] == 0.5  # exactly on "now" on the 7d axis
+    assert "Claude 5H resets" not in out["caption"]
+    assert "Claude 7D resets" in out["caption"] and "in 1h 00m" in out["caption"]
+
+
+def test_only_exact_configured_window_keys_are_abbreviated(tmp_path: Path) -> None:
+    keys = [
+        "weekly-extra",
+        "five_hour.extra",
+        "weekly special",
+        "no weekly window",
+        "seven_day",
+        "weekly (orchestrator floor)",
+    ]
+    out = run_node(
+        tmp_path,
+        f"""
+        out.reasons = {json.dumps(keys)}.map((name) =>
+          fmt.reasonLabel(`configured window ${{name}} is not in the reading`));
+        """,
+    )
+    expected = [*keys[:-2], "7D", "7D (orchestrator floor)"]
+    assert out["reasons"] == [f"configured window {name} is not in the reading" for name in expected]
+
+
+def test_older_range_and_status_replies_cannot_rewind_history(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const short = rangeButton("5h"), day = rangeButton("24h");
+        const history = (at) => ({now: at, series: [{provider: "codex", window: "weekly", points: [[at, 25]]}]});
+        routes["GET /api/history"] = () => history(NOW);
+        await loadPage();
+        const delayedRange = held(), delayedStatus = held();
+        routes["GET /api/status"] = () => delayedStatus.promise;
+        poll();
+        await flush();
+        routes["GET /api/history"] = () => delayedRange.promise;
+        await short.fire("click");
+        const fresh = "2026-12-10T22:00:00Z";
+        routes["GET /api/history"] = () => history(fresh);
+        await day.fire("click");
+        await flush();
+        delayedRange.release(history(NOW));
+        delayedStatus.release({now: NOW, providers: [], plans: []});
+        await flush();
+        const plot = usagePlot();
+        out.last = plot.data[0].at(-1);
+        out.limits = plot.opts.scales.x.range().map((t) => t - Date.parse(fresh) / 1000);
+        """,
+    )
+    assert out["last"] == 1796940000
+    assert out["limits"] == [-86400, 7 * 86400]
+
+
+def test_poll_preserves_keyboard_focus_on_quota_chip(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        routes["GET /api/history"] = () => ({now: NOW, series: [
+          {provider: "claude", window: "five_hour", points: [[NOW, 25]]}]});
+        await loadPage();
+        const chips = byId("history-providers");
+        chips.childNodes[1].focus(); // Keyboard focus and chart selection can differ.
+        poll();
+        await flush();
+        out.focus = chips.childNodes[1] === document.activeElement;
+        out.selection = chips.childNodes[0].getAttribute("aria-checked");
+        """,
+    )
+    assert out == {"focus": True, "selection": "true"}
+
+
+def test_settings_validation_and_colliding_7d_labels(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const key = (w) => "providers.codex.stop_at." + w;
+        let keys = ["weekly"];
+        routes["GET /api/settings"] = () => ({settings: keys.map((w) =>
+          ({key: key(w), value: 95, type: "percent", source: "override"}))});
+        routes["PATCH /api/settings"] = (init) => {
+          const {key, value} = JSON.parse(init.body);
+          out.patch = [key, value];
+          return {httpStatus: 400, error: `/tmp/overrides.json: ${key}: ${key} must be a finite number above 0`};
+        };
+        await loadPage();
+        keys = ["weekly", "seven_day", "five_hour.extra"];
+        const box = byId("settings-list");
+        const input = box.querySelector("input");
+        input.value = "0";
+        await input.fire("change");
+        await flush();
+        out.error = byId("toast").textContent;
+        out.labels = box.querySelectorAll("label").map((e) => e.textContent);
+        out.meta = box.querySelectorAll("code").map((e) => e.textContent);
+        out.resets = box.querySelectorAll("button").map((e) => e.getAttribute("aria-label"));
+        await box.querySelectorAll("button")[1].fire("click");
+        """,
+    )
+    assert out["error"] == "Codex 7D stop threshold must be a finite number above 0"
+    assert out["labels"] == [
+        "Stop new jobs at, 7D (weekly)",
+        "Stop new jobs at, 7D (seven_day)",
+        "Stop new jobs at, five_hour.extra",
+    ]
+    assert out["meta"][:2] == ["Codex 7D stop threshold (weekly)", "Codex 7D stop threshold (seven_day)"]
+    assert out["resets"][:2] == [f"Reset {name} to config" for name in out["meta"][:2]]
+    assert out["patch"] == ["providers.codex.stop_at.seven_day", None]

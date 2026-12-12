@@ -32,6 +32,7 @@ import {
   pct,
   providerColor,
   providerName,
+  snapshotMs,
   sourceName,
   swatch,
   windowLabel,
@@ -412,6 +413,8 @@ function renderSelectors(all) {
   const box = document.getElementById("history-providers");
   const keys = selectorKeys(all);
   if (!keys.includes(current.key)) current.key = ALL;
+  const focused = document.activeElement;
+  const focusedKey = focused?.parentNode === box ? focused.getAttribute("data-key") : null;
   box.replaceChildren(
     ...keys.map((k) => {
       const rep = all.find((s) => seriesKey(s) === k);
@@ -432,6 +435,10 @@ function renderSelectors(all) {
       );
     }),
   );
+  if (focusedKey !== null) {
+    const key = keys.includes(focusedKey) ? focusedKey : current.key;
+    box.childNodes[keys.indexOf(key)].focus({ preventScroll: true });
+  }
 }
 
 function caption(list, upcoming, range, settings) {
@@ -474,7 +481,7 @@ function draw() {
   }
   const all = data.series ?? [];
   const status = current.status;
-  const domain = timeDomain(current.range, (parseTime(status?.now ?? data.now) ?? nowMs()) / 1000);
+  const domain = timeDomain(current.range, snapshotMs() / 1000);
   const reported = upcomingResets(status?.providers, domain.now);
   const resets = reported.filter((r) => r.t <= domain.max);
   renderSelectors([...all, ...resets]);
@@ -486,8 +493,9 @@ function draw() {
     // A new status may arrive before the matching history response.
     if (!s.projection) return s;
     const end = parseTime(s.projection.to[0]) / 1000;
+    // History drops fractional seconds, while the status deadline retains vendor precision.
     const matches = reported.some((r) => r.provider === s.provider && r.group === (s.group ?? null) &&
-      r.window === s.window && r.t === end);
+      r.window === s.window && Math.floor(r.t) === end);
     return matches ? s : { ...s, projection: null };
   });
   if (!list.length && !upcoming.length) {
