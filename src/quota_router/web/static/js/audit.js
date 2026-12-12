@@ -1,6 +1,6 @@
 // Pure audit formatting (no DOM): one readable line per audit row; the raw JSON stays for an expander.
 
-import { localDateTime, providerName } from "./fmt.js";
+import { localDateTime, providerName, settingLabel } from "./fmt.js";
 
 const SKIP_DIFF = new Set(["updated_at", "created_at", "quota_delta", "deleted"]);
 const MAX_DIFF = 3;
@@ -63,9 +63,9 @@ export function auditWhat(entry, fmtTime = localDateTime) {
   const target = entry.target ?? "";
   switch (entry.action) {
     case "settings.set":
-      return `settings · ${target}: ${scalar(before)} → ${scalar(after)}`;
+      return `settings · ${settingLabel(target)}: ${scalar(before)} → ${scalar(after)}`;
     case "settings.clear":
-      return `settings · ${target}: ${scalar(before)} → ${scalar(after)} (override removed)`;
+      return `settings · ${settingLabel(target)}: ${scalar(before)} → ${scalar(after)} (override removed)`;
     case "free_resets.add":
       return `free reset added · ${freeReset(after, fmtTime) || target}`;
     case "free_resets.use":

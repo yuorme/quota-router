@@ -1,8 +1,8 @@
 // "Settings" card: editable overrides with their source, a reset-to-config action, and recent audit entries.
 
-import { api } from "./api.js";
+import { api, ApiError } from "./api.js";
 import { auditJson, auditWhat } from "./audit.js";
-import { el, localDateTime, providerName, reportError, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
+import { el, isLongWindow, localDateTime, providerName, reportError, settingLabel, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
 
 const ORDER = ["claude", "codex", "gemini", "general"];
 
@@ -21,7 +21,7 @@ function labelOf(key) {
   if (name === "allow_credits") return "Allow spending credits";
   if (name === "max_concurrent") return "Max concurrent jobs";
   if (name === "orchestrator_floor.reserve") return "Orchestrator reserve";
-  if (tail[0] === "stop_at" && tail[1]) return `Stop new jobs at, ${windowLabel(tail[1])}`;
+  if (tail[0] === "stop_at" && tail[1]) return `Stop new jobs at, ${windowLabel(tail.slice(1).join("."))}`;
   return name || key;
 }
 
@@ -39,13 +39,19 @@ function parseNumber(raw, type) {
   return { value: n };
 }
 
-function settingRow(s, commit) {
+function settingRow(s, commit, bothWeekKeys) {
+  // Only expose the config spelling when this provider has two distinct 7D controls.
+  const windowKey = s.key.split(".").slice(3).join(".");
+  const suffix = bothWeekKeys && isLongWindow(windowKey) ? ` (${windowKey})` : "";
+  const label = labelOf(s.key) + suffix;
+  const displayKey = settingLabel(s.key) + suffix;
+  const save = (value, control) => commit(s.key, value, control, displayKey);
   const id = `set-${s.key.replace(/[^a-z0-9]+/gi, "-")}`;
   const control = el("div", { class: "setting-control" });
   if (s.type === "bool") {
     const input = el("input", {
       attrs: { type: "checkbox", id, checked: s.value === true },
-      on: { change: (ev) => commit(s.key, ev.target.checked, ev.target) },
+      on: { change: (ev) => save(ev.target.checked, ev.target) },
     });
     control.append(el("label", { class: "check", attrs: { for: id } }, input));
   } else {
@@ -62,11 +68,11 @@ function settingRow(s, commit) {
         change: (ev) => {
           const parsed = parseNumber(ev.target.value.trim(), s.type);
           if (parsed.error) {
-            toast(`${labelOf(s.key)}: ${parsed.error}`, true);
+            toast(`${label}: ${parsed.error}`, true);
             ev.target.value = s.value ?? "";
             return;
           }
-          commit(s.key, parsed.value, ev.target);
+          save(parsed.value, ev.target);
         },
       },
     });
@@ -74,21 +80,21 @@ function settingRow(s, commit) {
     // An empty unit keeps whole-number inputs aligned with the percent ones.
     control.append(el("span", { class: "setting-unit", text: s.type === "percent" ? "%" : "", attrs: { "aria-hidden": "true" } }));
   }
-  const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: s.key }));
+  const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: displayKey }));
   if (s.source === "override") {
     meta.append(
       el("button", {
         class: "btn-link",
         text: "Reset to config",
-        attrs: { type: "button", "aria-label": `Reset ${s.key} to config` },
-        on: { click: (ev) => commit(s.key, null, ev.target) },
+        attrs: { type: "button", "aria-label": `Reset ${displayKey} to config` },
+        on: { click: (ev) => save(null, ev.target) },
       }),
     );
   }
   return el(
     "div",
     { class: "setting" },
-    el("label", { class: "setting-label", text: labelOf(s.key), attrs: { for: id } }),
+    el("label", { class: "setting-label", text: label, attrs: { for: id } }),
     control,
     meta,
   );
@@ -115,7 +121,10 @@ export function renderSettings(data, commit) {
     const head = el("h3", { class: "settings-group" });
     if (g !== "general") head.append(swatch(g));
     head.append(g === "general" ? "General" : providerName(g));
-    box.append(head, ...groups.get(g).map((s) => settingRow(s, commit)));
+    const rows = groups.get(g);
+    const keys = new Set(rows.map((s) => s.key));
+    const bothWeekKeys = keys.has(`providers.${g}.stop_at.weekly`) && keys.has(`providers.${g}.stop_at.seven_day`);
+    box.append(head, ...rows.map((s) => settingRow(s, commit, bothWeekKeys)));
   }
   if (!names.length) box.append(el("p", { class: "empty", text: "No editable settings." }));
 }
@@ -139,15 +148,24 @@ export function renderAudit(data) {
 
 // `after(saved)` reloads what the change touches; `saved` is false when the PATCH failed (nothing changed).
 export function makeCommit(after) {
-  return async (key, value, control) => {
+  return async (key, value, control, displayKey) => {
     if (control) control.disabled = true;
     let saved = false;
     try {
       const response = await api.patchSetting(key, value);
       saved = true;
-      toastSaved(value === null ? `${key} reset to config.` : `${key} saved.`, response);
+      toastSaved(value === null ? `${displayKey} reset to config.` : `${displayKey} saved.`, response);
     } catch (e) {
-      reportError(e);
+      if (e instanceof ApiError && e.status === 400) {
+        // Override validation may prefix the policy error with the file path and the same key.
+        const detail = e.message.split(`: ${key}: `).at(-1);
+        const message = detail.startsWith(key + " ") || detail.startsWith(key + ": ")
+          ? displayKey + detail.slice(key.length)
+          : `${displayKey}: ${detail}`;
+        toast(message, true);
+      } else {
+        reportError(e);
+      }
     }
     try {
       await after(saved);

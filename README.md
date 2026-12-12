@@ -600,9 +600,12 @@ replaced atomically through a private temporary file. A duplicate key in the inv
 ## Web dashboard
 
 A local page with five cards: **Now** (every window's usage, reset countdown, credits and each role's current
-plan), **Usage history** (a chart per provider with observed resets and a projection), **Resets** (upcoming window
-resets and free-reset expiries), **Settings** (the editable overrides and their audit trail) and **Cost ledger**
-(per-PR cost, rounds and blockers). It is plain HTML, CSS and JavaScript with [uPlot](https://github.com/leeoniya/uPlot)
+plan), **Usage history** (every quota on one chart by default, narrowable to one pool, with observed resets, a
+projection, a "now" line and the next 7 days' window resets as dashed lines in each series' color), **Free resets**
+(the inventory and its add and use forms), **Settings** (the editable overrides and their audit trail) and **Cost
+ledger** (per-PR cost, rounds and blockers). The page shows Antigravity (`gemini`) as AGY and its pools as
+AGY-Gemini (`Gemini Models`) and AGY-Claude (`Claude and GPT models`); ids, the JSON API, the CLI and stored data
+keep the vendor's names. It is plain HTML, CSS and JavaScript with [uPlot](https://github.com/leeoniya/uPlot)
 vendored in the package: no CDN, no build step.
 
 ### Setup

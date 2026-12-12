@@ -9,8 +9,8 @@ import {
   localDateTime,
   parseTime,
   pct,
-  providerName,
   reportError,
+  sourceName,
   swatch,
   toLocalInput,
   toast,
@@ -40,8 +40,7 @@ function deltaText(qd) {
   if (!Array.isArray(qd) || !qd.length) return null;
   return qd
     .map((d) => {
-      const pool = d.group && d.group !== d.provider ? ` · ${d.group}` : "";
-      return `${providerName(d.provider)}${pool} ${windowLabel(d.window)} ${pct(d.before)} → ${pct(d.after)}`;
+      return `${sourceName(d.provider, d.group)} ${windowLabel(d.window)} ${pct(d.before)} → ${pct(d.after)}`;
     })
     .join("; ");
 }

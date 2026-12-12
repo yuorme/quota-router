@@ -3,11 +3,20 @@
 import { PageTokenError } from "./api.js";
 
 let clockOffsetMs = 0;
+let snapshotTime = null;
 
 // Countdowns use the server's clock (demo fixtures carry a fixed "now").
 export function syncClock(serverNowIso) {
   const t = Date.parse(serverNowIso);
-  if (Number.isFinite(t)) clockOffsetMs = t - Date.now();
+  // Status and History are independent reads and can complete in either order.
+  if (Number.isFinite(t) && (snapshotTime === null || t >= snapshotTime)) {
+    snapshotTime = t;
+    clockOffsetMs = t - Date.now();
+  }
+}
+
+export function snapshotMs() {
+  return snapshotTime ?? Date.now();
 }
 
 export function nowMs() {
@@ -23,24 +32,58 @@ export function parseTime(iso) {
 const PROVIDERS = {
   claude: { name: "Claude", code: "CL" },
   codex: { name: "Codex", code: "CX" },
-  gemini: { name: "Gemini", code: "GM" },
+  gemini: { name: "AGY", code: "AG" },
 };
 
+// Antigravity's (`gemini`) model pools by their dashboard names. Display only: provider ids, group keys, the JSON
+// API, the CLI and stored data keep the vendor's names.
+const GROUPS = {
+  gemini: {
+    "Gemini Models": { name: "AGY-Gemini", color: "gemini" },
+    "Claude and GPT models": { name: "AGY-Claude", color: "agy-claude" },
+  },
+};
+
+function knownGroup(provider, group) {
+  const pools = Object.hasOwn(GROUPS, provider) ? GROUPS[provider] : null;
+  return pools && Object.hasOwn(pools, group) ? pools[group] : null;
+}
+
 export function providerName(p) {
-  return PROVIDERS[p]?.name ?? p;
+  return Object.hasOwn(PROVIDERS, p) ? PROVIDERS[p].name : p;
 }
 
 export function providerCode(p) {
-  return PROVIDERS[p]?.code ?? String(p).slice(0, 2).toUpperCase();
+  return Object.hasOwn(PROVIDERS, p) ? PROVIDERS[p].code : String(p).slice(0, 2).toUpperCase();
 }
 
-export function providerClass(p) {
-  return PROVIDERS[p] ? `p-${p}` : "p-other";
+// A pool's display name: "AGY-Gemini" for Antigravity's "Gemini Models", else the vendor's group name.
+export function groupName(provider, group) {
+  return knownGroup(provider, group)?.name ?? group;
 }
 
-export function providerColor(p) {
+// The name of one provider's pool on its own: "AGY-Claude", "Claude", or "Provider · group" for unknown pools.
+export function sourceName(provider, group) {
+  const known = knownGroup(provider, group);
+  if (known) return known.name;
+  if (group && group !== provider) return `${providerName(provider)} · ${group}`;
+  return providerName(provider);
+}
+
+// The color token a provider (and pool) draws in: Antigravity's two pools get two steps of its blue.
+function colorKey(p, group) {
+  const known = knownGroup(p, group);
+  if (known) return known.color;
+  return Object.hasOwn(PROVIDERS, p) ? p : "other";
+}
+
+export function providerClass(p, group = null) {
+  return `p-${colorKey(p, group)}`;
+}
+
+export function providerColor(p, group = null) {
   const css = getComputedStyle(document.documentElement);
-  const v = css.getPropertyValue(PROVIDERS[p] ? `--c-${p}` : "--c-other").trim();
+  const v = css.getPropertyValue(`--c-${colorKey(p, group)}`).trim();
   return v || "#6250d6";
 }
 
@@ -48,15 +91,24 @@ export function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
-const WINDOW_LABELS = { five_hour: "5-hour", seven_day: "7-day", weekly: "Weekly" };
-const WINDOW_SHORT = { five_hour: "5h", seven_day: "7d", weekly: "wk" };
+const WINDOW_LABELS = { five_hour: "5H", seven_day: "7D", weekly: "7D" };
 
 export function windowLabel(w) {
-  return WINDOW_LABELS[w] ?? w;
+  return Object.hasOwn(WINDOW_LABELS, w) ? WINDOW_LABELS[w] : w;
 }
 
-export function windowShort(w) {
-  return WINDOW_SHORT[w] ?? w;
+export function providerReasonLabel(reason) {
+  return reason
+    .replace(/(windows\[\d+\] )(five_hour|weekly|seven_day)(?=\s|[,);]|$)/g,
+      (_, prefix, name) => prefix + windowLabel(name))
+    .replace(/(no fresh |missing its )([\w, ]+?)( window| bucket)\b/g,
+      (_, prefix, names, suffix) => prefix + names.split(", ").map(windowLabel).join(", ") + suffix)
+    .replace(/\b(five_hour|seven_day)(?= was at 100%)/g, windowLabel);
+}
+
+export function settingLabel(key) {
+  const match = /^providers\.(\w+)\.stop_at\.(.+)$/.exec(key);
+  return match ? `${providerName(match[1])} ${windowLabel(match[2])} stop threshold` : key;
 }
 
 export function isLongWindow(w) {
@@ -189,8 +241,8 @@ export function badge(text, tone) {
   return el("span", { class: `badge${tone ? ` badge-${tone}` : ""}`, text });
 }
 
-export function swatch(provider) {
-  return el("span", { class: `swatch ${providerClass(provider)}`, attrs: { "aria-hidden": "true" } });
+export function swatch(provider, group = null) {
+  return el("span", { class: `swatch ${providerClass(provider, group)}`, attrs: { "aria-hidden": "true" } });
 }
 
 const STATUS_TONE = { ok: "good", stale: "warn", unknown: "critical" };

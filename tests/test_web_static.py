@@ -185,6 +185,31 @@ def test_index_references_exist(page: PageParser) -> None:
         assert (STATIC / ref).is_file(), ref
 
 
+def test_resets_live_on_the_history_chart_and_the_card_keeps_only_free_resets() -> None:
+    # #34: the separate 7-day timeline and scheduled-resets list are gone; the free-reset inventory and forms stay.
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert 'id="resets-timeline"' not in html and 'id="resets-list"' not in html
+    assert "Resets, next 7 days" not in html
+    assert '<h2 id="free-resets-title">Free resets</h2>' in html
+    for needed in ('id="free-resets-list"', 'id="free-add-form"', 'id="free-use-form"'):
+        assert needed in html
+    # Display only: the forms still send the provider id.
+    assert '<option value="gemini">AGY</option>' in html
+    js = "\n".join(f.read_text(encoding="utf-8") for f in (STATIC / "js").glob("*.js"))
+    assert '"resets-timeline"' not in js and '"resets-list"' not in js
+
+
+def test_demo_resets_fall_inside_the_charts_next_7_days() -> None:
+    # The demo shows reset lines: every window's current reset is after "now" and within the 7-day future.
+    from datetime import datetime, timedelta
+
+    data = load("history-7d.json")
+    now = datetime.fromisoformat(data["now"])
+    for s in data["series"]:
+        reset = datetime.fromisoformat(s["current_reset"])
+        assert now < reset <= now + timedelta(days=7), s["window"]
+
+
 def test_js_modules_resolve_and_avoid_inline_style_attributes() -> None:
     for js in (STATIC / "js").glob("*.js"):
         text = js.read_text(encoding="utf-8")
@@ -211,7 +236,8 @@ JS = STATIC / "js"
 def run_node(tmp_path: Path, body: str) -> dict:
     """Run an ES module that imports the page's modules and prints one JSON result."""
     imports = "\n".join(
-        f'import * as {name} from "{(JS / f"{name}.js").as_uri()}";' for name in ("fmt", "forms", "audit", "api")
+        f'import * as {name} from "{(JS / f"{name}.js").as_uri()}";'
+        for name in ("fmt", "forms", "audit", "api", "chart")
     )
     return _run_script(tmp_path, f"{imports}\nconst out = {{}};\n{body}\nconsole.log(JSON.stringify(out));\n")
 
@@ -332,7 +358,7 @@ def test_audit_entries_render_as_readable_lines(tmp_path: Path) -> None:
         "T · web · ledger edit #2 (review r1, gpt-6.2-sol): note a → b",
         "T · web · ledger delete #2 (review r1, gpt-6.2-sol)",
         "T · web · free reset added · Claude, expires T, “promo”",
-        "T · web · free reset used · Gemini",
+        "T · web · free reset used · AGY",  # display name for the gemini provider (#34)
     ]
     # No raw JSON objects in any line built from the demo audit fixture; the JSON stays in the expander.
     assert out["fixture"] and not any("{" in line or '"' in line for line in out["fixture"])
@@ -374,6 +400,160 @@ def test_every_mutation_sends_json_content_type_and_object_body(tmp_path: Path) 
     get = next(c for c in out["calls"] if c["method"] == "GET")
     assert get["body"] is None and "X-QR-Token" not in get["headers"]
     assert out["empty"] == "{}" and out["rejects"] == [True, True, True]
+
+
+def test_chart_domain_reaches_7_days_past_now_for_every_range(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const now = Date.parse("2026-12-10T20:00:00Z") / 1000;
+        out.domains = {};
+        for (const range of ["5h", "24h", "7d", "30d", "bogus"]) {
+          const d = chart.timeDomain(range, now);
+          const samples = [d.min, (d.min + d.now) / 2, d.now, d.now + 3600, (d.now + d.max) / 2, d.max];
+          const units = samples.map((t) => chart.toUnit(d, t));
+          out.domains[range] = {
+            past: d.now - d.min, future: d.max - d.now, nowShare: d.nowShare,
+            units,
+            back: units.map((u, i) => Math.round(chart.fromUnit(d, u)) - Math.round(samples[i])),
+            ticks: chart.timeTicks(d, 300),
+          };
+        }
+        out.now = now;
+        """,
+    )
+    week = 7 * 86400
+    expected_past = {"5h": 5 * 3600, "24h": 86400, "7d": week, "30d": 30 * 86400, "bogus": week}
+    for rng, d in out["domains"].items():
+        assert d["future"] >= week, rng  # at least 7 days into the future
+        assert d["past"] == expected_past[rng], rng
+        assert d["units"][0] == 0 and d["units"][-1] == 1, rng
+        assert d["units"] == sorted(d["units"]) and d["units"][2] == d["nowShare"], rng
+        assert d["back"] == [0] * 6, rng  # fromUnit inverts toUnit
+        assert out["now"] in d["ticks"], rng  # "now" is always a tick
+        assert all(out["now"] - d["past"] <= t <= out["now"] + d["future"] for t in d["ticks"]), rng
+        assert d["ticks"] == sorted(set(d["ticks"])), rng
+    assert out["domains"]["7d"]["nowShare"] == 0.5  # proportional when the past is at least as long as the future
+    assert abs(out["domains"]["30d"]["nowShare"] - 30 / 37) < 1e-9
+    assert out["domains"]["5h"]["nowShare"] == out["domains"]["24h"]["nowShare"] == 0.6  # short pasts get room
+
+
+def test_chart_shows_all_quotas_by_default_with_each_upcoming_reset(tmp_path: Path) -> None:
+    history = (DEMO / "history-7d.json").read_text(encoding="utf-8")
+    out = run_node(
+        tmp_path,
+        f"""
+        const data = {history};
+        const now = Date.parse(data.now) / 1000;
+        const d = chart.timeDomain("7d", now);
+        const all = chart.selectSeries(data.series, chart.ALL);
+        out.keys = chart.selectorKeys(data.series);
+        out.all = all.map((s) => [s.provider, s.group, s.window]);
+        out.one = chart.selectSeries(data.series, "gemini|Claude and GPT models").map((s) => s.window);
+        out.none = chart.selectSeries(data.series, "nobody|").length;
+        const providers = {json.dumps(load("status.json")["providers"])};
+        const upcoming = chart.upcomingResets(providers, d.now);
+        out.resets = upcoming.map((r) => [r.provider, r.group, r.window, r.iso, r.t]);
+        const extra = ["2026-12-10T19:00:00Z", "2026-12-17T20:00:00Z",
+          "2026-12-17T20:00:00Z", null].map((resets_at) => ({{ name: "weekly", resets_at }}));
+        out.filtered = chart.upcomingResets([{{ provider: "codex", status: "ok", windows: extra }}], d.now)
+          .map((r) => r.iso);
+        out.order = chart.labelOrder(upcoming).map((i) => upcoming[i].window);
+        """,
+    )
+    pools = ["all", "claude|", "codex|codex", "gemini|Gemini Models", "gemini|Claude and GPT models"]
+    assert out["keys"] == pools
+    assert len(out["all"]) == 7  # every provider window at once
+    assert out["all"][:3] == [
+        ["claude", None, "seven_day"],
+        ["claude", None, "five_hour"],
+        ["codex", "codex", "weekly"],
+    ]
+    assert out["one"] == ["weekly", "five_hour"] and out["none"] == 0
+    resets = out["resets"]
+    assert len(resets) == 7 and [r[4] for r in resets] == sorted(r[4] for r in resets)
+    assert resets[0][:4] == ["gemini", "Claude and GPT models", "five_hour", "2026-12-10T21:10:00Z"]
+    assert resets[-1][:4] == ["gemini", "Gemini Models", "weekly", "2026-12-14T06:40:50Z"]
+    assert out["filtered"] == ["2026-12-17T20:00:00Z"]  # only the in-range one, once
+    assert out["order"][:4] == ["weekly", "weekly", "seven_day", "weekly"]  # long windows claim label room first
+
+
+def test_chart_label_rows_and_stop_labels(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        """
+        const box = (l, r) => ({ left: l, right: r });
+        out.rows = chart.labelRows([[box(0, 50)], [box(40, 90), box(-20, 30)], [box(60, 120)], [box(10, 30)],
+          [box(0, 100)], []], 2).map((x) => [x.row, x.box]);
+        out.stops = chart.stopLabels([
+          {stop: 95, name: "AGY 5H"}, {stop: 99, name: "Claude 7D"}, {stop: 99, name: "Codex 7D"},
+          {stop: 101, name: "Codex 5H"}, {stop: 50, name: "AGY 7D"}, {stop: 95, name: "AGY 5H"},
+        ], 2.4);
+        """,
+    )
+    assert out["rows"] == [
+        [0, {"left": 0, "right": 50}],
+        [1, {"left": 40, "right": 90}],  # both its boxes (right, then left of its line) overlap row 0
+        [0, {"left": 60, "right": 120}],
+        [1, {"left": 10, "right": 30}],  # row 0 is taken there; it clears row 1's label by the gap
+        [-1, None],  # no room: not drawn (the tooltip and caption still name it)
+        [-1, None],  # no candidate fits inside the plot
+    ]
+    assert out["stops"]["lines"] == [99, 95, 50]  # 101 (off) draws nothing
+    assert out["stops"]["labels"] == [
+        {
+            "stop": 95,
+            "text": "stop Claude 7D, Codex 7D 99% · AGY 5H 95%",
+            "compact": "stop 99% · 95%",
+        },  # 4 points apart at 2.4 px each: one label
+        {"stop": 50, "text": "stop AGY 7D 50%", "compact": "stop 50%"},
+    ]
+
+
+def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
+    out = run_node(
+        tmp_path,
+        f'import {{ stopAt }} from "{(JS / "now.js").as_uri()}";\n'
+        + """
+        out.names = [
+          fmt.providerName("gemini"), fmt.groupName("gemini", "Gemini Models"),
+          fmt.groupName("gemini", "Claude and GPT models"), fmt.groupName("gemini", "3p"),
+          fmt.sourceName("gemini", "Gemini Models"), fmt.sourceName("gemini", "Claude and GPT models"),
+          fmt.sourceName("gemini", "3p"), fmt.sourceName("claude", null), fmt.sourceName("codex", "codex"),
+          fmt.groupName("claude", "Gemini Models"), fmt.sourceName("gemini", "constructor"),
+          fmt.providerName("constructor"), fmt.windowLabel("constructor"),
+        ];
+        out.classes = [fmt.providerClass("gemini", "Gemini Models"),
+          fmt.providerClass("gemini", "Claude and GPT models"), fmt.providerClass("gemini"),
+          fmt.providerClass("claude", "Claude and GPT models"), fmt.providerClass("x"),
+          fmt.providerClass("constructor"), fmt.providerClass("gemini", "constructor")];
+        out.unknownStop = stopAt(null, "gemini", "constructor");
+        globalThis.document = {documentElement: {}};
+        globalThis.getComputedStyle = () => ({getPropertyValue: (name) => name});
+        out.colorTokens = [fmt.providerColor("constructor"), fmt.providerColor("gemini", "constructor")];
+        """,
+    )
+    assert out["names"] == [
+        "AGY",
+        "AGY-Gemini",
+        "AGY-Claude",
+        "3p",
+        "AGY-Gemini",
+        "AGY-Claude",
+        "AGY · 3p",
+        "Claude",
+        "Codex",
+        "Gemini Models",  # only Antigravity's pools are renamed
+        "AGY · constructor",
+        "constructor",
+        "constructor",
+    ]
+    assert out["classes"] == ["p-gemini", "p-agy-claude", "p-gemini", "p-claude", "p-other", "p-other", "p-gemini"]
+    assert out["unknownStop"] == 100
+    assert out["colorTokens"] == ["--c-other", "--c-gemini"]
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    assert css.count("--c-agy-claude:") == 2  # light and dark
+    assert ".p-agy-claude { --pc: var(--c-agy-claude); }" in css
 
 
 # --- the whole page (main.js and its sections) on a small fake DOM, with fetch answered per route ------------
@@ -442,6 +622,7 @@ class FakeElement extends FakeNode {
     this.open = false;
     this.clientWidth = 320;
   }
+  focus() { document.activeElement = this; }
   get id() { return this.getAttribute("id") ?? ""; }
   setAttribute(k, v) {
     v = String(v);
@@ -995,3 +1176,484 @@ def test_audit_list_shows_readable_lines_with_json_only_in_details(tmp_path: Pat
     assert lines[1].endswith(" · cli · ledger add #2 (review r1, gpt-6.2-sol)"), lines[1]
     assert not any("{" in line or '"' in line for line in lines)  # no raw JSON in the visible line
     assert '"value": true' in out["details"][0] and '"model": "gpt-6.2-sol"' in out["details"][1]
+
+
+# Capture the chart options and data delivered to uPlot by the page.
+CHART_PRELUDE = """
+globalThis.getComputedStyle = () => ({ getPropertyValue: (k) => COLORS[k] ?? "" });
+globalThis.devicePixelRatio = 1;
+const plots = [];
+globalThis.uPlot = class {
+  constructor(opts, data, node) { this.opts = opts; this.data = data; this.node = node; plots.push(this); }
+  destroy() {}
+  setSize() {}
+};
+const usagePlot = () => plots.findLast((p) => p.node === byId("history-chart"));
+const rangeButton = (range) => {
+  const button = new FakeElement("button");
+  button.setAttribute("data-range", range);
+  button.dataset.range = range;
+  byId("history-ranges").append(button);
+  return button;
+};
+function canvas(plot, width = 320) {
+  const paths = [], labels = [];
+  let path;
+  const ctx = {
+    save() {}, restore() {}, rect() {}, clip() {}, fillRect() {}, fillText(text) { labels.push(text); },
+    measureText: (t) => ({ width: t.length * 6 }),
+    setLineDash(dash) { this.dash = dash; },
+    beginPath() { path = []; },
+    moveTo(x, y) { path.push([x, y]); },
+    lineTo(x, y) { path.push([x, y]); },
+    stroke() { paths.push({ path, color: this.strokeStyle, dash: this.dash, offset: this.lineDashOffset ?? 0 }); },
+  };
+  const bbox = { left: 0, top: 0, width, height: 100 };
+  const valToPos = (v, axis) => axis === "x" ? plot.opts.scales.x.fwd(v) * width : 100 - v;
+  const u = { ctx, bbox, valToPos, over: new FakeElement("div"), cursor: {} };
+  const hooks = (name) => {
+    for (const plugin of plot.opts.plugins) for (const hook of plugin.hooks[name] ?? []) hook(u);
+  };
+  hooks("draw");
+  return { paths, labels, hooks, u };
+}
+"""
+
+
+def run_chart_page(tmp_path: Path, body: str) -> dict:
+    light_css = (STATIC / "app.css").read_text().split("@media", 1)[0]
+    colors = dict(re.findall(r"(--[\w-]+): (#[0-9a-fA-F]{6});", light_css))
+    return run_page(tmp_path, f"const COLORS = {json.dumps(colors)};\n" + CHART_PRELUDE + body)
+
+
+def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp_path: Path) -> None:
+    # #34 on the real page: "All quotas" is the default selection, the x axis runs 7 days past now, and each
+    # upcoming reset is a vertical line in its series' color (Antigravity's pools in their own steps).
+    history = (DEMO / "history-7d.json").read_text(encoding="utf-8")
+    out = run_chart_page(
+        tmp_path,
+        f"""
+        routes["GET /api/status"] = () => ({json.dumps(load("status.json"))});
+        const data = {history};
+        routes["GET /api/history"] = () => data;
+        await loadPage();
+        const chips = byId("history-providers").childNodes;
+        out.chips = chips.map((c) => [c.textContent, c.getAttribute("aria-checked")]);
+        const main = plots.find((p) => p.opts.series[1].label !== "Balance");
+        const now = Date.parse(data.now) / 1000;
+        const x = main.opts.scales.x;
+        out.range = x.range().map((t) => t - now);
+        out.labels = main.opts.series.slice(1).map((s) => s.label);
+        out.ariaLabel = byId("history-chart").getAttribute("aria-label");
+        out.caption = byId("history-caption").textContent;
+
+        // Run the overlay's draw hook on a recording canvas: collect the vertical lines right of "now".
+        const {{ paths, labels, u: {{ bbox }} }} = canvas(main, 1000);
+        out.stopLabels = labels.filter((label) => label.startsWith("stop ")).join(" ");
+        out.shortStroke = main.opts.series.find((s) => s.label === "AGY-Claude 5H").stroke;
+        const lines = paths.filter((p) => p.path.length === 2 && p.path[0][0] === p.path[1][0])
+          .map((p) => ({{ px: p.path[0][0], color: p.color, dashed: p.dash.length > 0 }}));
+        const nowPx = x.fwd(now) * bbox.width;
+        out.nowLine = lines.filter((l) => Math.abs(l.px - nowPx) < 1e-6).map((l) => [l.color, l.dashed]);
+        out.future = lines.filter((l) => l.px > nowPx + 1e-6)
+          .map((l) => [Math.round(x.bwd(l.px / bbox.width)) - now, l.color, l.dashed]);
+
+        // Narrowing to one pool still works.
+        await chips.find((c) => c.textContent === "AGY-Claude").fire("click");
+        const narrowed = plots.findLast((p) => p.opts.series[1].label !== "Balance");
+        out.narrowed = narrowed.opts.series.slice(1).map((s) => s.label);
+        out.narrowedChecked = byId("history-providers").childNodes
+          .filter((c) => c.getAttribute("aria-checked") === "true").map((c) => c.textContent);
+        """,
+    )
+    assert out["chips"] == [
+        ["All quotas", "true"],
+        ["Claude", "false"],
+        ["Codex", "false"],
+        ["AGY-Gemini", "false"],
+        ["AGY-Claude", "false"],
+    ]
+    assert out["range"] == [-7 * 86400, 7 * 86400]
+    assert out["labels"] == [
+        "Claude 7D",
+        "Claude 5H",
+        "Codex 7D",
+        "AGY-Gemini 7D",
+        "AGY-Gemini 5H",
+        "AGY-Claude 7D",
+        "AGY-Claude 5H",
+    ]
+    assert out["ariaLabel"] == "All quotas: usage over the last 7d and resets over the next 7 days"
+    assert out["shortStroke"] == "#47418c"  # opaque 5H trace in the light-theme pool color
+    assert all(name in out["stopLabels"] for name in ("Claude 7D", "Codex 7D", "AGY 5H"))
+    assert out["nowLine"] == [["#0b0b0b", False]]  # "now" is marked by a solid ink line
+    # Each window's reported reset: seconds after now, its series' color, dashed.
+    assert out["future"] == [
+        [4200, "#47418c", True],  # AGY-Claude 5H, 21:10
+        [7200, "#eb6834", True],  # Claude 5H, 22:00
+        [13250, "#2a78d6", True],  # AGY-Gemini 5H, 23:40:50
+        [159413, "#1baf7a", True],  # Codex weekly
+        [195000, "#47418c", True],  # AGY-Claude weekly
+        [219600, "#eb6834", True],  # Claude 7D
+        [297650, "#2a78d6", True],  # AGY-Gemini weekly
+    ]
+    assert "AGY-Gemini 7D last read 40%" in out["caption"] and "AGY-Claude 5H last read 6%" in out["caption"]
+    assert "Gemini Models" not in out["caption"] and "Dashed vertical lines mark the resets" in out["caption"]
+    assert out["narrowed"] == ["7D", "5H"] and out["narrowedChecked"] == ["AGY-Claude"]
+
+
+def test_history_staggered_samples_preserve_real_gaps(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const points = (minutes, values) => minutes.map((m, i) =>
+          [new Date(Date.parse(NOW) + m * 60000).toISOString(), values[i]]);
+        const series = [
+          {provider: "claude", window: "seven_day", points: points([-30,-20,-10,0], [12,13,null,15])},
+          {provider: "codex", window: "weekly", points: points([-29,-19,-9], [42,43,44])},
+        ];
+        routes["GET /api/history"] = () => ({now: NOW, series});
+        await loadPage();
+        const plot = usagePlot();
+        out.values = plot.data.slice(1).map((col) => Array.from(col, (v) => v === undefined ? "absent" : v));
+        out.labels = plot.opts.series.slice(1).map((s) => s.label);
+        """,
+    )
+    assert out["values"] == [
+        [12, "absent", 13, "absent", None, "absent", 15],
+        ["absent", 42, "absent", 43, "absent", 44, "absent"],
+    ]
+    assert out["labels"] == ["Claude 7D", "Codex 7D"]
+
+
+def test_history_resets_follow_latest_windows_outside_lookback(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const short = rangeButton("5h");
+        routes["GET /api/status"] = () => ({now: NOW, providers: [
+          {provider: "claude", status: "unknown", windows: []},
+          {provider: "codex", status: "stale", windows: [
+            {name: "weekly", used_percent: 28, observed_at: "2026-12-10T12:00:00Z",
+              resets_at: "2026-12-14T20:00:00Z"},
+            {name: "five_hour", used_percent: 98, resets_at: "2026-12-10T19:00:00Z"},
+            {name: "monthly", used_percent: 48, resets_at: "2026-12-17T20:00:01Z"},
+          ]},
+        ]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [
+          {provider: "claude", window: "five_hour", points: [[NOW, 9]], current_reset: "2026-12-10T22:00:00Z"},
+        ]});
+        await loadPage();
+        await short.fire("click");
+        await flush();
+        const caption = () => byId("history-caption").textContent;
+        out.caption = caption();
+        const chips = byId("history-providers").childNodes;
+        await chips.find((c) => c.textContent === "Codex")?.fire("click");
+        out.narrowed = caption();
+        const plot = usagePlot();
+        out.resetColors = canvas(plot).paths.filter((p) => p.dash.length && p.path[0][0] === p.path[1][0])
+          .map((p) => p.color);
+        """,
+    )
+    assert out["resetColors"] == ["#1baf7a"]
+    assert "Claude 5H last read 9%" in out["caption"]
+    assert "Codex 7D last reported reset" in out["caption"]
+    assert "Claude 5H resets" not in out["caption"] and "Codex 5H" not in out["caption"]
+    assert "monthly" not in out["caption"]
+    assert "No readings in this range" in out["narrowed"] and "Codex 7D last reported reset" in out["narrowed"]
+
+
+def test_history_poll_advances_now_and_replaces_reset_markers(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        let now = NOW;
+        let deadline = "2026-12-10T21:00:00Z";
+        routes["GET /api/status"] = () => ({now, providers: [{provider: "claude", status: "ok",
+          windows: [{name: "five_hour", used_percent: 10, resets_at: deadline}]}]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
+          points: [[NOW, 10]], current_reset: "2026-12-10T21:00:00Z"}]});
+        await loadPage();
+        function times() {
+          const plot = usagePlot();
+          const {paths} = canvas(plot);
+          return paths.filter((p) => p.path[0][0] === p.path[1][0])
+            .map((p) => new Date(plot.opts.scales.x.bwd(p.path[0][0] / 320) * 1000).toISOString());
+        }
+        out.before = times();
+        now = "2026-12-10T22:00:00Z";
+        deadline = "2026-12-11T02:00:00Z";
+        poll();
+        await flush();
+        out.after = times();
+        """,
+    )
+    assert out["before"] == ["2026-12-10T20:00:00.000Z", "2026-12-10T21:00:00.000Z"]
+    assert out["after"] == ["2026-12-10T22:00:00.000Z", "2026-12-11T02:00:00.000Z"]
+
+
+@pytest.mark.parametrize("range_name", ["5h", "24h"])
+def test_history_projection_crosses_now_at_time_interpolated_usage(tmp_path: Path, range_name: str) -> None:
+    out = run_chart_page(
+        tmp_path,
+        f'const range = "{range_name}";\n'
+        + """
+        const short = rangeButton(range);
+        const from = ["2026-12-10T19:30:00Z", 20], to = ["2026-12-10T22:00:00Z", 80];
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{provider: "claude", status: "ok",
+          windows: [{name: "five_hour", used_percent: 20, resets_at: to[0]}]}]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
+          points: [from], current_reset: to[0], projection: {from, to, basis_hours: 1}}]});
+        await loadPage();
+        await short.fire("click");
+        await flush();
+        const plot = usagePlot();
+        const {paths, u} = canvas(plot);
+        const line = paths.find((p) => p.path[0][0] !== p.path.at(-1)[0] && p.path[0][1] !== p.path.at(-1)[1]);
+        const x = u.valToPos(Date.parse(NOW)/1000, "x");
+        const i = line.path.findIndex(([px]) => px >= x);
+        const [x0,y0] = line.path[i-1], [x1,y1] = line.path[i];
+        out.atNow = 100 - (y0 + (y1-y0)*(x-x0)/(x1-x0));
+        out.caption = byId("history-caption").textContent;
+        """,
+    )
+    assert out["atNow"] == pytest.approx(32)
+    assert "scale changes at the solid now line" in out["caption"]
+
+
+def test_history_coincident_and_nearby_resets_share_tooltip_and_interleave_colors(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const deadline = "2026-12-10T21:00:00Z";
+        const windows = ["Gemini Models", "Claude and GPT models"].map((group) =>
+          ({name: "five_hour", group, used_percent: 50, resets_at: deadline}));
+        const close = {name: "five_hour", used_percent: 20, resets_at: "2026-12-10T21:20:00Z"};
+        routes["GET /api/status"] = () => ({now: NOW, providers: [
+          {provider: "gemini", status: "ok", windows}, {provider: "claude", status: "ok", windows: [close]}]});
+        const series = [...windows.map((w) => ({provider: "gemini", ...w})), {provider: "claude", ...close}]
+          .map((w) => ({...w, window: w.name, points: [[NOW,w.used_percent]], current_reset: w.resets_at}));
+        routes["GET /api/history"] = () => ({now: NOW, series});
+        await loadPage();
+        const plot = usagePlot();
+        const {paths, hooks, u} = canvas(plot);
+        const x = u.valToPos(Date.parse(deadline)/1000, "x");
+        const lines = paths.filter((p) => p.dash.length && p.path[0][0] === p.path[1][0]);
+        out.marks = lines.map((p) => [p.color, p.path[0][0]-x, p.dash, p.offset]);
+        hooks("ready");
+        u.cursor.left = x;
+        hooks("setCursor");
+        out.tooltip = u.over.textContent;
+        """,
+    )
+    marks = out["marks"]
+    assert [p[0] for p in marks] == ["#2a78d6", "#47418c", "#eb6834"]
+    assert marks[0][1] == marks[1][1] == 0 and 0 < marks[2][1] < 1
+    # Check the painted dash phases at their true coordinates, including at least one exclusive pixel per stroke.
+    phases = [{y for y in range(100) if (y + offset) % sum(dash) < dash[0]} for _, _, dash, offset in marks]
+    assert all(phase - set.union(*(phases[:i] + phases[i + 1 :])) for i, phase in enumerate(phases))
+    assert all(label in out["tooltip"] for label in ("AGY-Gemini 5H", "AGY-Claude 5H", "Claude 5H resets"))
+
+
+def test_plans_why_renders_reasons_verbatim(tmp_path: Path) -> None:
+    reasons = [
+        "gemini/gemini-4-neon: gemini reports no windows in group 'Gemini Models'",
+        "windows[0] weekly at 100%",
+        "configured window seven_day is not in the reading",
+        "codex/sol: configured window weekly (orchestrator floor) is not in the reading; "
+        "configured window weekly is not in the reading extra is not in the reading",
+    ]
+    out = run_page(
+        tmp_path,
+        f"""
+        const plans = [{{role: "coder", decision: "hold", reasons: {json.dumps(reasons)}}}];
+        routes["GET /api/status"] = () => ({{now: NOW, providers: [], plans}});
+        await loadPage();
+        const why = byId("plans").querySelector("details");
+        out.reasons = why.querySelectorAll("li").map((item) => item.textContent);
+        """,
+    )
+    assert out["reasons"] == reasons
+
+
+def test_settings_audit_and_ledger_use_dashboard_window_labels(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        f"""
+        routes["GET /api/settings"] = () => ({json.dumps(load("settings.json"))});
+        routes["GET /api/audit"] = () => ({json.dumps(load("audit.json"))});
+        routes["GET /api/ledger"] = () => ({json.dumps(load("ledger.json"))});
+        routes["GET /api/ledger/rollup"] = () => ({json.dumps(load("ledger-rollup.json"))});
+        await loadPage();
+        out.settings = byId("settings-list").textContent;
+        out.audit = byId("audit-list").textContent;
+        for (const b of byId("ledger-rollup").querySelectorAll("button")) await b.fire("click");
+        out.ledger = byId("ledger-rollup").textContent;
+        """,
+    )
+    assert "Stop new jobs at, 5H" in out["settings"] and "Stop new jobs at, 7D" in out["settings"]
+    assert "AGY 7D stop threshold" in out["audit"]
+    assert all(s in out["ledger"] for s in ("Claude 5H", "Claude 7D", "Codex 7D"))
+    assert (STATIC / "index.html").read_text().count('<option value="gemini">AGY</option>') == 3
+
+
+def test_fractional_reset_keeps_projection_only_for_matching_history_second(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const from = [NOW, 20], to = ["2026-12-10T22:00:00Z", 80];
+        let reset = "2026-12-10T22:00:00.500000Z";
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{provider: "claude", status: "ok",
+          windows: [{name: "five_hour", used_percent: 20, resets_at: reset}]}]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
+          points: [from], projection: {from, to, basis_hours: 1}}]});
+        await loadPage();
+        const shown = () => ({
+          line: canvas(usagePlot()).paths.some((p) => p.path[0][1] === 80 && p.path.at(-1)[1] === 20),
+          caption: byId("history-caption").textContent.includes("reaches 80% at its reset"),
+        });
+        out.sameSecond = shown();
+        reset = "2026-12-10T21:59:59.999999Z";
+        poll();
+        await flush();
+        out.differentSecond = shown();
+        """,
+    )
+    assert out["sameSecond"] == {"line": True, "caption": True}
+    assert out["differentSecond"] == {"line": False, "caption": False}
+
+
+def test_new_history_after_failed_status_poll_advances_chart_time(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const status = {now: NOW, providers: [{provider: "claude", status: "ok", windows: [
+          {name: "five_hour", used_percent: 10, resets_at: "2026-12-10T21:00:00Z"},
+          {name: "seven_day", used_percent: 25, resets_at: "2026-12-10T23:00:00Z"}]}]};
+        routes["GET /api/status"] = () => status;
+        let at = NOW;
+        routes["GET /api/history"] = () => ({now: at, series: [{provider: "claude",
+          window: "five_hour", points: [[at, 10]]}]});
+        await loadPage();
+        routes["GET /api/status"] = () => ({httpStatus: 503, error: "unavailable"});
+        at = "2026-12-10T22:00:00Z";
+        poll();
+        await flush();
+        const plot = usagePlot();
+        out.last = plot.data[0].at(-1);
+        out.position = plot.opts.scales.x.fwd(out.last);
+        out.caption = byId("history-caption").textContent;
+        """,
+    )
+    assert out["last"] == 1796940000  # 22:00Z, from the poll's new History response
+    assert out["position"] == 0.5  # exactly on "now" on the 7d axis
+    assert "Claude 5H resets" not in out["caption"]
+    assert "Claude 7D resets" in out["caption"] and "in 1h 00m" in out["caption"]
+
+
+def test_history_omits_projection_when_endpoints_serialize_to_same_second(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const from = [NOW, 20], to = [NOW, 80];
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{provider: "claude", status: "ok",
+          windows: [{name: "five_hour", used_percent: 20, resets_at: "2026-12-10T20:00:00.500000Z"}]}]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
+          points: [from], projection: {from, to, basis_hours: 1}}]});
+        await loadPage();
+        const {paths, labels} = canvas(usagePlot());
+        out.finite = paths.every((p) => p.path.every((point) => point.every(Number.isFinite)));
+        out.labels = labels;
+        out.caption = byId("history-caption").textContent;
+        """,
+    )
+    assert out["finite"]
+    assert "80% at reset" not in out["labels"]
+    assert "reaches 80% at its reset" not in out["caption"]
+
+
+def test_older_range_and_status_replies_cannot_rewind_history(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        const short = rangeButton("5h"), day = rangeButton("24h");
+        const history = (at) => ({now: at, series: [{provider: "codex", window: "weekly", points: [[at, 25]]}]});
+        routes["GET /api/history"] = () => history(NOW);
+        await loadPage();
+        const delayedRange = held(), delayedStatus = held();
+        routes["GET /api/status"] = () => delayedStatus.promise;
+        poll();
+        await flush();
+        routes["GET /api/history"] = () => delayedRange.promise;
+        await short.fire("click");
+        const fresh = "2026-12-10T22:00:00Z";
+        routes["GET /api/history"] = () => history(fresh);
+        await day.fire("click");
+        await flush();
+        delayedRange.release(history(NOW));
+        delayedStatus.release({now: NOW, providers: [], plans: []});
+        await flush();
+        const plot = usagePlot();
+        out.last = plot.data[0].at(-1);
+        out.limits = plot.opts.scales.x.range().map((t) => t - Date.parse(fresh) / 1000);
+        """,
+    )
+    assert out["last"] == 1796940000
+    assert out["limits"] == [-86400, 7 * 86400]
+
+
+def test_poll_preserves_keyboard_focus_on_quota_chip(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        routes["GET /api/history"] = () => ({now: NOW, series: [
+          {provider: "claude", window: "five_hour", points: [[NOW, 25]]}]});
+        await loadPage();
+        const chips = byId("history-providers");
+        chips.childNodes[1].focus(); // Keyboard focus and chart selection can differ.
+        poll();
+        await flush();
+        out.focus = chips.childNodes[1] === document.activeElement;
+        out.selection = chips.childNodes[0].getAttribute("aria-checked");
+        """,
+    )
+    assert out == {"focus": True, "selection": "true"}
+
+
+def test_settings_validation_and_colliding_7d_labels(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const key = (w) => "providers.codex.stop_at." + w;
+        let keys = ["weekly"];
+        routes["GET /api/settings"] = () => ({settings: keys.map((w) =>
+          ({key: key(w), value: 95, type: "percent", source: "override"}))});
+        routes["PATCH /api/settings"] = (init) => {
+          const {key, value} = JSON.parse(init.body);
+          out.patch = [key, value];
+          return {httpStatus: 400, error: `/tmp/overrides.json: ${key}: ${key} must be a finite number above 0`};
+        };
+        await loadPage();
+        keys = ["weekly", "seven_day", "five_hour.extra"];
+        const box = byId("settings-list");
+        const input = box.querySelector("input");
+        input.value = "0";
+        await input.fire("change");
+        await flush();
+        out.error = byId("toast").textContent;
+        out.labels = box.querySelectorAll("label").map((e) => e.textContent);
+        out.meta = box.querySelectorAll("code").map((e) => e.textContent);
+        out.resets = box.querySelectorAll("button").map((e) => e.getAttribute("aria-label"));
+        await box.querySelectorAll("button")[1].fire("click");
+        """,
+    )
+    assert out["error"] == "Codex 7D stop threshold must be a finite number above 0"
+    assert out["labels"] == [
+        "Stop new jobs at, 7D (weekly)",
+        "Stop new jobs at, 7D (seven_day)",
+        "Stop new jobs at, five_hour.extra",
+    ]
+    assert out["meta"][:2] == ["Codex 7D stop threshold (weekly)", "Codex 7D stop threshold (seven_day)"]
+    assert out["resets"][:2] == [f"Reset {name} to config" for name in out["meta"][:2]]
+    assert out["patch"] == ["providers.codex.stop_at.seven_day", None]

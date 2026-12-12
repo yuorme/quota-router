@@ -5,6 +5,7 @@ import {
   countdown,
   decisionBadge,
   el,
+  groupName,
   localDateTime,
   localTime,
   number,
@@ -12,6 +13,8 @@ import {
   pct,
   providerClass,
   providerName,
+  providerReasonLabel,
+  sourceName,
   statusBadge,
   swatch,
   windowLabel,
@@ -27,7 +30,7 @@ export function settingValue(settings, key) {
 export function stopAt(settings, provider, window) {
   const v = settingValue(settings, `providers.${provider}.stop_at.${window}`);
   if (typeof v === "number" && Number.isFinite(v)) return v;
-  return DEFAULT_STOP[window] ?? 100;
+  return Object.hasOwn(DEFAULT_STOP, window) ? DEFAULT_STOP[window] : 100;
 }
 
 function allowCredits(settings, provider) {
@@ -54,13 +57,13 @@ function windowRow(p, w, settings) {
   const bar = el(
     "span",
     {
-      class: `bar ${providerClass(p.provider)}`,
+      class: `bar ${providerClass(p.provider, w.group)}`,
       attrs: {
         role: "meter",
         "aria-valuemin": "0",
         "aria-valuemax": "100",
         "aria-valuenow": String(Number.isFinite(used) ? used : 0),
-        "aria-label": `${providerName(p.provider)} ${w.group ? `${w.group} ` : ""}${windowLabel(w.name)} used`,
+        "aria-label": `${sourceName(p.provider, w.group)} ${windowLabel(w.name)} used`,
       },
     },
     fill,
@@ -106,7 +109,7 @@ function providerBlock(p, settings) {
   }
 
   const block = el("article", { class: "provider", attrs: { "aria-label": providerName(p.provider) } }, head);
-  if (p.reason) block.append(el("p", { class: "provider-reason", text: p.reason }));
+  if (p.reason) block.append(el("p", { class: "provider-reason", text: providerReasonLabel(p.reason) }));
   if (veto.length && !allowCredits(settings, p.provider)) {
     block.append(el("p", { class: "provider-reason", text: `Veto: ${veto.join("; ")}.` }));
   }
@@ -135,7 +138,9 @@ function providerBlock(p, settings) {
   }
   const showPools = groups.length > 1 || (groups[0].name && groups[0].name !== p.provider);
   for (const g of groups) {
-    if (showPools && g.name) block.append(el("p", { class: "pool-name", text: g.name }));
+    if (showPools && g.name) {
+      block.append(el("p", { class: "pool-name" }, swatch(p.provider, g.name), groupName(p.provider, g.name)));
+    }
     for (const w of g.windows) block.append(windowRow(p, w, settings));
   }
   if (p.observed_at) {
