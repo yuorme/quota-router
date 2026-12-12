@@ -6,8 +6,9 @@ See README.md for the commands, sensors and JSON schema.
 ## Threat model
 - The tool runs on the user's own machine, as the user.
 - Vendor CLIs are trusted, but they may return malformed, partial or contradictory data, which must fail closed.
-- The user's own processes may run at the same time: status lines in several sessions, and several
-  `quota-router` calls.
+- Several `quota-router` calls from the user's own processes may run at the same time.
+- Multiple Claude profiles are unsupported. If `CLAUDE_CONFIG_DIR` or `HOME` differs from the cached reading's
+  settings, Claude reports `unknown` until a probe succeeds after the shared cooldown. See [Claude](README.md#claude).
 - There is no local attacker planting FIFOs, rolling clocks back or crafting hostile JSON.
 - Web dashboard: other sites in the user's browser may send requests to the local server (including via DNS
   rebinding). The server binds 127.0.0.1 only; checks `Host` against the allowed set; requires `X-QR-Token` and a
@@ -15,8 +16,7 @@ See README.md for the commands, sensors and JSON schema.
   64 KiB; sends no CORS headers; and sets CSP, `nosniff` and `no-store` on every response. Keep every check, with a
   positive and a negative test. Remote access is `tailscale serve` plus `[web] allowed_hosts`, never a public port.
 - Bar: anything that can make the planner act on a wrong reading, or spend more than about $1 of credits, is
-  material. A self-healing glitch that lasts one status line refresh is not. README.md lists what is out of
-  scope.
+  material. README.md lists what is out of scope.
 
 ## Rules
 - **Standard library only at runtime.** Python 3.15+. Dev tools (`pytest`, `ruff`) live in the `dev` extra.
@@ -31,16 +31,16 @@ See README.md for the commands, sensors and JSON schema.
   validation, and round only for display.
 - **Only complete exchanges count.** A vendor command must exit cleanly with fully well-formed output. Reasons
   carry exit or error codes and the command to run by hand, never vendor stderr or error text.
-- **Pure core, thin I/O.** Parsers take bytes or dicts plus `now` and return data. Only the adapter edge
-  (`sensors/_proc.py`, the file read in `sensors/claude.py`, the probe cache in `sensors/claude_probe.py`)
-  touches the system; every subprocess has a timeout.
+- **Pure core, thin I/O.** Parsers take bytes or dicts plus `now` and return data. Keep sensor I/O at the
+  adapter edge (`sensors/_proc.py` and the probe cache in `sensors/claude_probe.py`). Every subprocess has a
+  timeout.
 - **The planner is a pure rule.** `planner.plan()` takes reports, limits, free resets, running counts, `now` and
   the optional pace map, and reads nothing else. No LLM and no job-cost estimates; burn rate only through the
   pace rule below. When unsure, `hold` or `wait`. The rule in README.md ("Decision rule") and the code change
   together, with a test per branch.
 - **No vendor credentials.** Never read or forward Claude.ai, ChatGPT or Google tokens, and never call vendor
   HTTP endpoints directly. Don't wrap `agy -p` or other commands that spend model quota; the only exception is
-  the opt-in, cached Claude probe (`claude -p`, off by default).
+  the cached Claude probe (`claude -p`, enabled by default and configurable via `[claude] probe`).
 - **Fixtures are real and scrubbed.** Capture vendor output into `tests/fixtures/<provider>/`, replacing
   account ids, emails, org names, tokens, host names and home paths with `<placeholders>`. Add a synthetic
   fixture for each failure shape you handle.

@@ -35,11 +35,9 @@ included usage: also check the flags in `details` (for example Codex `ordinary_u
 - quota-router runs on your own machine, as you.
 - Vendor CLIs are trusted, but they may return malformed, partial or contradictory data. All of that fails
   closed.
-- Your own processes may run at the same time: status lines in several Claude Code sessions, and several
-  `quota-router` calls.
+- Several `quota-router` calls from your own processes may run at the same time.
 - There is no local attacker. Nobody plants FIFOs, rolls the clock back or crafts hostile JSON.
-- The bar for a fix: anything that could make a planner act on a wrong reading, or spend more than about $1 of
-  credits, is material. A glitch that heals itself within one status line refresh is not.
+- A bug is material if it could make the planner act on a wrong reading or spend more than about $1 of credits.
 
 The web dashboard adds one more party: **other web sites open in your browser** can send requests to the local
 server, and DNS rebinding can point a foreign name at 127.0.0.1. So the server:
@@ -65,19 +63,13 @@ settings once they load the page and its token. Share the tailnet accordingly.
 
 Out of scope, given that model:
 
-- There is no requirement that the vendor itself block overage for the probe. The probe is opt-in and vetoed
-  on known exhaustion.
+- quota-router vetoes probes on known exhaustion. A probe can draw on extra usage if there is no known veto.
 - `--refresh` keeps its 60-second floor. It is an explicit user action.
-- In the status line snippet, an older writer may rename over a newer one. The next refresh, about 5 seconds
-  later, heals it.
 - Codex output after a complete reply is not drained or checked.
-- A FIFO at the config path or at the snippet's output path can block that command.
+- A FIFO at the config path can block the command.
 - A reset that passed moments before a reading is used is not a wrong reading: a reset can only lower real
   usage. This covers a window that expires during collection or planning. In particular, `plan` decides at the
-  time `collect_at()` read the clock, even if it then waits for the job-log lock. (An extra Claude window whose
-  reset has passed when the sources are merged is still `stale`; see [Claude](#claude).)
-- Malformed or duplicate-key status line input from Claude Code itself is out of scope. So is a null
-  `rate_limits`, which leaves the previous reading to age out normally.
+  time `collect_at()` read the clock, even if it then waits for the job-log lock.
 - Precision beyond the range of a float (for example a remaining fraction like 0.99999999999999999) is out
   of scope.
 - A Codex server that is killed after both complete replies counts as our own deliberate stop.
@@ -94,6 +86,10 @@ quota-router status
 agent does within 10 minutes), and a `web` server still running the old version then fails its requests. After
 upgrading, restart the agents with `quota-router agent install` (or restart `quota-router web` yourself).
 
+Remove `rate_limits_file` from `[claude]` in your config if present. The retired key produces a configuration
+error (exit 2). If you installed the former status line snippet in Claude Code, remove its invocation from
+your status line configuration or script.
+
 Development:
 
 ```sh
@@ -106,105 +102,58 @@ python3.15 -m venv .venv
 
 | Provider | Source | Needs |
 | --- | --- | --- |
-| `claude` | `rate_limits` from Claude Code's status line input, saved to `~/.claude/rate-limits.json`; optionally a headless probe | the snippet below and `jq`, or the probe |
+| `claude` | `rate_limit_event` from a cached headless `claude -p` probe | Claude Code CLI signed in with a Claude.ai subscription |
 | `codex` | `codex app-server`, JSON-RPC method `account/rateLimits/read` | Codex CLI signed in with ChatGPT |
 | `gemini` | `agy usage --json` | Antigravity CLI (`agy`) signed in |
 
 ### Claude
 
-Claude Code pipes a JSON object to the status line command on every refresh. For Claude.ai subscription logins
-it includes `rate_limits` (`five_hour` and `seven_day`, each with `used_percentage` and `resets_at`). That is the
-only place these numbers appear, so a status line snippet saves them to a file and the sensor reads the file.
-
-Install [`contrib/claude-statusline-snippet.sh`](contrib/claude-statusline-snippet.sh) either as your whole
-status line:
-
-```json
-"statusLine": {"type": "command", "command": "bash /path/to/claude-statusline-snippet.sh"}
-```
-
-or call it from your existing status line script after reading stdin:
-
-```sh
-input=$(cat)
-printf '%s' "$input" | bash /path/to/claude-statusline-snippet.sh >/dev/null
-```
-
-The file only changes after a Claude Code API reply, so it goes `stale` while no session is active. Each
-window carries its own `source_at`, the time of the API reply it came from. A refresh that carries one window
-leaves the other window's time alone, and nothing is written when that time can't be read from the session
-transcript. The reader requires a per-window `source_at`; a file without one (older snippets) is `unknown`.
-
-The `claude` provider is `ok` only when both `five_hour` and `seven_day` are covered by fresh readings.
-Otherwise it is `stale`, and `reason` names the missing windows. When a legitimate report carries only one
-vendor-reported window:
-
-- If a status line refresh carries one window, the file keeps the other one's earlier reading with its own
-  `source_at`. The provider stays `ok` until that retained reading is older than `max_age_seconds` (15 minutes
-  by default) or its reset passes. It is `stale` from then until a reading of that window arrives.
-- If there is no earlier reading of the other window (Claude Code has only ever reported one), the provider is
-  `stale` from the first reading. It stays `stale`, and `plan` holds its candidates, until the status line or
-  the probe reports the other window.
-
-An extra window (any window other than these two) that was read within `max_age_seconds` and whose reset time
-has passed also makes the provider `stale` until a fresh reading of that window arrives. Its current value is
-unknown. The reason counts such windows without naming them.
-The cutoff is the observation's age alone: this lasts until the extra window's reading is more than
-`max_age_seconds` old (a reading exactly that old still counts). After that the merge ignores the reading,
-like any other old one. Within one probe run, every `rate_limit_event` must be well-formed on its own (one
-malformed or empty event makes the probe reading `unknown`). The last event then decides the windows, and
-`is_using_overage` is `true` if any event in the run reported it.
-
-#### Probe (opt-in)
-
-Claude Code front ends that never run the status line command (the desktop app, SDK harnesses) leave the file
-stale. For those, enable the probe in the config file:
+The Claude sensor uses a headless Claude Code probe by default. To disable it and report Claude as `unknown`,
+set this in the config file:
 
 ```toml
 [claude]
-probe = true
+probe = false
 ```
 
 The probe runs Claude Code itself, as a one-turn request with no tools:
 `claude -p --model haiku --output-format stream-json --verbose --max-turns 1 --tools "" ... -- hi`. It then
 reads the `rate_limit_event` from the output: `unifiedWindows.<five_hour|seven_day>` with `utilization` (0–1)
-and `resetsAt`. The overage fields (`status`, `overageStatus`, `overageEnabled`, `isUsingOverage`,
-`overageDisabledReason`) are reported under `details` as given. **Each probe spends a little Claude quota**
-(one short Haiku turn). Its reading is cached in `$XDG_STATE_HOME/quota-router/claude-probe.json` (default
-`~/.local/state/...`), and the cached reading is used while it is fresh.
+and `resetsAt`. Every `rate_limit_event` in the stream must be well-formed. A malformed or empty event makes
+the probe reading `unknown`. The last event supplies the windows and overage fields, with `is_using_overage`
+set to `true` if any event reported it.
 
-**Cost.** A probe is one short Haiku turn, about $0.001. If your included usage is exhausted and your account
-has extra usage (overage) enabled, that turn could be billed as extra usage. That is why the probe is opt-in
-and never runs while a known veto is active.
+A complete, fresh reading includes both `five_hour` and `seven_day`. A missing required window, an expired
+reset on any reported window, or a reading older than `max_age_seconds` makes the result `stale`.
+
+**Cost.** Each probe spends Claude quota for one short Haiku turn by default. When included usage is
+exhausted and extra usage is enabled, Claude can bill the turn as extra usage.
 
 Guards on spending:
 
-- The probe runs only when the status line file isn't `ok`, or when you pass `quota-router status --refresh`.
+- The sensor reuses a complete, fresh cached reading unless you pass `quota-router status --refresh`.
 - The decision is made under a non-blocking file lock. Inside it, the cache, its billing state and the
   attempt record are re-read, and the attempt is recorded before launch. The next attempt waits
-  `probe_min_interval_seconds` (default 900); `--refresh` waits at least 60 seconds. If another probe holds
-  the lock, the attempt record is unreadable or in the future, or the attempt can't be recorded, no probe
-  runs.
-- No probe runs while the last known reading, of any age, shows a window at 100%, or overage in use, before
-  that limit resets.
+  `probe_min_interval_seconds` (default 900). With `--refresh`, it waits at least 60 seconds. If another
+  probe holds the lock, the attempt record is unreadable or in the future, or the attempt can't be recorded,
+  no probe runs.
+- A matching cached reading, even when stale, vetoes a probe while any window at 100% awaits its reset. If the
+  reading reports overage, the veto lasts until the last exhausted window resets, or the last reported
+  window resets if none were at 100%.
 
-Readings are merged per window. Each window takes the highest of its fresh readings across sources. A
-window at 100% whose reset hasn't passed is kept even when its reading is old, which makes the result
-`stale`. An extra window read within `max_age_seconds` whose reset has passed, with no fresh reading from
-either source, makes the result `stale` too. An older reading of it doesn't, so a status line file that is
-no longer written doesn't keep the probe's reading from being `ok`. `is_using_overage` comes from the newest relevant reading. A `true` stays relevant until the limit
-that caused it resets, even when the rest of that reading is stale. The cache stores only the normalized
-windows and billing flags (no session or event ids), with mode 0600.
+The Claude probe uses one cache at `probe_state_file`, with a sibling lock and attempt record. Multiple
+Claude profiles are unsupported. If `CLAUDE_CONFIG_DIR` or `HOME` differs from the settings used for the
+cached reading, Claude reports `unknown` until a probe succeeds after the shared cooldown. The cache
+stores a fingerprint of the raw settings alongside the observation time, windows and billing flags, with
+mode 0600.
+An empty `CLAUDE_CONFIG_DIR` shares the unset fingerprint. The first read after upgrading starts with an
+empty cache. If a probe fails, the sensor can restore a matching prior reading. If a successful probe cannot
+save its result, later reads wait for a usable reading.
 
-**Credentials.** quota-router never reads, stores or sends any credential, and never calls an Anthropic
-endpoint. The status line route only uses what Claude Code shows the status line. The probe runs the official
-`claude` CLI, which signs in with its own stored login. Its environment is built from an allowlist: `PATH`,
-`HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*` and `CLAUDE_CONFIG_DIR`.
-
-Everything else is dropped: `CLAUDE_CODE_OAUTH_TOKEN`, API keys, auth tokens, base URLs, and Bedrock, Vertex and
-Foundry settings. So the
-probe can't bill an API key or a cloud account. Anthropic's terms forbid third-party tools from using or
-intermediating Claude.ai credentials, which is why quota-router never handles them itself.
+**Credentials.** The official `claude` CLI handles its own stored login and contacts Anthropic. quota-router
+passes an environment limited to `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`,
+`TMPDIR`, `XDG_*` and `CLAUDE_CONFIG_DIR`. This keeps API keys, auth tokens, base URLs, and Bedrock, Vertex
+and Foundry settings out of the probe environment.
 
 ### Codex
 
@@ -255,11 +204,10 @@ an error.
 max_age_seconds = 900            # older vendor data is stale
 
 [claude]
-rate_limits_file = "~/.claude/rate-limits.json"
-probe = false                    # opt-in headless probe (spends a little quota per run)
+probe = true                     # headless probe (spends a little quota per run)
 probe_model = "haiku"
-probe_min_interval_seconds = 900 # reuse the cached probe reading while newer than this
-binary = "claude"                # used by the probe
+probe_min_interval_seconds = 900 # minimum time between ordinary probe attempts
+binary = "claude"
 timeout_seconds = 60             # probe timeout
 probe_state_file = "~/.local/state/quota-router/claude-probe.json"
 
@@ -283,8 +231,8 @@ planner's `[providers.<name>]` tables are described under [Provider limits](#pro
 quota-router status [--json] [--refresh] [--provider claude|codex|gemini ...]
 ```
 
-`--refresh` runs a fresh Claude probe even when the cache or the status line file is recent (probe enabled
-only; at most one attempt per 60 seconds).
+With the probe enabled, `--refresh` requests a fresh Claude probe even when the cache is recent. The billing
+veto and 60-second minimum between attempts still apply.
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal,
 rename or change of meaning bumps it. Each command's document has its own version: `status` is at version 1,
@@ -333,7 +281,7 @@ The text output (not `--json`) also prints the free-reset inventory, a pace line
 | --- | --- |
 | `status` | `ok`; `stale` (numbers kept, but a window is too old, has reset since, or is missing); `unknown` (no numbers) |
 | `reason` | why the status is not `ok`; `null` when it is |
-| `observed_at` | when the vendor produced the numbers (oldest window for Claude); `null` when unknown |
+| `observed_at` | when the vendor produced the numbers or the probe read them; `null` when unknown |
 | `windows[].name` | `five_hour`, `seven_day`, `weekly`, or the vendor's name for an unrecognized window |
 | `windows[].group` | the vendor's pool: Codex limit id, or Antigravity model group; `null` for Claude |
 | `windows[].used_percent` | 0–100, as reported |
@@ -344,8 +292,8 @@ The text output (not `--json`) also prints the free-reset inventory, a pace line
 
 ## `quota-router doctor`
 
-Checks each sensor's prerequisites (binary present, file present and fresh, protocol handshake and a
-well-formed reply) and prints a fix for each failure.
+Checks each sensor's binary and rate-limit reading and prints a fix for each failure. For Claude it uses the
+same probe and cache as `status`, with the same spending guards.
 
 ## Planner
 

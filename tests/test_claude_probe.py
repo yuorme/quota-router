@@ -1,19 +1,35 @@
+import errno
 import json
+import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from conftest import MAX_AGE, fixture_bytes
+from quota_router import sensors
 from quota_router.config import Config
-from quota_router.model import ProviderReport, Status, Window, unknown
+from quota_router.model import Status
 from quota_router.planner import Decision, plan
 from quota_router.project import Candidate, Role
-from quota_router.sensors import claude, claude_probe, read_claude
+from quota_router.sensors import claude_probe
 from quota_router.sensors._proc import RunResult
 
 # The live probe fixture was captured at this moment.
 NOW = datetime(2026, 12, 10, 19, 13, 17, tzinfo=UTC)
 LIVE = fixture_bytes("claude", "probe_live.jsonl")
+
+
+@pytest.fixture(autouse=True)
+def default_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+
+def cache_file(tmp_path):
+    return tmp_path / "state" / "claude-probe.json"
 
 
 def stream(name: str, now=NOW):
@@ -96,7 +112,13 @@ def probe(tmp_path, run, now=NOW, **kw):
         "max_age_seconds": MAX_AGE,
         "run": run,
     }
-    return claude_probe.read(**{**args, **kw})
+    with patch.object(claude_probe, "_clock", return_value=now):
+        return claude_probe.read(**{**args, **kw})
+
+
+def read_claude(cfg, now):
+    with patch.object(claude_probe, "_clock", return_value=now):
+        return sensors.read_claude(cfg, now)
 
 
 def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
@@ -104,6 +126,7 @@ def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_FOUNDRY_API_KEY",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "CLAUDE_CODE_USE_BEDROCK",
         "AWS_SECRET_ACCESS_KEY",
         "SOME_TOKEN",
@@ -111,7 +134,9 @@ def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
     ):
         monkeypatch.setenv(key, "secret")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "secret")  # R3-5: the CLI uses its own stored sign-in
-    for key in ("LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"):
+    profile = "~/relative-profile/"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", profile)
+    for key in ("LC_ALL", "XDG_CONFIG_HOME"):
         monkeypatch.setenv(key, "kept")
     run = FakeRunner(OK_RUN)
     assert probe(tmp_path, run).status is Status.OK
@@ -119,9 +144,8 @@ def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
     assert argv[:2] == ["/bin/claude", "-p"] and "--max-turns" in argv and argv[argv.index("--tools") + 1] == ""
     assert timeout == 60
     assert "secret" not in env.values()
-    assert {k: env[k] for k in ("LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")} == {
-        k: "kept" for k in ("LC_ALL", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR")
-    }
+    assert {k: env[k] for k in ("LC_ALL", "XDG_CONFIG_HOME")} == {k: "kept" for k in ("LC_ALL", "XDG_CONFIG_HOME")}
+    assert env["CLAUDE_CONFIG_DIR"] == profile
     assert "PATH" in env
 
 
@@ -144,6 +168,37 @@ def test_cooldown_counts_failed_attempts(tmp_path):  # B2
     assert len(bad.calls) == 2
 
 
+@pytest.mark.parametrize("interval", [0.5, 900])
+def test_cooldown_at_fractional_attempt_boundary(tmp_path, interval):
+    bad = FakeRunner(RunResult(1, b"", b""))
+    started = NOW + timedelta(seconds=0.9)
+    probe(tmp_path, bad, now=started, min_interval_seconds=interval)
+
+    deadline = started + timedelta(seconds=interval)
+    early = probe(tmp_path, bad, now=deadline - timedelta(microseconds=1), min_interval_seconds=interval)
+    assert len(bad.calls) == 1
+    assert f"within the {interval:g}s cooldown" in early.reason
+
+    probe(tmp_path, bad, now=deadline, min_interval_seconds=interval)
+    assert len(bad.calls) == 2
+
+
+def test_legacy_attempt_cooldown_uses_end_of_recorded_second(tmp_path):
+    attempt = cache_file(tmp_path).with_suffix(".json.attempt")
+    attempt.parent.mkdir()
+    attempt.write_text(json.dumps({"attempted_at": int(NOW.timestamp())}))
+    run = FakeRunner(RunResult(1, b"", b""))
+
+    deadline = NOW + timedelta(seconds=901)
+    for early in (NOW + timedelta(seconds=900.1), deadline - timedelta(microseconds=1)):
+        skipped = probe(tmp_path, run, now=early)
+        assert "within the 900s cooldown" in skipped.reason
+        assert not run.calls
+
+    probe(tmp_path, run, now=deadline)
+    assert len(run.calls) == 1
+
+
 def test_refresh_honors_a_60s_floor(tmp_path):  # B2
     run = FakeRunner(OK_RUN)
     probe(tmp_path, run)
@@ -153,11 +208,13 @@ def test_refresh_honors_a_60s_floor(tmp_path):  # B2
     assert len(run.calls) == 2
 
 
-def test_held_lock_means_no_probe(tmp_path):  # B2
+@pytest.mark.parametrize("config_dir", [None, "./other-profile"], ids=["unset", "explicit"])
+def test_held_lock_means_no_probe(tmp_path, monkeypatch, config_dir):  # B2
     import fcntl
-    import os
 
-    state = tmp_path / "state" / "claude-probe.json"
+    state = cache_file(tmp_path)
+    if config_dir is not None:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", config_dir)
     state.parent.mkdir()
     fd = os.open(str(state) + ".lock", os.O_RDWR | os.O_CREAT)
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -178,36 +235,30 @@ def test_unwritable_state_means_no_probe(tmp_path):  # B2
     assert "cannot use the probe state directory" in r.reason
 
 
-def test_no_probe_while_a_window_is_at_100_percent(tmp_path):  # B1
-    exhausted = ProviderReport(
-        "claude",
-        Status.STALE,
-        "file:test",
-        reason="old",
-        windows=(Window("five_hour", 100, NOW + timedelta(hours=1), "file:test", NOW - timedelta(hours=1)),),
-    )
-    run = FakeRunner(OK_RUN)
-    r = probe(tmp_path, run, known=[exhausted])
-    assert run.calls == [] and "five_hour was at 100%" in r.reason and "billed as extra usage" in r.reason
-    later = probe(tmp_path, run, known=[exhausted], now=NOW + timedelta(hours=2))
-    assert later.status is Status.OK and len(run.calls) == 1  # the reset passed
+def test_no_probe_while_a_cached_window_is_at_100_percent(tmp_path):
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    run = FakeRunner(RunResult(0, live_stream(exhausted), b""))
+    assert probe(tmp_path, run).status is Status.OK
+
+    vetoed = probe(tmp_path, run, now=NOW + timedelta(minutes=20))
+    assert len(run.calls) == 1
+    assert vetoed.status is Status.STALE
+    assert "five_hour was at 100%" in vetoed.reason and "billed as extra usage" in vetoed.reason
+
+    run.result = OK_RUN
+    later = probe(tmp_path, run, now=NOW + timedelta(hours=1))
+    assert later.status is Status.OK and len(run.calls) == 2  # the reset passed
 
 
 def test_no_probe_while_overage_is_in_use(tmp_path):  # B1
     run = FakeRunner(OK_RUN)
     probe(tmp_path, run)
-    state = tmp_path / "state" / "claude-probe.json"
+    state = cache_file(tmp_path)
     data = json.loads(state.read_text())
     data["event"]["rate_limit_info"]["isUsingOverage"] = True
     state.write_text(json.dumps(data))
     r = probe(tmp_path, run, now=NOW + timedelta(minutes=20))
     assert len(run.calls) == 1 and "overage was in use" in r.reason
-
-
-def test_no_run_allowed_and_no_cache(tmp_path):
-    run = FakeRunner(OK_RUN)
-    r = probe(tmp_path, run, allow_run=False)
-    assert r.status is Status.UNKNOWN and run.calls == []
 
 
 def test_failed_probe_falls_back_to_stale_cache(tmp_path):
@@ -219,6 +270,17 @@ def test_failed_probe_falls_back_to_stale_cache(tmp_path):
     assert "new probe failed: claude probe exited 1" in stale.reason
 
 
+def test_failed_refresh_keeps_a_fresh_cache_ok(tmp_path):
+    probe(tmp_path, FakeRunner(OK_RUN))
+    bad = FakeRunner(RunResult(1, b"", b"boom\n"))
+    cached = probe(tmp_path, bad, now=NOW + timedelta(minutes=2), force=True)
+    assert len(bad.calls) == 1
+    assert cached.status is Status.OK and cached.reason is None
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == NOW
+    assert probe(tmp_path, bad, now=NOW + timedelta(minutes=3)) == cached
+    assert len(bad.calls) == 1
+
+
 def test_missing_binary(tmp_path):
     r = probe(tmp_path, FakeRunner(OK_RUN), binary=None)
     assert r.status is Status.UNKNOWN and "claude binary not found" in r.reason
@@ -228,6 +290,9 @@ def test_missing_binary(tmp_path):
     "mutate",
     [
         lambda d: d.update(version=True),  # B4: bool is not the version
+        lambda d: d.update(version=1),  # a pre-fingerprint cache
+        lambda d: d.pop("fingerprint"),
+        lambda d: d.update(fingerprint=123),
         lambda d: d["event"].update(type="unrelated"),  # B4
         lambda d: d.update(observed_at=int((NOW + timedelta(days=1)).timestamp())),  # B4: future cache
         lambda d: d.update(event="nope"),
@@ -236,64 +301,13 @@ def test_missing_binary(tmp_path):
 def test_invalid_cache_is_ignored_and_does_not_block_a_probe(tmp_path, mutate):
     run = FakeRunner(OK_RUN)
     probe(tmp_path, run)
-    state = tmp_path / "state" / "claude-probe.json"
+    state = cache_file(tmp_path)
     data = json.loads(state.read_text())
     mutate(data)
     state.write_text(json.dumps(data))
-    (tmp_path / "state" / "claude-probe.json.attempt").unlink()
+    state.with_suffix(".json.attempt").unlink()
     r = probe(tmp_path, run, now=NOW + timedelta(seconds=5))
     assert len(run.calls) == 2 and r.source == claude_probe.SOURCE
-
-
-def window(name, used, observed_minutes_ago, source, resets_hours=1):
-    return Window(
-        name, used, NOW + timedelta(hours=resets_hours), source, NOW - timedelta(minutes=observed_minutes_ago)
-    )
-
-
-def report(source, *windows, details=None, status=Status.OK):
-    return ProviderReport(
-        "claude",
-        status,
-        source,
-        observed_at=min(w.observed_at for w in windows),
-        windows=windows,
-        details=details or {},
-    )
-
-
-def test_select_keeps_the_highest_fresh_reading_and_or_s_billing_flags():  # B4
-    file_r = report("file", window("five_hour", 15, 0, "file"))
-    probe_r = report(
-        "probe",
-        window("five_hour", 100, 1, "probe"),
-        window("seven_day", 40, 1, "probe"),
-        details={"is_using_overage": True, "overage_status": "allowed"},
-    )
-    r = claude.select([file_r, probe_r], NOW, MAX_AGE)
-    assert r.status is Status.OK
-    assert {w.name: w.used_percent for w in r.windows} == {"five_hour": 100, "seven_day": 40}
-    assert r.details["is_using_overage"] is True and r.details["overage_status"] == "allowed"
-
-
-def test_select_needs_fresh_coverage_of_both_windows():  # B4
-    file_r = report("file", window("five_hour", 15, 0, "file"))
-    probe_r = report("probe", window("five_hour", 10, 60, "probe"), window("seven_day", 40, 60, "probe"))
-    r = claude.select([file_r, probe_r], NOW, MAX_AGE)
-    assert r.status is Status.STALE
-    assert r.reason.startswith("no fresh seven_day window; [probe]")
-
-
-def test_select_fails_closed_with_every_reason():
-    stale = claude.select(
-        [report("file", window("five_hour", 5, 60, "file")), unknown("claude", "probe", "probe failed")],
-        NOW,
-        MAX_AGE,
-    )
-    assert stale.status is Status.STALE and stale.source == "file"
-    assert "[probe] probe failed" in stale.reason and "[file]" in stale.reason
-    unk = claude.select([unknown("claude", "file", "a"), unknown("claude", "probe", "b")], NOW, MAX_AGE)
-    assert unk.status is Status.UNKNOWN and unk.windows == ()
 
 
 def make_cfg(tmp_path, **kw):
@@ -301,32 +315,119 @@ def make_cfg(tmp_path, **kw):
     exe.write_text("#!/bin/sh\n")
     exe.chmod(0o755)
     base = {
-        "claude_rate_limits_file": tmp_path / "rl.json",
         "claude_binary": str(exe),
         "claude_probe_state_file": tmp_path / "probe.json",
     }
     return Config(**{**base, **kw})
 
 
-def test_read_claude_uses_probe_when_file_is_stale(tmp_path, monkeypatch):
-    (tmp_path / "rl.json").write_bytes(fixture_bytes("claude", "fresh.json"))  # observed 17 min before NOW
-    run = FakeRunner(OK_RUN)
-    monkeypatch.setattr(claude_probe, "run_command", run)
-    assert read_claude(make_cfg(tmp_path), NOW).status is Status.STALE  # probe off by default
-    assert run.calls == []
-    r = read_claude(make_cfg(tmp_path, claude_probe=True), NOW)
-    assert r.status is Status.OK and r.source == claude_probe.SOURCE and len(run.calls) == 1
+def test_cooldown_starts_after_delayed_binary_lookup(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, claude_probe_min_interval_seconds=0.25)
+    current = NOW
+    launches = []
+    real_resolve = sensors.resolve_binary
+
+    def clock():
+        return current
+
+    def delayed_lookup(name):
+        nonlocal current
+        if not launches:
+            current += timedelta(milliseconds=350)
+        return real_resolve(name)
+
+    def failing_probe(argv, timeout, *, cwd, env):
+        launches.append(current)
+        return RunResult(1, b"", b"")
+
+    monkeypatch.setattr(sensors, "resolve_binary", delayed_lookup)
+    monkeypatch.setattr(claude_probe, "_clock", clock)
+    monkeypatch.setattr(claude_probe, "run_command", failing_probe)
+
+    (first,), _ = sensors.collect_at(cfg, providers=["claude"], clock=clock)
+    assert first.status is Status.UNKNOWN and "claude probe exited 1" in first.reason
+    assert launches == [NOW + timedelta(milliseconds=350)]
+
+    current += timedelta(milliseconds=4)
+    (second,), _ = sensors.collect_at(cfg, providers=["claude"], clock=clock)
+    assert second.status is Status.UNKNOWN and "within the 0.25s cooldown" in second.reason
+    assert len(launches) == 1
+
+    current = launches[0] + timedelta(milliseconds=250)
+    sensors.collect_at(cfg, providers=["claude"], clock=clock)
+    assert len(launches) == 2
 
 
-def test_read_claude_skips_probe_when_file_is_fresh(tmp_path, monkeypatch):
-    (tmp_path / "rl.json").write_bytes(fixture_bytes("claude", "fresh.json"))
+def test_delayed_probe_retains_newer_exhausted_cache(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, claude_probe_min_interval_seconds=60, max_age_seconds=60)
+    current = NOW
+    observed_at = NOW + timedelta(seconds=61)
+    resumed_at = observed_at + timedelta(seconds=61)
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    run = FakeRunner(RunResult(0, live_stream(exhausted), b""))
+    real_resolve = sensors.resolve_binary
+    samples = []
+
+    def clock():
+        return current
+
+    def probe_clock():
+        samples.append(current)
+        return current
+
+    def delayed_lookup(name):
+        nonlocal current
+        if current == NOW:
+            current = observed_at
+            sensors.collect_at(cfg, providers=["claude"], clock=clock)
+            run.result = RunResult(1, b"", b"")
+            current = resumed_at
+        return real_resolve(name)
+
+    monkeypatch.setattr(sensors, "resolve_binary", delayed_lookup)
+    monkeypatch.setattr(claude_probe, "_clock", probe_clock)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+
+    (report,), _ = sensors.collect_at(cfg, providers=["claude"], clock=clock)
+
+    assert len(run.calls) == 1
+    assert samples == [observed_at, resumed_at]
+    assert report.status is Status.STALE and "five_hour was at 100%" in report.reason
+    assert report.observed_at == observed_at and report.source == claude_probe.CACHE_SOURCE
+    cached = json.loads(cfg.claude_probe_state_file.read_text())
+    assert cached["observed_at"] == observed_at.timestamp()
+    assert cached["event"]["rate_limit_info"]["unifiedWindows"]["five_hour"]["utilization"] == 1.0
+
+
+def test_read_claude_uses_probe_and_cache_by_default(tmp_path, monkeypatch):
     run = FakeRunner(OK_RUN)
     monkeypatch.setattr(claude_probe, "run_command", run)
-    now = datetime.fromtimestamp(1796929060, UTC)
-    r = read_claude(make_cfg(tmp_path, claude_probe=True), now)
-    assert r.status is Status.OK and r.source.startswith("file:") and run.calls == []
-    forced = read_claude(make_cfg(tmp_path, claude_probe=True, claude_probe_force=True), now)
-    assert len(run.calls) == 1 and forced.status is Status.OK
+    cfg = make_cfg(tmp_path)
+
+    fresh = read_claude(cfg, NOW)
+    assert fresh.status is Status.OK and fresh.source == claude_probe.SOURCE
+    assert {w.name: w.used_percent for w in fresh.windows} == {"five_hour": 89, "seven_day": 82}
+
+    cached = read_claude(cfg, NOW + timedelta(minutes=10))
+    assert cached.status is Status.OK and cached.source == claude_probe.CACHE_SOURCE
+    assert cached.observed_at == NOW and len(run.calls) == 1
+
+
+def test_read_claude_disabled_ignores_cache_and_refresh(tmp_path, monkeypatch):
+    run = FakeRunner(OK_RUN)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path)
+    assert read_claude(cfg, NOW).status is Status.OK
+    assert cfg.claude_probe_state_file.is_file()
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("disabled Claude sensor read the probe cache")
+
+    monkeypatch.setattr(claude_probe, "load_cache", unexpected_read)
+    disabled = replace(cfg, claude_probe=False, claude_probe_force=True)
+    report = read_claude(disabled, NOW + timedelta(minutes=10))
+    assert report.status is Status.UNKNOWN and report.windows == ()
+    assert "[claude] probe = false" in report.reason and len(run.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -338,11 +439,11 @@ def test_read_claude_skips_probe_when_file_is_fresh(tmp_path, monkeypatch):
     ],
 )
 def test_unusable_attempt_record_means_no_probe(tmp_path, record, needle):  # F2
-    state = tmp_path / "state"
-    state.mkdir()
+    attempt = cache_file(tmp_path).with_suffix(".json.attempt")
+    attempt.parent.mkdir()
     if record == "future":
         record = json.dumps({"attempted_at": int((NOW + timedelta(hours=1)).timestamp())})
-    (state / "claude-probe.json.attempt").write_text(record)
+    attempt.write_text(record)
     run = FakeRunner(OK_RUN)
     r = probe(tmp_path, run)
     assert run.calls == [] and needle in r.reason
@@ -350,7 +451,8 @@ def test_unusable_attempt_record_means_no_probe(tmp_path, record, needle):  # F2
 
 def test_billing_state_is_reread_under_the_lock(tmp_path, monkeypatch):  # F2
     vetoed = {
-        "version": 1,
+        "version": claude_probe.CACHE_VERSION,
+        "fingerprint": claude_probe._fingerprint(claude_probe.probe_env(os.environ)),
         "observed_at": int(NOW.timestamp()) - 3600,
         "event": {
             "type": "rate_limit_event",
@@ -363,7 +465,7 @@ def test_billing_state_is_reread_under_the_lock(tmp_path, monkeypatch):  # F2
             },
         },
     }
-    state = tmp_path / "state" / "claude-probe.json"
+    state = cache_file(tmp_path)
     real_load = claude_probe.load_cache
     calls = []
 
@@ -381,7 +483,6 @@ def test_billing_state_is_reread_under_the_lock(tmp_path, monkeypatch):  # F2
 
 
 def test_cache_holds_only_normalized_data_with_private_mode(tmp_path):  # non-blocking note, F8
-    import os
     import stat
 
     old = os.umask(0o022)
@@ -389,63 +490,23 @@ def test_cache_holds_only_normalized_data_with_private_mode(tmp_path):  # non-bl
         probe(tmp_path, FakeRunner(OK_RUN))
     finally:
         os.umask(old)
-    for name in ("claude-probe.json", "claude-probe.json.attempt"):
-        path = tmp_path / "state" / name
+    state = cache_file(tmp_path)
+    for path in (state, state.with_suffix(".json.attempt")):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    text = (tmp_path / "state" / "claude-probe.json").read_text()
-    assert "session" not in text and "uuid" not in text
+    text = state.read_text()
+    assert "session" not in text and "uuid" not in text and str(tmp_path) not in text
     assert json.loads(text)["event"]["rate_limit_info"]["isUsingOverage"] is False
 
 
 def test_predictable_temp_name_fifo_does_not_block(tmp_path):  # F8
-    import os
     import time
 
-    state = tmp_path / "state"
-    state.mkdir()
-    os.mkfifo(state / f".claude-probe.json.attempt.{os.getpid()}.tmp")
+    state = cache_file(tmp_path)
+    state.parent.mkdir()
+    os.mkfifo(state.parent / f".{state.name}.attempt.{os.getpid()}.tmp")
     start = time.monotonic()
     assert probe(tmp_path, FakeRunner(OK_RUN)).status is Status.OK
     assert time.monotonic() - start < 2
-
-
-def test_select_keeps_a_fresh_exhausted_window_over_a_complete_lower_source():  # F3
-    file_r = report("file", window("five_hour", 100, 0, "file"), window("seven_day", 10, 60, "file"))
-    cache_r = report("cache", window("five_hour", 5, 1, "cache"), window("seven_day", 20, 1, "cache"))
-    r = claude.select([file_r, cache_r], NOW, MAX_AGE)
-    assert r.status is Status.OK
-    assert {w.name: w.used_percent for w in r.windows} == {"five_hour": 100, "seven_day": 20}
-
-
-def test_select_keeps_an_old_exhausted_window_until_its_reset():  # F3
-    old = report(
-        "file", window("five_hour", 100, 120, "file", resets_hours=2), window("seven_day", 10, 120, "file")
-    )
-    new = report("cache", window("five_hour", 5, 1, "cache"), window("seven_day", 20, 1, "cache"))
-    r = claude.select([old, new], NOW, MAX_AGE)
-    assert r.status is Status.STALE
-    assert {w.name: w.used_percent for w in r.windows}["five_hour"] == 100
-
-
-def test_select_keeps_overage_veto_while_its_limit_is_live():  # F3
-    cache_r = report(
-        "cache",
-        window("five_hour", 40, 30, "cache", resets_hours=-0.1),
-        window("seven_day", 100, 30, "cache", resets_hours=48),
-        details={"is_using_overage": True},
-        status=Status.STALE,
-    )
-    file_r = report("file", window("five_hour", 3, 0, "file"), window("seven_day", 50, 0, "file"))
-    r = claude.select([file_r, cache_r], NOW, MAX_AGE)
-    assert r.details["is_using_overage"] is True
-    assert {w.name: w.used_percent for w in r.windows}["seven_day"] == 100
-    newer_false = report(
-        "probe",
-        window("five_hour", 3, 0, "probe"),
-        window("seven_day", 50, 0, "probe"),
-        details={"is_using_overage": False},
-    )
-    assert claude.select([newer_false, cache_r], NOW, MAX_AGE).details["is_using_overage"] is False
 
 
 def test_overage_from_any_event_in_the_stream_is_kept():  # R3-3
@@ -476,17 +537,12 @@ def at(hours: float) -> int:
     return int((NOW + timedelta(hours=hours)).timestamp())
 
 
-def claude_plan(report):
-    merged = claude.select([report], NOW, MAX_AGE)
-    return plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": merged}, {}, [], {}, NOW)
+def claude_plan(report, now=NOW):
+    return plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": report}, {}, [], {}, now)
 
 
-def test_last_event_decides_and_a_stream_overage_veto_survives(tmp_path, monkeypatch):  # #9 r3, as on main
-    # At T a probe's first event has the healthy required windows, an extra window at 100% whose reset passed
-    # 120 s ago and isUsingOverage false; its last event has only the required windows and isUsingOverage true.
-    # The last event decides the windows, so the overage flag stays live until those windows reset. At T+901 s
-    # (cache older than max_age) a fresh status line file covers both required windows: the provider keeps the
-    # flag, the planner vetoes, and a forced refresh doesn't run a probe.
+def test_last_event_decides_and_a_stream_overage_veto_survives(tmp_path, monkeypatch):  # #9 r3
+    # The last event supplies the windows and their resets. The stale cache still guards probe spending.
     required = {
         "five_hour": {"utilization": 0.1, "resetsAt": at(2)},
         "seven_day": {"utilization": 0.2, "resetsAt": at(48)},
@@ -497,34 +553,166 @@ def test_last_event_decides_and_a_stream_overage_veto_survives(tmp_path, monkeyp
     last["rate_limit_info"]["isUsingOverage"] = True
     run = FakeRunner(RunResult(0, live_stream(first, last), b""))
     monkeypatch.setattr(claude_probe, "run_command", run)
-    cfg = make_cfg(tmp_path, claude_probe=True, max_age_seconds=900)
-    at_t = read_claude(cfg, NOW)  # no status line file yet, so the probe runs
-    assert len(run.calls) == 1 and at_t.status is Status.OK
-    assert {w.name for w in at_t.windows} == {"five_hour", "seven_day"}
-    assert at_t.details["is_using_overage"] is True
+
+    cfg = make_cfg(tmp_path)
+    fresh = read_claude(cfg, NOW)
+    assert len(run.calls) == 1 and fresh.status is Status.OK
+    assert {w.name for w in fresh.windows} == {"five_hour", "seven_day"}
+    decision = claude_plan(fresh)
+    assert decision.decision is Decision.VETO
+    assert decision.reasons == ("claude/opus: vendor reports usage is drawing on overage credits",)
 
     later = NOW + timedelta(seconds=901)
-    src = int(later.timestamp()) - 5
-    fresh = {
-        "five_hour": {"used_percentage": 10, "resets_at": at(2), "source_at": src},
-        "seven_day": {"used_percentage": 20, "resets_at": at(48), "source_at": src},
-    }
-    (tmp_path / "rl.json").write_text(json.dumps(fresh))
-    r = read_claude(cfg, later)
-    assert r.status is Status.OK and r.details["is_using_overage"] is True
-    p = plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": r}, {}, [], {}, later)
-    assert p.decision is Decision.VETO
-    assert p.reasons == ("claude/opus: vendor reports usage is drawing on overage credits",)
-    force_cfg = make_cfg(tmp_path, claude_probe=True, max_age_seconds=900, claude_probe_force=True)
-    forced = read_claude(force_cfg, later)
-    assert len(run.calls) == 1  # the overage veto keeps the forced refresh from probing
-    assert forced.details["is_using_overage"] is True
+    forced = read_claude(replace(cfg, claude_probe_force=True), later)
+    assert len(run.calls) == 1
+    assert forced.status is Status.STALE and forced.details["is_using_overage"] is True
+    assert "overage was in use" in forced.reason
+    assert claude_plan(forced, later).decision is Decision.HOLD
 
 
 HEALTHY = {
     "five_hour": {"utilization": 0.1, "resetsAt": at(1)},
     "seven_day": {"utilization": 0.2, "resetsAt": at(1)},
 }
+
+
+def test_failed_refresh_cache_replace_cannot_revive_previous_plan(tmp_path, monkeypatch):
+    run = FakeRunner(OK_RUN)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path)
+    state = cfg.claude_probe_state_file
+
+    initial = read_claude(cfg, NOW)
+    assert initial.windows[0].used_percent == 89 and state.is_file()
+    assert claude_plan(initial).decision is Decision.RUN
+
+    replace_file = os.replace
+    failed_replaces = []
+
+    def out_of_space(source, destination):
+        if Path(destination) == state:
+            failed_replaces.append(destination)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return replace_file(source, destination)
+
+    monkeypatch.setattr(os, "replace", out_of_space)
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    run.result = RunResult(0, live_stream(exhausted), b"")
+    refresh_time = NOW + timedelta(seconds=120)
+    refreshed = read_claude(replace(cfg, claude_probe_force=True), refresh_time)
+    assert claude_plan(refreshed, refresh_time).decision is Decision.VETO
+    assert failed_replaces == [state]
+
+    next_time = refresh_time + timedelta(seconds=1)
+    following = read_claude(cfg, next_time)
+    assert following.status is Status.UNKNOWN and len(run.calls) == 2
+    assert "cooldown" in following.reason
+    assert claude_plan(following, next_time).decision is Decision.HOLD
+
+
+def test_probe_skips_when_prior_cache_cannot_be_invalidated(tmp_path, monkeypatch):
+    run = FakeRunner(OK_RUN)
+    assert probe(tmp_path, run).status is Status.OK
+    state = cache_file(tmp_path)
+    unlink = Path.unlink
+
+    def deny_cache_unlink(path, *args, **kwargs):
+        if path == state:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", deny_cache_unlink)
+    stale = probe(tmp_path, run, now=NOW + timedelta(minutes=20))
+    assert stale.status is Status.STALE and len(run.calls) == 1
+    assert "cannot invalidate the prior probe reading" in stale.reason
+    assert state.is_file()
+
+
+@pytest.mark.parametrize(
+    ("key", "original", "new"),
+    [
+        ("CLAUDE_CONFIG_DIR", "~/profile", "~/profile/"),
+        ("CLAUDE_CONFIG_DIR", "./profile", ""),
+        ("HOME", "alias/..", "."),
+        ("HOME", None, ""),
+    ],
+    ids=["raw-config-dir", "explicit-to-empty", "raw-home", "unset-vs-empty-home"],
+)
+def test_changed_environment_holds_until_probe_replaces_cache(tmp_path, monkeypatch, key, original, new):
+    run = FakeRunner(OK_RUN)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path, max_age_seconds=1800)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "./profile")
+    if original is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, original)
+
+    initial = read_claude(cfg, NOW)
+    assert claude_plan(initial).decision is Decision.RUN
+    assert len(run.calls) == 1 and run.calls[0][2].get(key) == original
+
+    monkeypatch.setenv(key, new)
+    switched_at = NOW + timedelta(seconds=1)
+    switched = read_claude(cfg, switched_at)
+    assert switched.status is Status.UNKNOWN and "different Claude environment" in switched.reason
+    assert "900s cooldown" in switched.reason and claude_plan(switched, switched_at).decision is Decision.HOLD
+    assert len(run.calls) == 1
+
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    run.result = RunResult(0, live_stream(exhausted), b"")
+    deadline = NOW + timedelta(seconds=cfg.claude_probe_min_interval_seconds)
+    updated = read_claude(cfg, deadline)
+    assert claude_plan(updated, deadline).decision is Decision.VETO
+    assert len(run.calls) == 2
+    assert run.calls[1][2].get(key) == (None if key == "CLAUDE_CONFIG_DIR" and new == "" else new)
+    assert {path.name for path in tmp_path.glob("probe*")} == {
+        "probe.json",
+        "probe.json.attempt",
+        "probe.json.lock",
+    }
+
+    later = deadline + timedelta(seconds=1)
+    cached = read_claude(cfg, later)
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == deadline
+    assert claude_plan(cached, later).decision is Decision.VETO
+
+    if original is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, original)
+    returned = read_claude(cfg, later)
+    assert returned.status is Status.UNKNOWN and "different Claude environment" in returned.reason
+    assert claude_plan(returned, later).decision is Decision.HOLD and len(run.calls) == 2
+
+
+def test_empty_and_unset_profile_reuse_one_reading(tmp_path, monkeypatch):
+    run = FakeRunner(OK_RUN)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path)
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    assert read_claude(cfg, NOW).status is Status.OK
+    assert len(run.calls) == 1 and "CLAUDE_CONFIG_DIR" not in run.calls[0][2]
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    cached = read_claude(cfg, NOW + timedelta(seconds=1))
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == NOW
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    assert read_claude(cfg, NOW + timedelta(seconds=2)) == cached
+    assert len(run.calls) == 1
+
+
+def test_last_event_missing_a_required_window_keeps_reading_stale(tmp_path):
+    run = FakeRunner(RunResult(0, fixture_bytes("claude", "probe_partial_windows.jsonl"), b""))
+    partial = probe(tmp_path, run)
+    assert partial.status is Status.STALE and partial.reason == "no fresh seven_day window"
+    assert [window.name for window in partial.windows] == ["five_hour"]
+    assert claude_plan(partial).decision is Decision.HOLD
+
+    cached = probe(tmp_path, run, now=NOW + timedelta(minutes=5))
+    assert len(run.calls) == 1 and cached.status is Status.STALE
+    assert cached.source == claude_probe.CACHE_SOURCE and "no fresh seven_day window" in cached.reason
 
 
 @pytest.mark.parametrize(
@@ -547,5 +735,5 @@ def test_a_malformed_event_makes_the_whole_stream_unknown(tmp_path, events, need
     report = probe(tmp_path, FakeRunner(RunResult(0, live_stream(*events), b"")))
     assert report.status is Status.UNKNOWN and report.windows == ()
     assert needle in report.reason
-    assert not (tmp_path / "state" / "claude-probe.json").exists()  # nothing cached
+    assert not cache_file(tmp_path).exists()  # nothing cached
     assert claude_plan(report).decision is Decision.HOLD

@@ -19,13 +19,13 @@ def test_full_config(tmp_path):
     path = tmp_path / "c.toml"
     path.write_text(
         "max_age_seconds = 60\n"
-        '[claude]\nrate_limits_file = "~/x.json"\n'
+        "[claude]\nprobe = false\n"
         '[codex]\nbinary = "/usr/bin/codex"\ntimeout_seconds = 5\n'
         '[gemini]\nbinary = "agy2"\ntimeout_seconds = 7.5\n'
     )
     cfg = load_config(path)
     assert cfg.max_age_seconds == 60
-    assert cfg.claude_rate_limits_file == Path("~/x.json").expanduser()
+    assert cfg.claude_probe is False
     assert (cfg.codex_binary, cfg.codex_timeout_seconds) == ("/usr/bin/codex", 5)
     assert (cfg.gemini_binary, cfg.gemini_timeout_seconds) == ("agy2", 7.5)
 
@@ -41,7 +41,6 @@ def test_full_config(tmp_path):
         ({"max_age_seconds": float("nan")}, "finite positive"),  # B7
         ({"codex": {"timeout_seconds": float("inf")}}, "finite positive"),  # B7
         ({"max_age_seconds": 10**400}, "finite positive"),
-        ({"claude": {"rate_limits_file": ""}}, "non-empty"),
     ],
 )
 def test_invalid_config(data, needle):
@@ -67,7 +66,7 @@ def test_resolve_binary_paths(tmp_path):
 
 def test_claude_probe_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
-    assert Config().claude_probe is False
+    assert Config().claude_probe is True
     assert Config().claude_probe_state_file == tmp_path / "xdg" / "quota-router" / "claude-probe.json"
     cfg = parse_config(
         {

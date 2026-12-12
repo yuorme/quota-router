@@ -7,8 +7,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 from ..config import Config, resolve_binary
-from ..model import ProviderReport, Status, finalize, unknown
-from . import claude, claude_probe, codex, gemini
+from ..model import ProviderReport, finalize, unknown
+from . import claude_probe, codex, gemini
 
 PROVIDERS = ("claude", "codex", "gemini")
 
@@ -16,12 +16,10 @@ Sensor = Callable[[Config, datetime], ProviderReport]
 
 
 def read_claude(cfg: Config, now: datetime) -> ProviderReport:
-    """Status line file, plus the opt-in probe. The probe only runs when the file isn't ok (or on --refresh)."""
-    from_file = claude.read(cfg.claude_rate_limits_file, now=now, max_age_seconds=cfg.max_age_seconds)
-    file_only = claude.select([from_file], now, cfg.max_age_seconds)
+    """Read Claude's rate limits from the probe or its cache."""
     if not cfg.claude_probe:
-        return file_only
-    from_probe = claude_probe.read(
+        return unknown("claude", claude_probe.SOURCE, "Claude probe disabled by [claude] probe = false")
+    return claude_probe.read(
         binary=resolve_binary(cfg.claude_binary),
         model=cfg.claude_probe_model,
         timeout=cfg.claude_timeout_seconds,
@@ -29,11 +27,8 @@ def read_claude(cfg: Config, now: datetime) -> ProviderReport:
         min_interval_seconds=cfg.claude_probe_min_interval_seconds,
         now=now,
         max_age_seconds=cfg.max_age_seconds,
-        known=[from_file],
-        allow_run=file_only.status is not Status.OK,
         force=cfg.claude_probe_force,
     )
-    return claude.select([from_file, from_probe], now, cfg.max_age_seconds)
 
 
 def read_codex(cfg: Config, now: datetime) -> ProviderReport:
