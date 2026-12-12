@@ -223,11 +223,17 @@ class CachedReading:
 
 
 def _profile_state_file(base: Path, config_dir: Path | None) -> Path:
-    """Key the cache, attempt and lock files by the resolved Claude configuration directory."""
+    """Base path for state shared by logins using the same Claude configuration directory."""
     if config_dir is None:
         config_dir = (Path.home() / ".claude").resolve()
     profile_id = hashlib.sha256(os.fsencode(config_dir)).hexdigest()
     return base.with_stem(f"{base.stem}.{profile_id}")
+
+
+def _reading_file(directory_state: Path, *, configured: bool) -> Path:
+    # An explicit CLAUDE_CONFIG_DIR can select a different Keychain login at the same path.
+    login = "configured" if configured else "default"
+    return directory_state.with_stem(f"{directory_state.stem}.{login}")
 
 
 def _not_future(t: datetime, now: datetime) -> bool:
@@ -318,7 +324,8 @@ def read(
     if configured_dir:
         config_dir = (Path(cwd) / Path(configured_dir).expanduser()).resolve()
         env["CLAUDE_CONFIG_DIR"] = str(config_dir)
-    state_file = _profile_state_file(state_file, config_dir)
+    directory_state = _profile_state_file(state_file, config_dir)
+    cache_path = _reading_file(directory_state, configured=configured_dir is not None)
 
     def cached_view(cached: CachedReading | None) -> ProviderReport:
         if cached is None:
@@ -338,16 +345,16 @@ def read(
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; probe skipped: {why}")
 
-    cached_report = cached_view(load_cache(state_file, now))
+    cached_report = cached_view(load_cache(cache_path, now))
     if cached_report.status is Status.OK and not force:
         return cached_report
     if binary is None:
         return without_probe(cached_report, "claude binary not found; install Claude Code or set [claude] binary")
 
-    lock_path = state_file.with_name(state_file.name + ".lock")
-    attempt_path = state_file.with_name(state_file.name + ".attempt")
+    lock_path = directory_state.with_name(directory_state.name + ".lock")
+    attempt_path = directory_state.with_name(directory_state.name + ".attempt")
     try:
-        state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        directory_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK, 0o600)
     except OSError as e:
         return without_probe(cached_report, f"cannot use the probe state directory ({e.strerror})")
@@ -357,7 +364,7 @@ def read(
         except OSError:
             return without_probe(cached_report, "another probe is running")
         # Everything that decides whether to spend is re-read under the lock: another process may have probed.
-        cached = load_cache(state_file, now)
+        cached = load_cache(cache_path, now)
         cached_report = cached_view(cached)
         if cached_report.status is Status.OK and not force:
             return cached_report
@@ -379,17 +386,17 @@ def read(
         # Invalidate before launching, while the lock is held. A new reading might supersede the old
         # one when the filesystem can no longer publish it.
         try:
-            state_file.unlink(missing_ok=True)
+            cache_path.unlink(missing_ok=True)
         except OSError as e:
             return without_probe(cached_report, f"cannot invalidate the prior probe reading ({e.strerror})")
         result = (run or run_command)(probe_argv(binary, model), timeout, cwd=cwd, env=env)
         report, event = parse_run(result, now=now, max_age_seconds=max_age_seconds)
         if event is not None:
-            save_cache(state_file, event, now)
+            save_cache(cache_path, event, now)
             return report
         if cached is None or cached_report.status is Status.UNKNOWN:
             return report
-        save_cache(state_file, cached.event, cached.observed_at)
+        save_cache(cache_path, cached.event, cached.observed_at)
         if cached_report.status is Status.OK:
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; new probe failed: {report.reason}")

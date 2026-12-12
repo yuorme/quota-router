@@ -142,10 +142,12 @@ Guards on spending:
   window resets if none were at 100%.
 
 `probe_state_file` sets the base path for cache files. A suffix derived from the resolved `CLAUDE_CONFIG_DIR`
-(default `~/.claude`) scopes the cache, attempt record and lock to the active profile. The first read after
-upgrading starts with an empty profile cache. Cache files store the observation time, normalized windows and
-billing flags with mode 0600. If a probe is blocked or fails, the sensor can use the last valid reading for
-that profile. If a probe succeeds but its result cannot be saved, later reads wait for a usable reading.
+(default `~/.claude`) scopes the attempt record and lock to the directory. The first read after upgrading
+starts with an empty profile cache. Cache files store the observation time, normalized windows and billing
+flags with mode 0600. Cached readings distinguish unset and explicit `CLAUDE_CONFIG_DIR` even at the same
+path, so switching logins during cooldown yields `unknown` if the selected login has no usable reading.
+If a probe is blocked or fails, the sensor can use the last valid reading for that login. If a probe succeeds
+but its result cannot be saved, later reads wait for a usable reading.
 
 **Credentials.** The official `claude` CLI handles its own stored login and contacts Anthropic. quota-router
 passes an environment limited to `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`,

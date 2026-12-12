@@ -26,8 +26,12 @@ def default_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
-def cache_file(tmp_path):
+def directory_state_file(tmp_path):
     return claude_probe._profile_state_file(tmp_path / "state" / "claude-probe.json", None)
+
+
+def cache_file(tmp_path):
+    return claude_probe._reading_file(directory_state_file(tmp_path), configured=False)
 
 
 def stream(name: str, now=NOW):
@@ -187,7 +191,7 @@ def test_refresh_honors_a_60s_floor(tmp_path):  # B2
 def test_held_lock_means_no_probe(tmp_path, monkeypatch, explicit_default):  # B2
     import fcntl
 
-    state = cache_file(tmp_path)
+    state = directory_state_file(tmp_path)
     if explicit_default:
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
     state.parent.mkdir()
@@ -277,7 +281,7 @@ def test_invalid_cache_is_ignored_and_does_not_block_a_probe(tmp_path, mutate):
     data = json.loads(state.read_text())
     mutate(data)
     state.write_text(json.dumps(data))
-    state.with_suffix(".json.attempt").unlink()
+    directory_state_file(tmp_path).with_suffix(".json.attempt").unlink()
     r = probe(tmp_path, run, now=NOW + timedelta(seconds=5))
     assert len(run.calls) == 2 and r.source == claude_probe.SOURCE
 
@@ -312,7 +316,8 @@ def test_read_claude_disabled_ignores_cache_and_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(claude_probe, "run_command", run)
     cfg = make_cfg(tmp_path)
     assert read_claude(cfg, NOW).status is Status.OK
-    assert claude_probe._profile_state_file(cfg.claude_probe_state_file, None).is_file()
+    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    assert claude_probe._reading_file(directory_state, configured=False).is_file()
 
     def unexpected_read(*args, **kwargs):
         pytest.fail("disabled Claude sensor read the probe cache")
@@ -333,7 +338,7 @@ def test_read_claude_disabled_ignores_cache_and_refresh(tmp_path, monkeypatch):
     ],
 )
 def test_unusable_attempt_record_means_no_probe(tmp_path, record, needle):  # F2
-    attempt = cache_file(tmp_path).with_suffix(".json.attempt")
+    attempt = directory_state_file(tmp_path).with_suffix(".json.attempt")
     attempt.parent.mkdir()
     if record == "future":
         record = json.dumps({"attempted_at": int((NOW + timedelta(hours=1)).timestamp())})
@@ -384,7 +389,7 @@ def test_cache_holds_only_normalized_data_with_private_mode(tmp_path):  # non-bl
     finally:
         os.umask(old)
     state = cache_file(tmp_path)
-    for path in (state, state.with_suffix(".json.attempt")):
+    for path in (state, directory_state_file(tmp_path).with_suffix(".json.attempt")):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     text = state.read_text()
     assert "session" not in text and "uuid" not in text
@@ -394,7 +399,7 @@ def test_cache_holds_only_normalized_data_with_private_mode(tmp_path):  # non-bl
 def test_predictable_temp_name_fifo_does_not_block(tmp_path):  # F8
     import time
 
-    state = cache_file(tmp_path)
+    state = directory_state_file(tmp_path)
     state.parent.mkdir()
     os.mkfifo(state.parent / f".{state.name}.attempt.{os.getpid()}.tmp")
     start = time.monotonic()
@@ -473,7 +478,8 @@ def test_failed_refresh_cache_replace_cannot_revive_previous_plan(tmp_path, monk
     run = FakeRunner(OK_RUN)
     monkeypatch.setattr(claude_probe, "run_command", run)
     cfg = make_cfg(tmp_path)
-    state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    state = claude_probe._reading_file(directory_state, configured=False)
 
     initial = read_claude(cfg, NOW)
     assert initial.windows[0].used_percent == 89 and state.is_file()
@@ -521,7 +527,7 @@ def test_probe_skips_when_prior_cache_cannot_be_invalidated(tmp_path, monkeypatc
     assert state.is_file()
 
 
-def test_default_profile_spellings_share_cache_and_cooldown(tmp_path, monkeypatch):
+def test_file_backed_profile_spellings_share_lock_cooldown_state(tmp_path, monkeypatch):
     profile = tmp_path / "resolved-profile"
     profile.mkdir()
     default_dir = tmp_path / ".claude"
@@ -536,13 +542,14 @@ def test_default_profile_spellings_share_cache_and_cooldown(tmp_path, monkeypatc
     run.result = RunResult(0, live_stream(exhausted), b"")
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(default_dir))
-    cached = read_claude(cfg, NOW + timedelta(seconds=1))
-    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == NOW
+    switched_at = NOW + timedelta(seconds=1)
+    switched = read_claude(cfg, switched_at)
+    assert switched.status is Status.UNKNOWN and claude_plan(switched, switched_at).decision is Decision.HOLD
     assert len(run.calls) == 1
 
     deadline = NOW + timedelta(seconds=cfg.claude_probe_min_interval_seconds)
     early = read_claude(cfg, deadline - timedelta(seconds=1))
-    assert early.status is Status.STALE and "900s cooldown" in early.reason
+    assert early.status is Status.UNKNOWN and "900s cooldown" in early.reason
     assert len(run.calls) == 1
 
     updated = read_claude(cfg, deadline)
@@ -552,9 +559,50 @@ def test_default_profile_spellings_share_cache_and_cooldown(tmp_path, monkeypatc
     monkeypatch.delenv("CLAUDE_CONFIG_DIR")
     returned_at = deadline + timedelta(seconds=1)
     returned = read_claude(cfg, returned_at)
-    assert returned.source == claude_probe.CACHE_SOURCE and returned.observed_at == deadline
+    assert returned.source == claude_probe.CACHE_SOURCE and returned.observed_at == NOW
     assert len(run.calls) == 2
-    assert claude_plan(returned, returned_at).decision is Decision.VETO
+    assert claude_plan(returned, returned_at).decision is Decision.HOLD
+
+
+def test_same_directory_keychain_logins_reuse_only_their_own_readings(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, max_age_seconds=1800)
+    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    default_login = FakeRunner(OK_RUN)
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    configured_login = FakeRunner(RunResult(0, live_stream(exhausted), b""))
+
+    def run_for_login(argv, timeout, *, cwd, env):
+        login = configured_login if "CLAUDE_CONFIG_DIR" in env else default_login
+        return login(argv, timeout, cwd=cwd, env=env)
+
+    monkeypatch.setattr(claude_probe, "run_command", run_for_login)
+    initial = read_claude(cfg, NOW)
+    assert claude_plan(initial).decision is Decision.RUN
+    default_cache = claude_probe._reading_file(directory_state, configured=False)
+    directory_state.write_bytes(default_cache.read_bytes())  # old reading whose login is ambiguous
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    switched_at = NOW + timedelta(seconds=1)
+    switched = read_claude(cfg, switched_at)
+    assert switched.status is Status.UNKNOWN and "900s cooldown" in switched.reason
+    assert claude_plan(switched, switched_at).decision is Decision.HOLD
+    assert len(default_login.calls) == 1 and not configured_login.calls
+
+    deadline = NOW + timedelta(seconds=cfg.claude_probe_min_interval_seconds)
+    updated = read_claude(cfg, deadline)
+    assert claude_plan(updated, deadline).decision is Decision.VETO
+    assert len(configured_login.calls) == 1
+
+    # The two identities now have fresh readings with opposite planner verdicts.
+    cached_at = deadline + timedelta(seconds=1)
+    cached = read_claude(cfg, cached_at)
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == deadline
+    assert claude_plan(cached, cached_at).decision is Decision.VETO
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    cached = read_claude(cfg, cached_at)
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == NOW
+    assert claude_plan(cached, cached_at).decision is Decision.RUN
+    assert len(default_login.calls) == len(configured_login.calls) == 1
 
 
 def test_shared_state_uses_only_active_profile_readings(tmp_path, monkeypatch):
@@ -565,7 +613,8 @@ def test_shared_state_uses_only_active_profile_readings(tmp_path, monkeypatch):
     initial = read_claude(cfg, NOW)
     assert claude_plan(initial).decision is Decision.RUN
     assert "CLAUDE_CONFIG_DIR" not in run.calls[0][2]
-    default_cache = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    default_cache = claude_probe._reading_file(directory_state, configured=False)
     cfg.claude_probe_state_file.write_bytes(default_cache.read_bytes())  # old, unscoped cache
 
     profile = tmp_path / "other-profile"
