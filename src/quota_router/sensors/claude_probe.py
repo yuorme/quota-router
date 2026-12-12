@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import tempfile
@@ -221,6 +222,16 @@ class CachedReading:
     event: dict
 
 
+def _profile_state_file(base: Path, config_dir: Path | None) -> Path:
+    """Keep cache, attempt and lock files separate for each Claude configuration directory."""
+    if config_dir is None:
+        identity = b"default:" + os.fsencode((Path.home() / ".claude").resolve())
+    else:
+        identity = b"configured:" + os.fsencode(config_dir)
+    profile_id = hashlib.sha256(identity).hexdigest()
+    return base.with_stem(f"{base.stem}.{profile_id}")
+
+
 def _not_future(t: datetime, now: datetime) -> bool:
     return (t - now).total_seconds() <= CLOCK_SKEW_SECONDS
 
@@ -251,7 +262,7 @@ def save_cache(path: Path, event: dict, observed_at: datetime) -> None:
         "observed_at": int(observed_at.timestamp()),
         "event": normalized_event(event),
     }
-    with contextlib.suppress(OSError):  # the attempt record already limits spend; the reading is still returned
+    with contextlib.suppress(OSError):  # the old file is already invalidated; the caller still has the reading
         _write_json(path, payload)
 
 
@@ -302,10 +313,18 @@ def read(
 ) -> ProviderReport:
     """Return a fresh probe when allowed and safe, else the validated cached reading."""
 
-    def cached_view() -> ProviderReport | None:
-        cached = load_cache(state_file, now)
+    cwd = tempfile.gettempdir()
+    env = probe_env(os.environ)
+    configured_dir = env.get("CLAUDE_CONFIG_DIR")
+    config_dir = None
+    if configured_dir:
+        config_dir = (Path(cwd) / Path(configured_dir).expanduser()).resolve()
+        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
+    state_file = _profile_state_file(state_file, config_dir)
+
+    def cached_view(cached: CachedReading | None) -> ProviderReport:
         if cached is None:
-            return None
+            return unknown(PROVIDER, CACHE_SOURCE, "no cached probe reading")
         return parse_event(
             cached.event,
             source=CACHE_SOURCE,
@@ -314,15 +333,15 @@ def read(
             max_age_seconds=max_age_seconds,
         )
 
-    def without_probe(cached_report: ProviderReport | None, why: str) -> ProviderReport:
-        if cached_report is None or cached_report.status is Status.UNKNOWN:
+    def without_probe(cached_report: ProviderReport, why: str) -> ProviderReport:
+        if cached_report.status is Status.UNKNOWN:
             return unknown(PROVIDER, SOURCE, f"no probe reading: {why}")
         if cached_report.status is Status.OK:
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; probe skipped: {why}")
 
-    cached_report = cached_view()
-    if cached_report is not None and cached_report.status is Status.OK and not force:
+    cached_report = cached_view(load_cache(state_file, now))
+    if cached_report.status is Status.OK and not force:
         return cached_report
     if binary is None:
         return without_probe(cached_report, "claude binary not found; install Claude Code or set [claude] binary")
@@ -340,10 +359,11 @@ def read(
         except OSError:
             return without_probe(cached_report, "another probe is running")
         # Everything that decides whether to spend is re-read under the lock: another process may have probed.
-        cached_report = cached_view()
-        if cached_report is not None and cached_report.status is Status.OK and not force:
+        cached = load_cache(state_file, now)
+        cached_report = cached_view(cached)
+        if cached_report.status is Status.OK and not force:
             return cached_report
-        veto = _veto(cached_report, now) if cached_report is not None else None
+        veto = _veto(cached_report, now)
         if veto:
             return without_probe(cached_report, f"{veto}; a probe would be billed as extra usage")
         last, problem = _last_attempt(attempt_path, now)
@@ -352,21 +372,26 @@ def read(
         cooldown = FORCE_FLOOR_SECONDS if force else min_interval_seconds
         if last is not None and (now - last).total_seconds() < cooldown:
             return without_probe(
-                cached_report, f"last attempt at {last:%H:%M:%S}Z is within the {int(cooldown)}s cooldown"
+                cached_report, f"last attempt at {last:%H:%M:%S}Z is within the {cooldown:g}s cooldown"
             )
         try:
-            _write_json(attempt_path, {"attempted_at": int(now.timestamp())})
+            _write_json(attempt_path, {"attempted_at": now.timestamp()})
         except OSError as e:
             return without_probe(cached_report, f"cannot record the probe attempt ({e.strerror})")
-        result = (run or run_command)(
-            probe_argv(binary, model), timeout, cwd=tempfile.gettempdir(), env=probe_env(os.environ)
-        )
+        # Invalidate before launching, while the lock is held. A new reading might supersede the old
+        # one when the filesystem can no longer publish it.
+        try:
+            state_file.unlink(missing_ok=True)
+        except OSError as e:
+            return without_probe(cached_report, f"cannot invalidate the prior probe reading ({e.strerror})")
+        result = (run or run_command)(probe_argv(binary, model), timeout, cwd=cwd, env=env)
         report, event = parse_run(result, now=now, max_age_seconds=max_age_seconds)
         if event is not None:
             save_cache(state_file, event, now)
             return report
-        if cached_report is None or cached_report.status is Status.UNKNOWN:
+        if cached is None or cached_report.status is Status.UNKNOWN:
             return report
+        save_cache(state_file, cached.event, cached.observed_at)
         if cached_report.status is Status.OK:
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; new probe failed: {report.reason}")
