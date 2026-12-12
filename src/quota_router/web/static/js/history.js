@@ -492,11 +492,12 @@ function draw() {
   const list = selectSeries(all, current.key).map((s) => {
     // A new status may arrive before the matching history response.
     if (!s.projection) return s;
+    const start = parseTime(s.projection.from[0]) / 1000;
     const end = parseTime(s.projection.to[0]) / 1000;
     // History drops fractional seconds, while the status deadline retains vendor precision.
     const matches = reported.some((r) => r.provider === s.provider && r.group === (s.group ?? null) &&
       r.window === s.window && Math.floor(r.t) === end);
-    return matches ? s : { ...s, projection: null };
+    return start < end && matches ? s : { ...s, projection: null };
   });
   if (!list.length && !upcoming.length) {
     chartNode.append(el("div", { class: "chart-empty", text: "No readings in this range yet." }));

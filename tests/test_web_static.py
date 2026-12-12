@@ -1456,36 +1456,25 @@ def test_history_coincident_and_nearby_resets_share_tooltip_and_interleave_color
     assert all(label in out["tooltip"] for label in ("AGY-Gemini 5H", "AGY-Claude 5H", "Claude 5H resets"))
 
 
-def test_plans_why_uses_pool_and_window_display_names(tmp_path: Path) -> None:
+def test_plans_why_renders_reasons_verbatim(tmp_path: Path) -> None:
+    reasons = [
+        "gemini/gemini-4-neon: gemini reports no windows in group 'Gemini Models'",
+        "windows[0] weekly at 100%",
+        "configured window seven_day is not in the reading",
+        "codex/sol: configured window weekly (orchestrator floor) is not in the reading; "
+        "configured window weekly is not in the reading extra is not in the reading",
+    ]
     out = run_page(
         tmp_path,
-        """
-        const reasons = ["Gemini Models", "Claude and GPT models"].map((group) =>
-          `gemini/gemini-4-neon: gemini reports no windows in group '${group}'`);
-        reasons.push("windows[0] weekly at 100%", "configured window seven_day is not in the reading",
-          "windows[2] five_hour reset", "no weekly window", "no fresh five_hour, seven_day window",
-          "missing its weekly bucket", "five_hour was at 100%");
-        const plans = [{role: "coder", decision: "hold", reasons}];
-        routes["GET /api/status"] = () => ({now: NOW, providers: [], plans});
+        f"""
+        const plans = [{{role: "coder", decision: "hold", reasons: {json.dumps(reasons)}}}];
+        routes["GET /api/status"] = () => ({{now: NOW, providers: [], plans}});
         await loadPage();
-        out.why = byId("plans").querySelector("details").textContent;
+        const why = byId("plans").querySelector("details");
+        out.reasons = why.querySelectorAll("li").map((item) => item.textContent);
         """,
     )
-    assert all(
-        f"gemini/gemini-4-neon: {pool} reports no windows" in out["why"] for pool in ("AGY-Gemini", "AGY-Claude")
-    )
-    assert all(
-        s in out["why"]
-        for s in (
-            "windows[0] 7D",
-            "window 7D",
-            "windows[2] 5H",
-            "no 7D window",
-            "no fresh 5H, 7D window",
-            "missing its 7D bucket",
-            "5H was at 100%",
-        )
-    )
+    assert out["reasons"] == reasons
 
 
 def test_settings_audit_and_ledger_use_dashboard_window_labels(tmp_path: Path) -> None:
@@ -1563,24 +1552,25 @@ def test_new_history_after_failed_status_poll_advances_chart_time(tmp_path: Path
     assert "Claude 7D resets" in out["caption"] and "in 1h 00m" in out["caption"]
 
 
-def test_only_exact_configured_window_keys_are_abbreviated(tmp_path: Path) -> None:
-    keys = [
-        "weekly-extra",
-        "five_hour.extra",
-        "weekly special",
-        "no weekly window",
-        "seven_day",
-        "weekly (orchestrator floor)",
-    ]
-    out = run_node(
+def test_history_omits_projection_when_endpoints_serialize_to_same_second(tmp_path: Path) -> None:
+    out = run_chart_page(
         tmp_path,
-        f"""
-        out.reasons = {json.dumps(keys)}.map((name) =>
-          fmt.reasonLabel(`configured window ${{name}} is not in the reading`));
+        """
+        const from = [NOW, 20], to = [NOW, 80];
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{provider: "claude", status: "ok",
+          windows: [{name: "five_hour", used_percent: 20, resets_at: "2026-12-10T20:00:00.500000Z"}]}]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
+          points: [from], projection: {from, to, basis_hours: 1}}]});
+        await loadPage();
+        const {paths, labels} = canvas(usagePlot());
+        out.finite = paths.every((p) => p.path.every((point) => point.every(Number.isFinite)));
+        out.labels = labels;
+        out.caption = byId("history-caption").textContent;
         """,
     )
-    expected = [*keys[:-2], "7D", "7D (orchestrator floor)"]
-    assert out["reasons"] == [f"configured window {name} is not in the reading" for name in expected]
+    assert out["finite"]
+    assert "80% at reset" not in out["labels"]
+    assert "reaches 80% at its reset" not in out["caption"]
 
 
 def test_older_range_and_status_replies_cannot_rewind_history(tmp_path: Path) -> None:

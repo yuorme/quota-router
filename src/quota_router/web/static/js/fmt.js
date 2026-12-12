@@ -97,26 +97,13 @@ export function windowLabel(w) {
   return Object.hasOwn(WINDOW_LABELS, w) ? WINDOW_LABELS[w] : w;
 }
 
-// In prose, translate window references while preserving model ids, user notes and configuration keys.
-export function reasonLabel(reason) {
-  // A custom configured key can contain spaces, punctuation, or words that themselves look like a reason.
-  return reason.split(/(configured window .*? is not in the reading)/s).map(reasonPartLabel).join("");
-}
-
-function reasonPartLabel(part) {
-  if (part.startsWith("configured window ")) {
-    return part.replace(/^configured window (five_hour|weekly|seven_day)(?= (?:\(orchestrator floor\) )?is not in the reading$)/,
-      (_, name) => `configured window ${windowLabel(name)}`);
-  }
-  return part
+export function providerReasonLabel(reason) {
+  return reason
     .replace(/(windows\[\d+\] )(five_hour|weekly|seven_day)(?=\s|[,);]|$)/g,
       (_, prefix, name) => prefix + windowLabel(name))
     .replace(/(no fresh |missing its )([\w, ]+?)( window| bucket)\b/g,
       (_, prefix, names, suffix) => prefix + names.split(", ").map(windowLabel).join(", ") + suffix)
-    .replace(/\b(five_hour|seven_day)(?= was at 100%)/g, windowLabel)
-    .replace(/\bno weekly window\b/g, "no 7D window")
-    .replace(/gemini reports no windows in group '(Gemini Models|Claude and GPT models)'/g,
-      (_, group) => `${groupName("gemini", group)} reports no windows`);
+    .replace(/\b(five_hour|seven_day)(?= was at 100%)/g, windowLabel);
 }
 
 export function settingLabel(key) {

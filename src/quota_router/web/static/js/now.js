@@ -13,7 +13,7 @@ import {
   pct,
   providerClass,
   providerName,
-  reasonLabel,
+  providerReasonLabel,
   sourceName,
   statusBadge,
   swatch,
@@ -109,7 +109,7 @@ function providerBlock(p, settings) {
   }
 
   const block = el("article", { class: "provider", attrs: { "aria-label": providerName(p.provider) } }, head);
-  if (p.reason) block.append(el("p", { class: "provider-reason", text: reasonLabel(p.reason) }));
+  if (p.reason) block.append(el("p", { class: "provider-reason", text: providerReasonLabel(p.reason) }));
   if (veto.length && !allowCredits(settings, p.provider)) {
     block.append(el("p", { class: "provider-reason", text: `Veto: ${veto.join("; ")}.` }));
   }
@@ -195,7 +195,7 @@ function planItem(plan, updating) {
         "details",
         {},
         el("summary", { text: `Why (${reasons.length})` }),
-        el("ul", {}, reasons.map((r) => el("li", { text: reasonLabel(r) }))),
+        el("ul", {}, reasons.map((r) => el("li", { text: r }))),
       ),
     );
   }
