@@ -1,7 +1,6 @@
 """The advisory pace signal (pace.py): worked examples, thresholds, targets, thin data and the read-only store."""
 
 import sqlite3
-from dataclasses import replace
 from datetime import timedelta
 
 import pytest
@@ -214,10 +213,16 @@ def test_count_and_span_apply_to_the_live_window_only():
     assert a.pace.readings == 3 and a.pace.basis_hours == 10
 
 
-def test_reset_jitter_within_an_hour_is_the_same_window():
-    jitter = [timedelta(minutes=50 * (i % 2)) for i in range(73)]
-    pts = [replace(p, resets_at=p.resets_at + d) for p, d in zip(readings(40, 72, 96), jitter, strict=True)]
-    assert assess_one(pts, report(40, 96)).pace.readings == len(pts)
+@pytest.mark.parametrize("shift", [timedelta(minutes=30), timedelta(seconds=1)], ids=["free_reset", "correction"])
+def test_pace_uses_only_the_suffix_with_the_exact_live_reset(shift):
+    live_reset = h(156)
+    points = [
+        Point("claude", None, "seven_day", h(-12) - timedelta(minutes=10), 1, live_reset - shift),
+        Point("claude", None, "seven_day", h(-12), 2, live_reset - shift),
+        Point("claude", None, "seven_day", NOW, 3, live_reset),
+    ]
+    a = assess_one(points, report(3, 156))
+    assert a.pace is None and a.note == "1 recorded reading(s) since the last reset; pace needs 3"
 
 
 def test_a_configured_min_hours_below_the_web_floor_applies():

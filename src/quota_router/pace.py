@@ -4,7 +4,7 @@ The pure core is `assess()`. It takes the recorded history points, the live repo
 the free-reset inventory, the `[pace]` settings and `now`, and returns one Assessment per window it can pace:
 `weekly`, `seven_day` and `five_hour` windows of `ok` reports. The fit is `history.fit` (the dashboard's
 projection, unclamped above) over the recorded readings of the live window since its last reset (the latest
-readings whose reset time is the live one's, within RESET_MATCH), and it is projected from the live reading:
+readings whose reset time exactly matches the live window's), and it is projected from the live reading:
 
     projected = max(used, used + slope * hours until the reset)
     target    = stop_at for the window (or 100 - reserve when the orchestrator floor is lower)
@@ -43,10 +43,6 @@ from .store import Point
 # The planner's WEEKLY_NAMES (a test keeps them equal; the planner imports this module, not the reverse).
 WEEKLY_NAMES = ("weekly", "seven_day")
 FIVE_HOUR = "five_hour"
-# A recorded reading belongs to the live window when its reset time is within this of the live one (vendors
-# report the same reset with a little jitter). Consecutive windows reset at least five hours apart, and an early
-# free reset moves the reset later by however long the old window had run.
-RESET_MATCH = timedelta(hours=1)
 STORE_TIMEOUT_SECONDS = 2.0
 
 PaceKey = tuple[str, str | None, str]  # (provider, group, window name)
@@ -125,14 +121,9 @@ def target_for(
 
 
 def same_reset(points: list[Point], resets_at: datetime) -> list[Point]:
-    """The contiguous suffix of `points` (oldest first) whose reset time is the live window's, within
-    RESET_MATCH. A free reset can end a window early with no recorded drop in used% (the drop and the rise
-    happen between two records), so a reading of the old window counts as one only by its reset time."""
+    """Keep consecutive readings back to the first reset mismatch, even if usage never dropped."""
     start = len(points)
-    while start > 0:
-        r = points[start - 1].resets_at
-        if r is None or abs(r - resets_at) > RESET_MATCH:
-            break
+    while start > 0 and points[start - 1].resets_at == resets_at:
         start -= 1
     return points[start:]
 
