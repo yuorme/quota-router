@@ -234,7 +234,7 @@ def load_cache(path: Path, now: datetime) -> CachedReading | None:
             return None
         observed = epoch_seconds(data.get("observed_at"), "cache.observed_at")
         event = obj(data.get("event"), "cache.event")
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     if event.get("type") != "rate_limit_event" or not _not_future(observed, now):
         return None

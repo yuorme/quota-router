@@ -82,7 +82,7 @@ def loads(raw: bytes | str) -> object:
         value = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
     except ParseError:
         raise
-    except (ValueError, UnicodeDecodeError, RecursionError):
+    except ValueError, UnicodeDecodeError, RecursionError:
         raise ParseError("not valid JSON") from None
     _no_lone_surrogates(value)
     return value
@@ -165,7 +165,7 @@ def iso_datetime(value: object, path: str) -> datetime:
         raise ParseError(f"{path}: time has no time zone")
     try:
         return dt.astimezone(UTC)
-    except (OverflowError, ValueError):
+    except OverflowError, ValueError:
         raise ParseError(f"{path}: time out of range") from None
 
 

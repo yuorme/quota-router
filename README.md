@@ -28,7 +28,7 @@ Design rules:
 `ok` means the vendor's numbers are fresh and well-formed. It does not by itself prove you are eligible for
 included usage: also check the flags in `details` (for example Codex `ordinary_usage_allowed`, Claude
 `is_using_overage`) and the `used_percent` of each window.
-- **Standard library only** at runtime (Python 3.12+).
+- **Standard library only** at runtime (Python 3.15+).
 
 ## Threat model
 
@@ -97,7 +97,7 @@ upgrading, restart the agents with `quota-router agent install` (or restart `quo
 Development:
 
 ```sh
-python3 -m venv .venv
+python3.15 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest && .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
