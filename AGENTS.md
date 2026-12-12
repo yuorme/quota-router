@@ -79,8 +79,8 @@ See README.md for the commands, sensors and JSON schema.
 - Each reviewer verdict is a pull request comment that states the reviewer's model and effort and the commit SHA it
   reviewed. Reviews cross models: the reviewer's model must differ from every model that wrote or fixed the branch.
 - A pull request merges automatically, with a merge commit, once the latest verdict is APPROVE for the SHA that is
-  still its head and CI is green. The orchestrator checks that match, then enables auto-merge
-  (`gh pr merge N --auto --merge`).
+  still its head and CI is green. The orchestrator enables auto-merge bound to that SHA:
+  `gh pr merge N --auto --merge --match-head-commit <reviewed-sha>`, so a newer head can't be merged instead.
 - GitHub keeps auto-merge enabled when new commits are pushed. Before any push to a pull request with auto-merge on,
   disable it first (`gh pr merge N --disable-auto`). If the head changes anyway, the orchestrator disables it at once.
   Either way it stays off until a reviewer approves the new head.
