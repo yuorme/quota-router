@@ -23,8 +23,21 @@ export function parseTime(iso) {
 const PROVIDERS = {
   claude: { name: "Claude", code: "CL" },
   codex: { name: "Codex", code: "CX" },
-  gemini: { name: "Gemini", code: "GM" },
+  gemini: { name: "AGY", code: "AG" },
 };
+
+// Antigravity's (`gemini`) model pools by their dashboard names. Display only: provider ids, group keys, the JSON
+// API, the CLI and stored data keep the vendor's names.
+const GROUPS = {
+  gemini: {
+    "Gemini Models": { name: "AGY-Gemini", color: "gemini" },
+    "Claude and GPT models": { name: "AGY-Claude", color: "agy-claude" },
+  },
+};
+
+function knownGroup(provider, group) {
+  return group ? (GROUPS[provider]?.[group] ?? null) : null;
+}
 
 export function providerName(p) {
   return PROVIDERS[p]?.name ?? p;
@@ -34,13 +47,33 @@ export function providerCode(p) {
   return PROVIDERS[p]?.code ?? String(p).slice(0, 2).toUpperCase();
 }
 
-export function providerClass(p) {
-  return PROVIDERS[p] ? `p-${p}` : "p-other";
+// A pool's display name: "AGY-Gemini" for Antigravity's "Gemini Models", else the vendor's group name.
+export function groupName(provider, group) {
+  return knownGroup(provider, group)?.name ?? group;
 }
 
-export function providerColor(p) {
+// The name of one provider's pool on its own: "AGY-Claude", "Claude", or "Provider · group" for unknown pools.
+export function sourceName(provider, group) {
+  const known = knownGroup(provider, group);
+  if (known) return known.name;
+  if (group && group !== provider) return `${providerName(provider)} · ${group}`;
+  return providerName(provider);
+}
+
+// The color token a provider (and pool) draws in: Antigravity's two pools get two steps of its blue.
+function colorKey(p, group) {
+  const known = knownGroup(p, group);
+  if (known) return known.color;
+  return PROVIDERS[p] ? p : "other";
+}
+
+export function providerClass(p, group = null) {
+  return `p-${colorKey(p, group)}`;
+}
+
+export function providerColor(p, group = null) {
   const css = getComputedStyle(document.documentElement);
-  const v = css.getPropertyValue(PROVIDERS[p] ? `--c-${p}` : "--c-other").trim();
+  const v = css.getPropertyValue(`--c-${colorKey(p, group)}`).trim();
   return v || "#6250d6";
 }
 
@@ -189,8 +222,8 @@ export function badge(text, tone) {
   return el("span", { class: `badge${tone ? ` badge-${tone}` : ""}`, text });
 }
 
-export function swatch(provider) {
-  return el("span", { class: `swatch ${providerClass(provider)}`, attrs: { "aria-hidden": "true" } });
+export function swatch(provider, group = null) {
+  return el("span", { class: `swatch ${providerClass(provider, group)}`, attrs: { "aria-hidden": "true" } });
 }
 
 const STATUS_TONE = { ok: "good", stale: "warn", unknown: "critical" };

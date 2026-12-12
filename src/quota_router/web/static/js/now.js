@@ -5,6 +5,7 @@ import {
   countdown,
   decisionBadge,
   el,
+  groupName,
   localDateTime,
   localTime,
   number,
@@ -12,6 +13,7 @@ import {
   pct,
   providerClass,
   providerName,
+  sourceName,
   statusBadge,
   swatch,
   windowLabel,
@@ -54,13 +56,13 @@ function windowRow(p, w, settings) {
   const bar = el(
     "span",
     {
-      class: `bar ${providerClass(p.provider)}`,
+      class: `bar ${providerClass(p.provider, w.group)}`,
       attrs: {
         role: "meter",
         "aria-valuemin": "0",
         "aria-valuemax": "100",
         "aria-valuenow": String(Number.isFinite(used) ? used : 0),
-        "aria-label": `${providerName(p.provider)} ${w.group ? `${w.group} ` : ""}${windowLabel(w.name)} used`,
+        "aria-label": `${sourceName(p.provider, w.group)} ${windowLabel(w.name)} used`,
       },
     },
     fill,
@@ -135,7 +137,9 @@ function providerBlock(p, settings) {
   }
   const showPools = groups.length > 1 || (groups[0].name && groups[0].name !== p.provider);
   for (const g of groups) {
-    if (showPools && g.name) block.append(el("p", { class: "pool-name", text: g.name }));
+    if (showPools && g.name) {
+      block.append(el("p", { class: "pool-name" }, swatch(p.provider, g.name), groupName(p.provider, g.name)));
+    }
     for (const w of g.windows) block.append(windowRow(p, w, settings));
   }
   if (p.observed_at) {
