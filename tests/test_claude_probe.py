@@ -358,6 +358,47 @@ def test_cooldown_starts_after_delayed_binary_lookup(tmp_path, monkeypatch):
     assert len(launches) == 2
 
 
+def test_delayed_probe_retains_newer_exhausted_cache(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path, claude_probe_min_interval_seconds=60, max_age_seconds=60)
+    current = NOW
+    observed_at = NOW + timedelta(seconds=61)
+    resumed_at = observed_at + timedelta(seconds=61)
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    run = FakeRunner(RunResult(0, live_stream(exhausted), b""))
+    real_resolve = sensors.resolve_binary
+    samples = []
+
+    def clock():
+        return current
+
+    def probe_clock():
+        samples.append(current)
+        return current
+
+    def delayed_lookup(name):
+        nonlocal current
+        if current == NOW:
+            current = observed_at
+            sensors.collect_at(cfg, providers=["claude"], clock=clock)
+            run.result = RunResult(1, b"", b"")
+            current = resumed_at
+        return real_resolve(name)
+
+    monkeypatch.setattr(sensors, "resolve_binary", delayed_lookup)
+    monkeypatch.setattr(claude_probe, "_clock", probe_clock)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+
+    (report,), _ = sensors.collect_at(cfg, providers=["claude"], clock=clock)
+
+    assert len(run.calls) == 1
+    assert samples == [observed_at, resumed_at]
+    assert report.status is Status.STALE and "five_hour was at 100%" in report.reason
+    assert report.observed_at == observed_at and report.source == claude_probe.CACHE_SOURCE
+    cached = json.loads(cfg.claude_probe_state_file.read_text())
+    assert cached["observed_at"] == observed_at.timestamp()
+    assert cached["event"]["rate_limit_info"]["unifiedWindows"]["five_hour"]["utilization"] == 1.0
+
+
 def test_read_claude_uses_probe_and_cache_by_default(tmp_path, monkeypatch):
     run = FakeRunner(OK_RUN)
     monkeypatch.setattr(claude_probe, "run_command", run)

@@ -326,7 +326,7 @@ def read(
     env = probe_env(os.environ)
     fingerprint = _fingerprint(env)
 
-    def cached_view(cached: CachedReading | None) -> ProviderReport:
+    def cached_view(cached: CachedReading | None, at: datetime) -> ProviderReport:
         if cached is None:
             return unknown(PROVIDER, CACHE_SOURCE, "no cached probe reading")
         if cached.fingerprint != fingerprint:
@@ -335,7 +335,7 @@ def read(
             cached.event,
             source=CACHE_SOURCE,
             observed_at=cached.observed_at,
-            now=now,
+            now=at,
             max_age_seconds=max_age_seconds,
         )
 
@@ -346,7 +346,7 @@ def read(
             return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; probe skipped: {why}")
 
-    cached_report = cached_view(load_cache(state_file, now))
+    cached_report = cached_view(load_cache(state_file, now), now)
     if cached_report.status is Status.OK and not force:
         return cached_report
     if binary is None:
@@ -365,14 +365,14 @@ def read(
         except OSError:
             return without_probe(cached_report, "another probe is running")
         # Everything that decides whether to spend is re-read under the lock: another process may have probed.
-        cached = load_cache(state_file, now)
-        cached_report = cached_view(cached)
+        checked_at = _clock()
+        cached = load_cache(state_file, checked_at)
+        cached_report = cached_view(cached, checked_at)
         if cached_report.status is Status.OK and not force:
             return cached_report
-        veto = _veto(cached_report, now)
+        veto = _veto(cached_report, checked_at)
         if veto:
             return without_probe(cached_report, f"{veto}; a probe would be billed as extra usage")
-        checked_at = _clock()
         last, problem = _last_attempt(attempt_path, checked_at)
         if problem:
             return without_probe(cached_report, f"{problem}; delete {attempt_path.name} to allow probing")
@@ -390,15 +390,15 @@ def read(
         except OSError as e:
             return without_probe(cached_report, f"cannot invalidate the prior probe reading ({e.strerror})")
         try:
-            _write_json(attempt_path, {"attempted_at": _clock().timestamp()})
+            _write_json(attempt_path, {"attempted_at": checked_at.timestamp()})
         except OSError as e:
             if cached is not None and cached_report.status is not Status.UNKNOWN:
                 save_cache(state_file, cached.event, cached.observed_at, fingerprint)
             return without_probe(cached_report, f"cannot record the probe attempt ({e.strerror})")
         result = (run or run_command)(argv, timeout, cwd=cwd, env=env)
-        report, event = parse_run(result, now=now, max_age_seconds=max_age_seconds)
+        report, event = parse_run(result, now=checked_at, max_age_seconds=max_age_seconds)
         if event is not None:
-            save_cache(state_file, event, now, fingerprint)
+            save_cache(state_file, event, checked_at, fingerprint)
             return report
         if cached is None or cached_report.status is Status.UNKNOWN:
             return report
