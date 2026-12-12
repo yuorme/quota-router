@@ -18,7 +18,8 @@ Design rules:
   to the window's reset; it never stands in for a reading and never gates a job.
 - **Fail closed.** A sensor that can't read fresh, well-formed data reports `unknown` with a reason, never a
   guessed number. Every window is checked on its own: one observed in the future, a repeated window, or a
-  window with usage but no reset time makes the provider `unknown`. A window older than `max_age_seconds`
+  window with usage but no reset time makes the provider `unknown`. The reset-time rule has one exception for
+  [Gemini’s `5h` bucket below 5% usage](#gemini-antigravity). A window older than `max_age_seconds`
   (default 15 minutes), or read before its reset time passed, makes it `stale`. Freshness is re-checked after
   each vendor command returns. Any parser error, including ones not anticipated, becomes `unknown`.
 - **Only complete exchanges count.** A vendor command must exit cleanly with well-formed output. Reasons give
@@ -228,6 +229,13 @@ listed in [`sensors/gemini.py`](src/quota_router/sensors/gemini.py) and enforced
 `unknown`. Each model pool (`Gemini Models`, `Claude and GPT models`) has a weekly and a five-hour bucket with a
 `remaining_fraction`; `used_percent` is `(1 - remaining_fraction) * 100`. A pool missing either bucket makes
 the whole reading `unknown`, because the missing bucket could be the exhausted one.
+
+`agy` omits `reset_time` from a five-hour bucket that is barely used (observed 2026-12-11 at 0.37% and 1.0% used,
+with the weekly bucket carrying one). Everywhere else a window with usage and no reset time makes the reading
+`unknown`. For Gemini only, a five-hour window below 5% used (`GEMINI_IDLE_FIVE_HOUR_PERCENT` in `model.py`) is
+kept with `resets_at: null`; it is shown as `-` for the reset, gets no pace, and the weekly window still gates. At
+5% or more, a five-hour bucket without a reset time is `unknown` as before, and so is a weekly bucket with usage
+and no reset time.
 
 The sensor does not use `agy -p /credits`: it starts a model session, and an unconfirmed Google forum reply says
 scripting `agy -p` is unsupported on consumer plans.

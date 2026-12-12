@@ -8,8 +8,12 @@ assumption is enforced so a format change shows up as `unknown`, not as a wrong 
 - Each group has a `name` (a model pool, e.g. "Gemini Models", "Claude and GPT models") and `buckets`.
 - Each bucket has `id`, `window` ("weekly" or "5h"), and `remaining_fraction` in [0, 1]: the share of the
   limit still available, so used_percent = (1 - remaining_fraction) * 100.
-- `reset_time` is an ISO 8601 UTC time and may be absent. Absence was only seen on untouched pools at 100%
-  remaining, so a bucket with usage and no reset time is unknown (the shared rule in model.finalize).
+- `reset_time` is an ISO 8601 UTC time and may be absent. Absence was seen on untouched pools at 100% remaining
+  and, on 2026-12-11, on a five-hour bucket at 0.37-1.0% used (that window seems to start at first use) while the
+  weekly bucket carried one. A bucket with usage and no reset time is unknown (the shared rule in model.finalize),
+  with one exemption: a five-hour bucket below model.GEMINI_IDLE_FIVE_HOUR_PERCENT (5%) keeps its window with
+  `resets_at = None`, and the weekly window still gates. A five-hour bucket at or above 5%, or a weekly bucket,
+  with usage and no reset time is still unknown.
 - bucket ids are unique; a repeated id (or a repeated group/window pair) is unknown.
 - every pool has both a weekly and a 5h bucket; a pool missing either makes the whole reading unknown.
 - Running `agy usage` spends no model quota (it reports zero tokens and zero turns).
@@ -52,7 +56,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
             gpath = f"groups[{i}]"
             group = obj(g, gpath)
             group_name = string(req(group, "name", gpath), f"{gpath}.name")
-            pool_windows: set[str] = set()
+            raw_windows: set[str] = set()
             buckets = req(group, "buckets", gpath)
             if not isinstance(buckets, list):
                 raise ParseError(f"{gpath}.buckets: expected a list")
@@ -68,7 +72,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                 if not 0 <= remaining <= 1:
                     raise ParseError(f"{bpath}.remaining_fraction: outside 0-1")
                 wname, minutes = NAMES.get(window, (window, None))
-                pool_windows.add(wname)
+                raw_windows.add(window)
                 windows.append(
                     Window(
                         name=wname,
@@ -80,7 +84,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                         window_minutes=minutes,
                     )
                 )
-            missing = [name for name in ("weekly", "five_hour") if name not in pool_windows]
+            missing = [name for tag, (name, _) in NAMES.items() if tag not in raw_windows]
             if missing:
                 # A pool missing a bucket could hide an exhausted limit; the whole reading is incomplete.
                 raise ParseError(f"{gpath}: missing its {', '.join(missing)} bucket")

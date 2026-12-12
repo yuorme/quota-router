@@ -50,6 +50,26 @@ def test_record_saves_every_provider(tmp_path, capsys):
     assert [tuple(r) for r in rows][-3:] == [("claude", "ok"), ("codex", "ok"), ("gemini", "unknown")]
 
 
+def test_record_stores_an_idle_gemini_five_hour_window_without_a_reset(tmp_path, capsys):  # issue #15
+    raw = fixture_bytes("gemini", "idle_five_hour_no_reset.json")
+    sensors = {**ALL_OK, "gemini": lambda cfg, now: gemini.parse_usage(raw, now=now, max_age_seconds=MAX_AGE)}
+    db = tmp_path / "q.db"
+    assert cli.main(["record"], now=NOW, sensors=sensors, db_path=db) == 0
+    assert "gemini ok" in capsys.readouterr().out
+    with store.opened(db) as conn:
+        rows = conn.execute(
+            "SELECT w.grp, w.name, w.used_percent, w.resets_at FROM snapshot_windows w"
+            " JOIN snapshots s ON s.id = w.snapshot_id WHERE s.provider = 'gemini' ORDER BY w.rowid"
+        ).fetchall()
+        latest = store.latest_reports(conn, ("gemini",))["gemini"].report
+    five = next(r for r in rows if (r["grp"], r["name"]) == ("Gemini Models", "five_hour"))
+    assert five["resets_at"] is None and five["used_percent"] == pytest.approx(0.374287, abs=1e-6)
+    assert next(r for r in rows if r["name"] == "weekly" and r["grp"] == "Gemini Models")["resets_at"] is not None
+    # The stored report reads back ok and stays ok when re-finalized (as the web server does on every read).
+    assert latest.status is Status.OK
+    assert [w.resets_at for w in latest.windows if (w.group, w.name) == ("Gemini Models", "five_hour")] == [None]
+
+
 def test_record_lone_surrogate_makes_only_that_provider_unknown(tmp_path, capsys):
     raw = fixture_bytes("gemini", "live.json")
     bad = raw.replace(b'"Gemini Models"', b'"\\ud800 Models"', 1)

@@ -541,6 +541,35 @@ def test_history(env, client):
     assert client.get("/api/history?range=5h&range=7d")[0] == 400
 
 
+def test_idle_gemini_five_hour_without_reset_is_served_everywhere(env, client):  # issue #15
+    raw = fixture_bytes("gemini", "idle_five_hour_no_reset.json")
+    client.app.sensors = {
+        **SENSORS,
+        "gemini": lambda cfg, now: gemini.parse_usage(raw, now=now, max_age_seconds=MAX_AGE),
+    }
+    status, _, doc = client.request("POST", "/api/refresh")
+    assert status == 200 and by_name(doc, "gemini")["status"] == "ok"
+    # /api/status re-finalizes the recorded report: still ok, with resets_at null.
+    _, _, doc = client.get("/api/status")
+    gem = by_name(doc, "gemini")
+    assert gem["status"] == "ok"
+    five = next(w for w in gem["windows"] if w["group"] == "Gemini Models" and w["name"] == "five_hour")
+    assert five["resets_at"] is None
+    # /api/history serves the window (a point with no reset, no current_reset).
+    _, _, hist = client.get("/api/history?range=24h")
+    series = next(
+        s
+        for s in hist["series"]
+        if (s["provider"], s["group"], s["window"]) == ("gemini", "Gemini Models", "five_hour")
+    )
+    assert len(series["points"]) == 1 and series["current_reset"] is None
+    # /api/resets lists it after the dated windows.
+    _, _, resets = client.get("/api/resets")
+    gemini_five = [w for w in resets["windows"] if w["provider"] == "gemini" and w["window"] == "five_hour"]
+    assert gemini_five and all(w["resets_at"] is None for w in gemini_five)
+    assert resets["windows"][-1]["resets_at"] is None
+
+
 def test_resets_and_free_resets(env, client):
     client.request("POST", "/api/refresh")
     status, _, entry = client.request(
