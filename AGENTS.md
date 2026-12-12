@@ -19,7 +19,7 @@ See README.md for the commands, sensors and JSON schema.
   scope.
 
 ## Rules
-- **Standard library only at runtime.** Python 3.12+. Dev tools (`pytest`, `ruff`) live in the `dev` extra.
+- **Standard library only at runtime.** Python 3.15+. Dev tools (`pytest`, `ruff`) live in the `dev` extra.
 - **Vendor numbers only.** Never estimate usage from local logs, token counts, transcripts or burn rates. If a
   vendor doesn't report a number, the answer is `unknown`. (Pace projects recorded vendor readings to the reset
   for advice only; it never stands in for a reading.)
