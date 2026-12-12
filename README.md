@@ -144,8 +144,9 @@ Guards on spending:
 `probe_state_file` sets the base path for cache files. A suffix derived from the resolved `CLAUDE_CONFIG_DIR`
 (default `~/.claude`) scopes the attempt record and lock to the directory. The first read after upgrading
 starts with an empty profile cache. Cache files store the observation time, normalized windows and billing
-flags with mode 0600. Cached readings distinguish unset and explicit `CLAUDE_CONFIG_DIR` even at the same
-path, so switching logins during cooldown yields `unknown` if the selected login has no usable reading.
+flags with mode 0600. Cached readings treat empty and unset `CLAUDE_CONFIG_DIR` as the default login,
+distinguish a nonempty setting, and account for the macOS Keychain username. Switching logins during
+cooldown yields `unknown` if the selected login has no usable reading.
 If a probe is blocked or fails, the sensor can use the last valid reading for that login. If a probe succeeds
 but its result cannot be saved, later reads wait for a usable reading.
 

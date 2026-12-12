@@ -1,6 +1,8 @@
 import errno
 import json
 import os
+import tempfile
+import unicodedata
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -26,12 +28,20 @@ def default_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
 
 
+def default_state_files(base):
+    env = claude_probe.probe_env(os.environ)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    return claude_probe._probe_state_files(base, tempfile.gettempdir(), env)
+
+
 def directory_state_file(tmp_path):
-    return claude_probe._profile_state_file(tmp_path / "state" / "claude-probe.json", None)
+    directory_state, _ = default_state_files(tmp_path / "state" / "claude-probe.json")
+    return directory_state
 
 
 def cache_file(tmp_path):
-    return claude_probe._reading_file(directory_state_file(tmp_path), configured=False)
+    _, cache = default_state_files(tmp_path / "state" / "claude-probe.json")
+    return cache
 
 
 def stream(name: str, now=NOW):
@@ -122,6 +132,7 @@ def test_probe_env_is_an_allowlist(tmp_path, monkeypatch):  # B1, F1
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_FOUNDRY_API_KEY",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         "CLAUDE_CODE_USE_BEDROCK",
         "AWS_SECRET_ACCESS_KEY",
         "SOME_TOKEN",
@@ -187,13 +198,13 @@ def test_refresh_honors_a_60s_floor(tmp_path):  # B2
     assert len(run.calls) == 2
 
 
-@pytest.mark.parametrize("explicit_default", [False, True], ids=["unset", "explicit-default"])
-def test_held_lock_means_no_probe(tmp_path, monkeypatch, explicit_default):  # B2
+@pytest.mark.parametrize("config_dir", [None, "", ".claude"], ids=["unset", "empty", "explicit-default"])
+def test_held_lock_means_no_probe(tmp_path, monkeypatch, config_dir):  # B2
     import fcntl
 
     state = directory_state_file(tmp_path)
-    if explicit_default:
-        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    if config_dir is not None:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / config_dir) if config_dir else "")
     state.parent.mkdir()
     fd = os.open(str(state) + ".lock", os.O_RDWR | os.O_CREAT)
     fcntl.flock(fd, fcntl.LOCK_EX)
@@ -316,8 +327,8 @@ def test_read_claude_disabled_ignores_cache_and_refresh(tmp_path, monkeypatch):
     monkeypatch.setattr(claude_probe, "run_command", run)
     cfg = make_cfg(tmp_path)
     assert read_claude(cfg, NOW).status is Status.OK
-    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
-    assert claude_probe._reading_file(directory_state, configured=False).is_file()
+    _, state = default_state_files(cfg.claude_probe_state_file)
+    assert state.is_file()
 
     def unexpected_read(*args, **kwargs):
         pytest.fail("disabled Claude sensor read the probe cache")
@@ -478,8 +489,7 @@ def test_failed_refresh_cache_replace_cannot_revive_previous_plan(tmp_path, monk
     run = FakeRunner(OK_RUN)
     monkeypatch.setattr(claude_probe, "run_command", run)
     cfg = make_cfg(tmp_path)
-    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
-    state = claude_probe._reading_file(directory_state, configured=False)
+    _, state = default_state_files(cfg.claude_probe_state_file)
 
     initial = read_claude(cfg, NOW)
     assert initial.windows[0].used_percent == 89 and state.is_file()
@@ -566,19 +576,18 @@ def test_file_backed_profile_spellings_share_lock_cooldown_state(tmp_path, monke
 
 def test_same_directory_keychain_logins_reuse_only_their_own_readings(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path, max_age_seconds=1800)
-    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
+    directory_state, default_cache = default_state_files(cfg.claude_probe_state_file)
     default_login = FakeRunner(OK_RUN)
     exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
     configured_login = FakeRunner(RunResult(0, live_stream(exhausted), b""))
 
     def run_for_login(argv, timeout, *, cwd, env):
-        login = configured_login if "CLAUDE_CONFIG_DIR" in env else default_login
+        login = configured_login if env.get("CLAUDE_CONFIG_DIR") else default_login
         return login(argv, timeout, cwd=cwd, env=env)
 
     monkeypatch.setattr(claude_probe, "run_command", run_for_login)
     initial = read_claude(cfg, NOW)
     assert claude_plan(initial).decision is Decision.RUN
-    default_cache = claude_probe._reading_file(directory_state, configured=False)
     directory_state.write_bytes(default_cache.read_bytes())  # old reading whose login is ambiguous
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
@@ -605,6 +614,101 @@ def test_same_directory_keychain_logins_reuse_only_their_own_readings(tmp_path, 
     assert len(default_login.calls) == len(configured_login.calls) == 1
 
 
+def test_empty_profile_during_explicit_profile_cooldown_holds(tmp_path, monkeypatch):
+    cfg = make_cfg(tmp_path)
+    configured_login = FakeRunner(OK_RUN)
+    exhausted = live_event({**HEALTHY, "five_hour": {"utilization": 1.0, "resetsAt": at(1)}})
+    default_login = FakeRunner(RunResult(0, live_stream(exhausted), b""))
+
+    def run_for_login(argv, timeout, *, cwd, env):
+        login = configured_login if env.get("CLAUDE_CONFIG_DIR") else default_login
+        return login(argv, timeout, cwd=cwd, env=env)
+
+    monkeypatch.setattr(claude_probe, "run_command", run_for_login)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    initial = read_claude(cfg, NOW)
+    assert claude_plan(initial).decision is Decision.RUN
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    switched_at = NOW + timedelta(seconds=1)
+    switched = read_claude(cfg, switched_at)
+    assert switched.status is Status.UNKNOWN and "900s cooldown" in switched.reason
+    assert claude_plan(switched, switched_at).decision is Decision.HOLD
+    assert len(configured_login.calls) == 1 and not default_login.calls
+
+    deadline = NOW + timedelta(seconds=cfg.claude_probe_min_interval_seconds)
+    default = read_claude(cfg, deadline)
+    assert claude_plan(default, deadline).decision is Decision.VETO
+    assert len(default_login.calls) == 1 and "CLAUDE_CONFIG_DIR" not in default_login.calls[0][2]
+
+
+def test_empty_and_unset_profile_reuse_one_reading(tmp_path, monkeypatch):
+    run = FakeRunner(OK_RUN)
+    monkeypatch.setattr(claude_probe, "run_command", run)
+    cfg = make_cfg(tmp_path)
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    assert read_claude(cfg, NOW).status is Status.OK
+    assert len(run.calls) == 1 and "CLAUDE_CONFIG_DIR" not in run.calls[0][2]
+
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    cached = read_claude(cfg, NOW + timedelta(seconds=1))
+    assert cached.source == claude_probe.CACHE_SOURCE and cached.observed_at == NOW
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "")
+    assert read_claude(cfg, NOW + timedelta(seconds=2)) == cached
+    assert len(run.calls) == 1
+
+
+@pytest.mark.parametrize("spelling", ["../café", "~/café", "~/café/", "~/cafe\u0301"])
+def test_config_path_matches_child_environment(tmp_path, monkeypatch, spelling):
+    child_cwd = tmp_path / "child"
+    child_cwd.mkdir()
+    profile = tmp_path / "café"
+    profile.mkdir()
+    monkeypatch.setattr(claude_probe.tempfile, "gettempdir", lambda: str(child_cwd))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", spelling)
+    run = FakeRunner(OK_RUN)
+
+    assert probe(tmp_path, run).status is Status.OK
+    assert run.calls[0][2]["CLAUDE_CONFIG_DIR"] == unicodedata.normalize("NFC", str(profile.resolve()))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    cached = probe(tmp_path, run, now=NOW + timedelta(seconds=1))
+    assert cached.source == claude_probe.CACHE_SOURCE and len(run.calls) == 1
+
+
+@pytest.mark.parametrize("home", ["relative-home", ""])
+def test_relative_or_empty_home_uses_child_cwd_for_default_directory(tmp_path, monkeypatch, home):
+    child_cwd = tmp_path / "child"
+    child_cwd.mkdir()
+    monkeypatch.setattr(claude_probe.tempfile, "gettempdir", lambda: str(child_cwd))
+    monkeypatch.setenv("HOME", home)
+    run = FakeRunner(OK_RUN)
+
+    assert probe(tmp_path, run).status is Status.OK
+    assert run.calls[0][2]["HOME"] == home
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(child_cwd / home / ".claude"))
+    switched = probe(tmp_path, run, now=NOW + timedelta(seconds=1))
+    assert switched.status is Status.UNKNOWN and "900s cooldown" in switched.reason
+    assert len(run.calls) == 1
+
+
+def test_keychain_account_scopes_readings_but_shares_cooldown(tmp_path, monkeypatch):
+    monkeypatch.setattr(claude_probe, "USES_KEYCHAIN", True)
+    monkeypatch.setenv("USER", "first-login")
+    run = FakeRunner(OK_RUN)
+    assert probe(tmp_path, run).status is Status.OK
+    assert run.calls[0][2]["USER"] == "first-login"
+
+    monkeypatch.setenv("USER", "second-login")
+    switched = probe(tmp_path, run, now=NOW + timedelta(seconds=1))
+    assert switched.status is Status.UNKNOWN and "900s cooldown" in switched.reason
+    assert len(run.calls) == 1
+
+    monkeypatch.setenv("USER", "first-login")
+    cached = probe(tmp_path, run, now=NOW + timedelta(seconds=2))
+    assert cached.source == claude_probe.CACHE_SOURCE and len(run.calls) == 1
+
+
 def test_shared_state_uses_only_active_profile_readings(tmp_path, monkeypatch):
     run = FakeRunner(OK_RUN)
     monkeypatch.setattr(claude_probe, "run_command", run)
@@ -613,8 +717,7 @@ def test_shared_state_uses_only_active_profile_readings(tmp_path, monkeypatch):
     initial = read_claude(cfg, NOW)
     assert claude_plan(initial).decision is Decision.RUN
     assert "CLAUDE_CONFIG_DIR" not in run.calls[0][2]
-    directory_state = claude_probe._profile_state_file(cfg.claude_probe_state_file, None)
-    default_cache = claude_probe._reading_file(directory_state, configured=False)
+    _, default_cache = default_state_files(cfg.claude_probe_state_file)
     cfg.claude_probe_state_file.write_bytes(default_cache.read_bytes())  # old, unscoped cache
 
     profile = tmp_path / "other-profile"

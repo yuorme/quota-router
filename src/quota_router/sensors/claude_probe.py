@@ -32,7 +32,11 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
+import re
+import sys
 import tempfile
+import unicodedata
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -46,6 +50,7 @@ SOURCE = "claude -p rate_limit_event"
 CACHE_SOURCE = "claude probe cache"
 KNOWN_MINUTES = {"five_hour": 300, "seven_day": 10080}
 CACHE_VERSION = 1
+USES_KEYCHAIN = sys.platform == "darwin"
 FORCE_FLOOR_SECONDS = 60
 HINT = "run `claude -p hi` to see details"
 ENV_ALLOWLIST = (
@@ -222,18 +227,39 @@ class CachedReading:
     event: dict
 
 
-def _profile_state_file(base: Path, config_dir: Path | None) -> Path:
-    """Base path for state shared by logins using the same Claude configuration directory."""
-    if config_dir is None:
-        config_dir = (Path.home() / ".claude").resolve()
-    profile_id = hashlib.sha256(os.fsencode(config_dir)).hexdigest()
-    return base.with_stem(f"{base.stem}.{profile_id}")
+def _keychain_account(env: dict[str, str]) -> str:
+    """The account name used by Claude Code's Keychain lookup."""
+    username = env.get("USER")
+    if not username:
+        try:
+            username = pwd.getpwuid(os.geteuid()).pw_name
+        except KeyError:
+            username = "claude-code-user"
+    return username if re.fullmatch(r"[a-zA-Z0-9._-]+", username) else "claude-code-user"
 
 
-def _reading_file(directory_state: Path, *, configured: bool) -> Path:
-    # An explicit CLAUDE_CONFIG_DIR can select a different Keychain login at the same path.
-    login = "configured" if configured else "default"
-    return directory_state.with_stem(f"{directory_state.stem}.{login}")
+def _probe_state_files(base: Path, cwd: str, env: dict[str, str]) -> tuple[Path, Path]:
+    """Prepare the child's profile environment and derive its directory and reading state paths."""
+    configured_dir = env.pop("CLAUDE_CONFIG_DIR", None)
+    profile = Path(configured_dir or "~/.claude")
+    if profile.parts[:1] == ("~",):
+        home = Path(env["HOME"]) if "HOME" in env else Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        profile = home.joinpath(*profile.parts[1:])
+    else:
+        profile = profile.expanduser()
+    # Claude Code normalizes the config path to NFC. Relative paths start at the child's cwd.
+    absolute = Path(unicodedata.normalize("NFC", str(Path(cwd) / profile)))
+    directory = unicodedata.normalize("NFC", str(absolute.resolve()))
+    if configured_dir:
+        env["CLAUDE_CONFIG_DIR"] = directory
+
+    profile_id = hashlib.sha256(directory.encode()).hexdigest()
+    directory_state = base.with_stem(f"{base.stem}.{profile_id}")
+    # Even at the same directory, a nonempty CLAUDE_CONFIG_DIR can select a different Keychain service.
+    account = _keychain_account(env) if USES_KEYCHAIN else None
+    identity = json.dumps([directory, bool(configured_dir), account]).encode()
+    login_id = hashlib.sha256(identity).hexdigest()
+    return directory_state, base.with_stem(f"{base.stem}.{login_id}.reading")
 
 
 def _not_future(t: datetime, now: datetime) -> bool:
@@ -319,13 +345,10 @@ def read(
 
     cwd = tempfile.gettempdir()
     env = probe_env(os.environ)
-    configured_dir = env.get("CLAUDE_CONFIG_DIR")
-    config_dir = None
-    if configured_dir:
-        config_dir = (Path(cwd) / Path(configured_dir).expanduser()).resolve()
-        env["CLAUDE_CONFIG_DIR"] = str(config_dir)
-    directory_state = _profile_state_file(state_file, config_dir)
-    cache_path = _reading_file(directory_state, configured=configured_dir is not None)
+    try:
+        directory_state, cache_path = _probe_state_files(state_file, cwd, env)
+    except OSError, ValueError, KeyError, RuntimeError:
+        return unknown(PROVIDER, SOURCE, "cannot resolve the Claude configuration directory")
 
     def cached_view(cached: CachedReading | None) -> ProviderReport:
         if cached is None:
