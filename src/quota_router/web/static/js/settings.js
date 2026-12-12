@@ -2,7 +2,7 @@
 
 import { api } from "./api.js";
 import { auditJson, auditWhat } from "./audit.js";
-import { el, localDateTime, providerName, reportError, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
+import { el, localDateTime, providerName, reportError, settingLabel, swatch, toast, toastSaved, windowLabel } from "./fmt.js";
 
 const ORDER = ["claude", "codex", "gemini", "general"];
 
@@ -74,13 +74,13 @@ function settingRow(s, commit) {
     // An empty unit keeps whole-number inputs aligned with the percent ones.
     control.append(el("span", { class: "setting-unit", text: s.type === "percent" ? "%" : "", attrs: { "aria-hidden": "true" } }));
   }
-  const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: s.key }));
+  const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: settingLabel(s.key) }));
   if (s.source === "override") {
     meta.append(
       el("button", {
         class: "btn-link",
         text: "Reset to config",
-        attrs: { type: "button", "aria-label": `Reset ${s.key} to config` },
+        attrs: { type: "button", "aria-label": `Reset ${settingLabel(s.key)} to config` },
         on: { click: (ev) => commit(s.key, null, ev.target) },
       }),
     );
@@ -145,7 +145,7 @@ export function makeCommit(after) {
     try {
       const response = await api.patchSetting(key, value);
       saved = true;
-      toastSaved(value === null ? `${key} reset to config.` : `${key} saved.`, response);
+      toastSaved(value === null ? `${settingLabel(key)} reset to config.` : `${settingLabel(key)} saved.`, response);
     } catch (e) {
       reportError(e);
     }

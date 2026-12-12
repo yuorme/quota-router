@@ -9,7 +9,7 @@ import {
   fromUnit,
   labelOrder,
   labelRows,
-  nearestLine,
+  resetClusters,
   selectSeries,
   selectorKeys,
   seriesKey,
@@ -31,10 +31,10 @@ import {
   parseTime,
   pct,
   providerColor,
+  providerName,
   sourceName,
   swatch,
   windowLabel,
-  windowShort,
 } from "./fmt.js";
 import { stopAt } from "./now.js";
 
@@ -44,7 +44,7 @@ const LABEL_ROWS = 4;
 let main = null;
 let credits = null;
 let observer = null;
-let current = { data: null, range: "7d", key: ALL, settings: null };
+let current = { data: null, range: "7d", key: ALL, settings: null, status: null };
 
 function seriesColor(s) {
   return providerColor(s.provider, s.group);
@@ -84,7 +84,8 @@ function alignSeries(list) {
   const xs = [...times].filter(Number.isFinite).sort((a, b) => a - b);
   const index = new Map(xs.map((x, i) => [x, i]));
   const ys = list.map((s) => {
-    const col = new Array(xs.length).fill(null);
+    // uPlot skips undefined alignment slots and breaks the trace at an explicit null reading.
+    const col = new Array(xs.length).fill(undefined);
     for (const [t, v] of s.points) {
       const i = index.get(parseTime(t) / 1000);
       if (i !== undefined) col[i] = v;
@@ -109,12 +110,8 @@ function drawLabel(ctx, text, x, y, align, color, dpr, minY = 0) {
   ctx.fillText(text, x, y - 2 * dpr);
 }
 
-function resetLabel(r) {
-  return `${sourceName(r.provider, r.group)} ${windowShort(r.window)}`;
-}
-
 function resetText(r) {
-  return `${sourceName(r.provider, r.group)} ${windowLabel(r.window).toLowerCase()} resets ${localDateTime(r.iso)} (${countdown(r.iso)})`;
+  return `${seriesName(r)} ${r.stale ? "last reported reset" : "resets"} ${localDateTime(r.iso)} (${countdown(r.iso)})`;
 }
 
 // Hovering near an upcoming reset line names it (the canvas labels can run out of room).
@@ -133,16 +130,11 @@ function tooltipPlugin(upcoming) {
         (u) => {
           if (!tip) return;
           const x = u.cursor.left;
-          const i = x === undefined || x < 0 ? -1 : nearestLine(upcoming.map((r) => u.valToPos(r.t, "x")), x);
-          if (i < 0) {
-            tip.hidden = true;
-            return;
-          }
-          const lx = u.valToPos(upcoming[i].t, "x");
-          tip.textContent = resetText(upcoming[i]);
-          tip.classList.toggle("chart-tip-left", lx > u.over.clientWidth / 2);
-          tip.style.left = `${lx}px`;
-          tip.hidden = false;
+          const hits = x >= 0 ? upcoming.filter((r) => Math.abs(u.valToPos(r.t, "x") - x) <= 8) : [];
+          tip.hidden = !hits.length;
+          if (!hits.length) return;
+          tip.replaceChildren(...hits.map((r) => el("div", {}, swatch(r.provider, r.group), resetText(r))));
+          tip.style.left = `${Math.max(0, Math.min(x + 6, u.over.clientWidth - tip.offsetWidth))}px`;
         },
       ],
     },
@@ -203,17 +195,24 @@ function overlayPlugin(list, settings, domain, upcoming) {
           // Upcoming resets: dashed vertical lines in the series color, labelled near the bottom in rows.
           const boxes = [];
           ctx.font = `600 ${11 * dpr}px system-ui, -apple-system, sans-serif`;
+          const clusters = resetClusters(upcoming, (t) => u.valToPos(t, "x"));
+          for (const cluster of clusters) {
+            cluster.forEach(({ reset: r }, i) => {
+              const x = u.valToPos(r.t, "x", true);
+              ctx.strokeStyle = seriesColor(r);
+              ctx.lineWidth = (cluster.length > 1 || isLongWindow(r.window) ? 2.5 : 1.5) * dpr;
+              ctx.setLineDash([6 * dpr, (10 * cluster.length - 6) * dpr]);
+              ctx.lineDashOffset = -10 * i * dpr;
+              ctx.beginPath();
+              ctx.moveTo(x, top);
+              ctx.lineTo(x, top + height);
+              ctx.stroke();
+            });
+          }
+          ctx.lineDashOffset = 0;
           for (const r of upcoming) {
-            const color = providerColor(r.provider, r.group);
             const x = u.valToPos(r.t, "x", true);
-            ctx.strokeStyle = color;
-            ctx.lineWidth = (isLongWindow(r.window) ? 2 : 1.5) * dpr;
-            ctx.setLineDash([5 * dpr, 4 * dpr]);
-            ctx.beginPath();
-            ctx.moveTo(x, top);
-            ctx.lineTo(x, top + height);
-            ctx.stroke();
-            const w = ctx.measureText(resetLabel(r)).width + 13 * dpr;
+            const w = ctx.measureText(seriesName(r)).width + 13 * dpr;
             const right = { left: x + 3 * dpr, right: x + 3 * dpr + w };
             const leftBox = { left: x - 3 * dpr - w, right: x - 3 * dpr };
             const fits = (b) => b.left >= left && b.right <= left + width;
@@ -239,13 +238,16 @@ function overlayPlugin(list, settings, domain, upcoming) {
             ctx.fillStyle = cssVar("--ink-2");
             ctx.textAlign = "left";
             ctx.textBaseline = "middle";
-            ctx.fillText(resetLabel(r), flipped ? b.left + 3 * dpr : b.left + 12 * dpr, y + h / 2);
+            ctx.fillText(seriesName(r), flipped ? b.left + 3 * dpr : b.left + 12 * dpr, y + h / 2);
           });
 
           // stop_at guides: dashed horizontal lines in muted ink; nearby stops share a label.
           const ink = cssVar("--ink-2");
           const guides = stopLabels(
-            list.map((s) => ({ stop: stopAt(settings, s.provider, s.window), window: windowShort(s.window) })),
+            list.map((s) => ({
+              stop: stopAt(settings, s.provider, s.window),
+              name: `${providerName(s.provider)} ${windowLabel(s.window)}`,
+            })),
             height / dpr / 100,
           );
           for (const stop of guides.lines) {
@@ -262,7 +264,8 @@ function overlayPlugin(list, settings, domain, upcoming) {
           guides.labels.forEach((g, i) => {
             const y = u.valToPos(g.stop, "y", true);
             const onRight = i % 2 === 0;
-            drawLabel(ctx, g.text, onRight ? left + width - 4 * dpr : left + 4 * dpr, y, onRight ? "right" : "left", ink, dpr, top);
+            const label = ctx.measureText(g.text).width + 8 * dpr <= width ? g.text : g.compact;
+            drawLabel(ctx, label, onRight ? left + width - 4 * dpr : left + 4 * dpr, y, onRight ? "right" : "left", ink, dpr, top);
           });
 
           // Projection: dashed segment from the latest reading toward the reset, labelled at its visible end.
@@ -271,22 +274,20 @@ function overlayPlugin(list, settings, domain, upcoming) {
             if (!p?.from || !p?.to) return;
             const t0 = parseTime(p.from[0]) / 1000;
             const t1 = parseTime(p.to[0]) / 1000;
-            const x0 = u.valToPos(t0, "x", true);
-            const y0 = u.valToPos(p.from[1], "y", true);
-            const x1 = u.valToPos(t1, "x", true);
-            const y1 = u.valToPos(p.to[1], "y", true);
+            const end = Math.min(t1, domain.max);
+            const yAt = (t) => u.valToPos(p.from[1] + (p.to[1] - p.from[1]) * (t - t0) / (t1 - t0), "y", true);
+            const xEnd = u.valToPos(end, "x", true);
+            const yEnd = yAt(end);
             const color = seriesColor(s);
             ctx.strokeStyle = color;
             ctx.lineWidth = 2 * dpr;
             ctx.setLineDash([6 * dpr, 4 * dpr]);
             ctx.beginPath();
-            ctx.moveTo(x0, y0);
-            ctx.lineTo(x1, y1);
+            ctx.moveTo(u.valToPos(t0, "x", true), yAt(t0));
+            if (t0 < domain.now && domain.now < end) ctx.lineTo(nowX, yAt(domain.now));
+            ctx.lineTo(xEnd, yEnd);
             ctx.stroke();
             ctx.setLineDash([]);
-            const xEnd = Math.min(x1, left + width - 2 * dpr);
-            const frac = x1 === x0 ? 1 : (xEnd - x0) / (x1 - x0);
-            const yEnd = y0 + (y1 - y0) * frac;
             const text = `${pct(p.to[1])} at reset`;
             drawLabel(ctx, text, xEnd, Math.max(top + 16 * dpr, yEnd - 4 * dpr), "right", cssVar("--ink"), dpr);
           });
@@ -298,7 +299,7 @@ function overlayPlugin(list, settings, domain, upcoming) {
 }
 
 function tickLabel(t, domain, step) {
-  if (t === domain.now) return "now";
+  if (t === domain.now) return domain.now - domain.min < FUTURE_SECONDS ? "now*" : "now";
   const d = new Date(t * 1000);
   if (d.getHours() === 0 && d.getMinutes() === 0) return dayFmt.format(d);
   return step >= 86400 ? dayFmt.format(d) : hourFmt.format(d);
@@ -307,13 +308,9 @@ function tickLabel(t, domain, step) {
 const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric" });
 const hourFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric" });
 
-function buildMain(node, list, range, settings, data) {
-  const now = (parseTime(data.now) ?? nowMs()) / 1000;
-  const domain = timeDomain(range, now);
+function buildMain(node, list, range, settings, domain, upcoming) {
   const span = RANGE_SECONDS[range] ?? RANGE_SECONDS["7d"];
-  const upcoming = upcomingResets(list, domain);
-  const aligned = alignSeries(list);
-  const many = list.length > 2;
+  const aligned = list.length ? alignSeries(list) : [[domain.min, domain.max]];
   const series = [
     {
       label: "Time",
@@ -323,9 +320,9 @@ function buildMain(node, list, range, settings, data) {
       const color = seriesColor(s);
       const long = isLongWindow(s.window);
       return {
-        label: many ? seriesName(s) : windowLabel(s.window),
+        label: current.key === ALL ? seriesName(s) : windowLabel(s.window),
         // Over a week or more the five-hour sawtooth recedes so the weekly trend reads first.
-        stroke: long ? color : alpha(color, span > 86400 ? 0.45 : 0.7),
+        stroke: color,
         width: long ? 2 : span > 86400 ? 1 : 1.5,
         spanGaps: false,
         points: { show: false },
@@ -437,14 +434,17 @@ function renderSelectors(all) {
   );
 }
 
-function caption(list, upcoming) {
-  if (!list.length) return "";
-  const parts = [];
+function caption(list, upcoming, range, settings) {
+  const shortRange = range === "5h" || range === "24h";
+  const parts = [shortRange
+    ? `* The time scale changes at the solid now line. The left shows the past ${range} and the right shows the next 7 days`
+    : "The solid line marks now"];
+  if (!list.length) parts.push("No readings in this range yet");
   for (const s of list) {
     const last = s.points.at(-1);
-    let text = `${seriesName(s)} ${last ? pct(last[1]) : "–"} now`;
-    if (s.current_reset) text += `, resets ${localDateTime(s.current_reset)}`;
-    parts.push(text);
+    const stop = stopAt(settings, s.provider, s.window);
+    parts.push(`${seriesName(s)} last read ${pct(last[1])} at ${localDateTime(last[0])}` +
+      (stop <= 100 ? ` (stop at ${stop}%)` : ""));
     if (s.projection) {
       const hrs = Number(s.projection.basis_hours);
       parts.push(
@@ -453,11 +453,9 @@ function caption(list, upcoming) {
       );
     }
   }
-  parts.push(
-    upcoming.length
-      ? "Dashed vertical lines mark the resets in the next 7 days; the solid line marks now"
-      : "No reported resets in the next 7 days; the solid line marks now",
-  );
+  parts.push(upcoming.length
+    ? `Dashed vertical lines mark the resets in the next 7 days: ${upcoming.map(resetText).join("; ")}`
+    : "No reported resets in the next 7 days");
   return `${parts.join(". ")}.`;
 }
 
@@ -475,20 +473,32 @@ function draw() {
     return;
   }
   const all = data.series ?? [];
-  renderSelectors(all);
+  const status = current.status;
+  const domain = timeDomain(current.range, (parseTime(status?.now ?? data.now) ?? nowMs()) / 1000);
+  const reported = upcomingResets(status?.providers, domain.now);
+  const resets = reported.filter((r) => r.t <= domain.max);
+  renderSelectors([...all, ...resets]);
   for (const b of document.querySelectorAll("#history-ranges [data-range]")) {
     b.setAttribute("aria-checked", String(b.dataset.range === current.range));
   }
-  const list = selectSeries(all, current.key);
-  if (!list.length) {
+  const upcoming = resets.filter((r) => current.key === ALL || seriesKey(r) === current.key);
+  const list = selectSeries(all, current.key).map((s) => {
+    // A new status may arrive before the matching history response.
+    if (!s.projection) return s;
+    const end = parseTime(s.projection.to[0]) / 1000;
+    const matches = reported.some((r) => r.provider === s.provider && r.group === (s.group ?? null) &&
+      r.window === s.window && r.t === end);
+    return matches ? s : { ...s, projection: null };
+  });
+  if (!list.length && !upcoming.length) {
     chartNode.append(el("div", { class: "chart-empty", text: "No readings in this range yet." }));
     cap.textContent = "";
   } else {
-    const name = current.key === ALL ? "All quotas" : sourceName(list[0].provider, list[0].group);
+    const pool = list[0] ?? upcoming[0];
+    const name = current.key === ALL ? "All quotas" : sourceName(pool.provider, pool.group);
     chartNode.setAttribute("aria-label", `${name}: usage over the last ${current.range} and resets over the next 7 days`);
-    main = buildMain(chartNode, list, current.range, current.settings, data);
-    const now = (parseTime(data.now) ?? nowMs()) / 1000;
-    cap.textContent = caption(list, upcomingResets(list, timeDomain(current.range, now)));
+    main = buildMain(chartNode, list, current.range, current.settings, domain, upcoming);
+    cap.textContent = caption(list, upcoming, current.range, current.settings);
   }
 
   const cr = (data.credits ?? []).find((c) => c.provider === "codex" && (c.points ?? []).length);
@@ -496,9 +506,9 @@ function draw() {
   if (cr) {
     credits = buildCredits(creditsNode, cr.points, current.range, data);
     const first = cr.points[0][1];
-    const last = cr.points.at(-1)[1];
+    const [observedAt, last] = cr.points.at(-1);
     document.getElementById("credits-caption").textContent =
-      `Balance ${number(last, 2)} now; ${number(first - last, 2)} spent over the last ${current.range}.`;
+      `Balance ${number(last, 2)} at ${localDateTime(observedAt)}; ${number(first - last, 2)} spent over the last ${current.range}.`;
   }
 }
 
@@ -511,10 +521,7 @@ function resize() {
 
 export function initHistory(onRange) {
   for (const b of document.querySelectorAll("#history-ranges [data-range]")) {
-    b.addEventListener("click", () => {
-      current.range = b.dataset.range;
-      onRange(current.range);
-    });
+    b.addEventListener("click", () => onRange(b.dataset.range));
   }
   let pending = 0;
   observer = new ResizeObserver(() => {
@@ -526,9 +533,11 @@ export function initHistory(onRange) {
   return current.range;
 }
 
-export function renderHistory(data, settings) {
+export function renderHistory(data, settings, status) {
   current.data = data;
+  current.range = data.range;
   current.settings = settings;
+  current.status = status;
   draw();
 }
 

@@ -36,15 +36,16 @@ const GROUPS = {
 };
 
 function knownGroup(provider, group) {
-  return group ? (GROUPS[provider]?.[group] ?? null) : null;
+  const pools = Object.hasOwn(GROUPS, provider) ? GROUPS[provider] : null;
+  return pools && Object.hasOwn(pools, group) ? pools[group] : null;
 }
 
 export function providerName(p) {
-  return PROVIDERS[p]?.name ?? p;
+  return Object.hasOwn(PROVIDERS, p) ? PROVIDERS[p].name : p;
 }
 
 export function providerCode(p) {
-  return PROVIDERS[p]?.code ?? String(p).slice(0, 2).toUpperCase();
+  return Object.hasOwn(PROVIDERS, p) ? PROVIDERS[p].code : String(p).slice(0, 2).toUpperCase();
 }
 
 // A pool's display name: "AGY-Gemini" for Antigravity's "Gemini Models", else the vendor's group name.
@@ -64,7 +65,7 @@ export function sourceName(provider, group) {
 function colorKey(p, group) {
   const known = knownGroup(p, group);
   if (known) return known.color;
-  return PROVIDERS[p] ? p : "other";
+  return Object.hasOwn(PROVIDERS, p) ? p : "other";
 }
 
 export function providerClass(p, group = null) {
@@ -81,15 +82,28 @@ export function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
-const WINDOW_LABELS = { five_hour: "5-hour", seven_day: "7-day", weekly: "Weekly" };
-const WINDOW_SHORT = { five_hour: "5h", seven_day: "7d", weekly: "wk" };
+const WINDOW_LABELS = { five_hour: "5H", seven_day: "7D", weekly: "7D" };
 
 export function windowLabel(w) {
-  return WINDOW_LABELS[w] ?? w;
+  return Object.hasOwn(WINDOW_LABELS, w) ? WINDOW_LABELS[w] : w;
 }
 
-export function windowShort(w) {
-  return WINDOW_SHORT[w] ?? w;
+// In prose, translate window references while preserving model ids, user notes and configuration keys.
+export function reasonLabel(reason) {
+  return reason
+    .replace(/(windows\[\d+\] |configured window )(five_hour|weekly|seven_day)\b/g,
+      (_, prefix, name) => prefix + windowLabel(name))
+    .replace(/(no fresh |missing its )([\w, ]+?)( window| bucket)\b/g,
+      (_, prefix, names, suffix) => prefix + names.split(", ").map(windowLabel).join(", ") + suffix)
+    .replace(/\b(five_hour|seven_day)(?= was at 100%)/g, windowLabel)
+    .replace(/\bno weekly window\b/g, "no 7D window")
+    .replace(/gemini reports no windows in group '(Gemini Models|Claude and GPT models)'/g,
+      (_, group) => `${groupName("gemini", group)} reports no windows`);
+}
+
+export function settingLabel(key) {
+  const match = /^providers\.(\w+)\.stop_at\.(.+)$/.exec(key);
+  return match ? `${providerName(match[1])} ${windowLabel(match[2])} stop threshold` : key;
 }
 
 export function isLongWindow(w) {

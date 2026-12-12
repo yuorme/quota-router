@@ -92,20 +92,21 @@ export function selectorKeys(all) {
   return [ALL, ...new Set((all ?? []).map(seriesKey))];
 }
 
-// Upcoming resets on the chart: each shown window's vendor-reported reset (`current_reset`) after now and within
-// the domain, soonest first. Only the vendor's reset times are drawn; later cycles are not extrapolated.
-export function upcomingResets(list, d) {
+// Only the latest status can supply future markers. A stale report may still name a future deadline.
+export function upcomingResets(providers, now) {
   const out = [];
   const seen = new Set();
-  for (const s of list) {
-    const ms = s.current_reset ? Date.parse(s.current_reset) : Number.NaN;
-    if (!Number.isFinite(ms)) continue;
-    const t = ms / 1000;
-    if (t <= d.now || t > d.max) continue;
-    const id = `${seriesKey(s)}|${s.window}|${t}`;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    out.push({ t, provider: s.provider, group: s.group ?? null, window: s.window, iso: s.current_reset });
+  for (const p of providers ?? []) {
+    if (p.status !== "ok" && p.status !== "stale") continue;
+    for (const w of p.windows ?? []) {
+      const t = Date.parse(w.resets_at) / 1000;
+      if (!(t > now)) continue;
+      const id = JSON.stringify([p.provider, w.group ?? null, w.name, t]);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ t, provider: p.provider, group: w.group ?? null, window: w.name,
+        iso: w.resets_at, stale: p.status === "stale" });
+    }
   }
   return out.sort((a, b) => a.t - b.t);
 }
@@ -135,31 +136,27 @@ export function labelOrder(resets) {
   return resets.map((r, i) => i).sort((a, b) => Number(long(resets[b])) - Number(long(resets[a])) || resets[a].t - resets[b].t);
 }
 
-// The reset line nearest `x` (CSS px) within `tolerance`, given each line's x; -1 if none.
-export function nearestLine(xs, x, tolerance = 8) {
-  let best = -1;
-  let bestDist = tolerance;
-  xs.forEach((lx, i) => {
-    const dist = Math.abs(lx - x);
-    if (dist <= bestDist) {
-      best = i;
-      bestDist = dist;
-    }
-  });
-  return best;
+// Nearby strokes share a dash cycle. Each keeps its true x coordinate and draws in a separate phase.
+export function resetClusters(resets, xPos) {
+  const clusters = [];
+  for (const reset of resets) {
+    const mark = { reset, x: xPos(reset.t) };
+    const last = clusters.at(-1);
+    if (last && mark.x - last.at(-1).x < 4) last.push(mark);
+    else clusters.push([mark]);
+  }
+  return clusters;
 }
 
-// stop_at guide labels: one per distinct stop (windows named once each), and stops closer than `minGapPx` on a plot
-// `pxPerPoint` px per percentage point share one label at the lowest of them. `entries`: [{stop, window}] with the
-// window's short name.
+// Nearby horizontal guides share a compact numeric label. The caption identifies each window's threshold.
 export function stopLabels(entries, pxPerPoint, minGapPx = 16) {
-  const byStop = new Map();
-  for (const { stop, window } of entries) {
-    if (!(stop <= 100)) continue;
-    if (!byStop.has(stop)) byStop.set(stop, []);
-    if (!byStop.get(stop).includes(window)) byStop.get(stop).push(window);
+  const names = new Map();
+  for (const { stop, name } of entries) {
+    if (stop > 100) continue;
+    if (!names.has(stop)) names.set(stop, new Set());
+    names.get(stop).add(name);
   }
-  const stops = [...byStop.keys()].sort((a, b) => b - a);
+  const stops = [...names.keys()].sort((a, b) => b - a);
   const groups = [];
   for (const stop of stops) {
     const last = groups.at(-1);
@@ -173,7 +170,8 @@ export function stopLabels(entries, pxPerPoint, minGapPx = 16) {
     lines: stops,
     labels: groups.map((g) => ({
       stop: g.at,
-      text: `stop ${g.parts.map((v) => `${byStop.get(v).join(", ")} ${fmt(v)}`).join(" · ")}`,
+      text: `stop ${g.parts.map((v) => `${[...names.get(v)].join(", ")} ${fmt(v)}`).join(" · ")}`,
+      compact: `stop ${g.parts.map(fmt).join(" · ")}`,
     })),
   };
 }

@@ -19,7 +19,7 @@
   --c-claude: #eb6834;
   --c-codex: #1baf7a;
   --c-gemini: #2a78d6;
-  --c-agy-claude: #7fb0ec;
+  --c-agy-claude: #47418c;
   --c-other: #6250d6;
 
   /* Status: always shown with a text label, never color alone. */
@@ -366,7 +366,7 @@ input[type="checkbox"] {
   position: absolute;
   top: 4px;
   z-index: 2;
-  max-width: 240px;
+  max-width: min(260px, 100%);
   padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -375,9 +375,8 @@ input[type="checkbox"] {
   font-size: 0.8rem;
   line-height: 1.3;
   pointer-events: none;
-  transform: translateX(6px);
 }
-.chart-tip-left { transform: translateX(calc(-100% - 6px)); }
+.chart-tip .swatch { margin-right: 4px; }
 .chart-tip[hidden] { display: none; }
 
 /* Free resets */

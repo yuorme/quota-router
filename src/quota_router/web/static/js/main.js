@@ -12,6 +12,7 @@ import { makeCommit, renderAudit, renderSettings } from "./settings.js";
 const state = { status: null, settings: null, history: null, range: "7d", updating: false };
 // Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
 let statusSeq = 0;
+let historySeq = 0;
 // Refreshes whose POST (the collection) hasn't completed yet.
 let refreshing = 0;
 
@@ -31,6 +32,7 @@ function applyStatus(status, settles = true) {
   state.status = status;
   if (settles) state.updating = false;
   syncClock(status.now);
+  if (state.history) renderHistory(state.history, state.settings, status);
   setUpdated();
   drawNow();
 }
@@ -58,11 +60,15 @@ function planInputsChanged() {
 }
 
 async function loadHistory() {
+  const mine = ++historySeq;
+  const range = state.range;
   try {
-    state.history = await api.history(state.range);
-    renderHistory(state.history, state.settings);
+    const history = await api.history(range);
+    if (mine !== historySeq) return;
+    state.history = { ...history, range };
+    renderHistory(state.history, state.settings, state.status);
   } catch (e) {
-    reportError(e, "History");
+    if (mine === historySeq) reportError(e, "History");
   }
 }
 
@@ -88,7 +94,7 @@ async function loadSettings() {
     renderSettings(state.settings, commit);
     // stop_at and allow_credits shape the Now badges and the chart guides.
     drawNow();
-    if (state.history) renderHistory(state.history, state.settings);
+    if (state.history) renderHistory(state.history, state.settings, state.status);
   } catch (e) {
     reportError(e, "Settings");
   }
@@ -158,6 +164,7 @@ function start() {
   setInterval(() => {
     if (document.visibilityState !== "visible") return;
     loadStatus();
+    loadHistory();
     loadResets();
   }, 120000);
   document.addEventListener("visibilitychange", () => {
