@@ -23,5 +23,5 @@ def utc(value: datetime) -> datetime | None:
         return None
     try:
         return value.astimezone(UTC)
-    except (OverflowError, ValueError):
+    except OverflowError, ValueError:
         return None

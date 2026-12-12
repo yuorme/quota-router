@@ -332,7 +332,7 @@ def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict
         provider = row["provider"]
         try:
             report = report_from_dict(loads(row["report_json"]))
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except ValueError, KeyError, TypeError, AttributeError:
             report = unknown(provider, "store", "recorded snapshot is unreadable")
         out[provider] = Recorded(report, parse_db_time(row["recorded_at"]))
     return out
@@ -405,7 +405,7 @@ def credit_points(conn: sqlite3.Connection, since: datetime, until: datetime) ->
     for r in rows:
         try:
             balance = loads(r["credits_json"]).get("balance")
-        except (ValueError, AttributeError):
+        except ValueError, AttributeError:
             continue
         if isinstance(balance, str):
             out.append((r["provider"], parse_db_time(r["observed_at"]), balance))
