@@ -76,12 +76,12 @@ See README.md for the commands, sensors and JSON schema.
 
 ## Merging
 - Every change reaches `main` through a pull request; `main` requires the `test (3.15)` CI check.
-- A pull request merges automatically, with a merge commit, once the latest reviewer verdict on its current head is
-  APPROVE and CI is green. The orchestrator enables auto-merge (`gh pr merge N --auto --merge`) only after that
-  verdict, for that head.
-- GitHub keeps auto-merge enabled when new commits are pushed. Push nothing to a pull request with auto-merge on; if
-  the head changes anyway, the orchestrator disables it (`gh pr merge N --disable-auto`) until a reviewer approves the
-  new head.
-- Reviews cross models: the reviewer's model must differ from every model that wrote or fixed the branch. Each verdict
-  is a pull request comment that states the reviewer's model and effort.
+- Each reviewer verdict is a pull request comment that states the reviewer's model and effort and the commit SHA it
+  reviewed. Reviews cross models: the reviewer's model must differ from every model that wrote or fixed the branch.
+- A pull request merges automatically, with a merge commit, once the latest verdict is APPROVE for the SHA that is
+  still its head and CI is green. The orchestrator checks that match, then enables auto-merge
+  (`gh pr merge N --auto --merge`).
+- GitHub keeps auto-merge enabled when new commits are pushed. Before any push to a pull request with auto-merge on,
+  disable it first (`gh pr merge N --disable-auto`). If the head changes anyway, the orchestrator disables it at once.
+  Either way it stays off until a reviewer approves the new head.
 - Only pull requests whose issue is labelled `needs-human` wait for the user to merge; open those as drafts.
