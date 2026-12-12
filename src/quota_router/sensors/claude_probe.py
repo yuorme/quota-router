@@ -1,7 +1,6 @@
-"""Claude probe (opt-in): run a one-turn headless Claude Code request and read its rate-limit event.
+"""Claude sensor: run a one-turn headless Claude Code request and read its rate-limit event.
 
-Some Claude Code front ends (desktop app, SDK harnesses) never run the status line command, so the status line
-file goes stale. With `[claude] probe = true`, quota-router runs Claude Code itself:
+With `[claude] probe` enabled (the default), quota-router runs Claude Code itself:
 
     claude -p --model haiku --output-format stream-json --verbose --max-turns 1 --tools "" ... -- hi
 
@@ -40,7 +39,6 @@ from pathlib import Path
 from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, finalize, unknown
 from ._proc import Runner, RunResult, read_regular_file, run_command, write_private_file
 from ._validate import ParseError, boolean, epoch_seconds, fail_closed, loads, number, obj, optional, req, string
-from .claude import overage_live
 
 PROVIDER = "claude"
 SOURCE = "claude -p rate_limit_event"
@@ -130,10 +128,12 @@ def parse_event(
     }
     if not windows:
         return unknown(PROVIDER, source, "rate_limit_event has no windows")
+    missing = [name for name in KNOWN_MINUTES if name not in unified]
     report = ProviderReport(
         provider=PROVIDER,
-        status=Status.OK,
+        status=Status.STALE if missing else Status.OK,
         source=source,
+        reason=f"no fresh {', '.join(missing)} window" if missing else None,
         observed_at=observed_at,
         windows=tuple(windows),
         details=details,
@@ -273,14 +273,17 @@ def _last_attempt(path: Path, now: datetime) -> tuple[datetime | None, str | Non
     return attempted, None
 
 
-def _veto(known: list[ProviderReport], now: datetime) -> str | None:
-    """Why a probe would be billed as extra usage right now, from the last known readings (any freshness)."""
-    for report in known:
-        for w in report.windows:
-            if w.used_percent >= 100 and w.resets_at is not None and w.resets_at > now:
-                label = w.name if w.name in KNOWN_MINUTES else "a window"
-                return f"{label} was at 100% (until {w.resets_at:%Y-%m-%d %H:%M}Z)"
-        if overage_live(report, now):
+def _veto(report: ProviderReport, now: datetime) -> str | None:
+    """Why a probe would be billed as extra usage, even if the last reading is stale."""
+    exhausted = [w for w in report.windows if w.used_percent >= 100 and w.resets_at is not None]
+    for w in exhausted:
+        if w.resets_at > now:
+            label = w.name if w.name in KNOWN_MINUTES else "a window"
+            return f"{label} was at 100% (until {w.resets_at:%Y-%m-%d %H:%M}Z)"
+    if report.details.get("is_using_overage") is True:
+        # Overage applies until the last exhausted window resets, or the last reported window if none is at 100%.
+        resets = [w.resets_at for w in exhausted or report.windows if w.resets_at is not None]
+        if not resets or max(resets) > now:
             return "overage was in use at the last reading"
     return None
 
@@ -294,15 +297,10 @@ def read(
     min_interval_seconds: float,
     now: datetime,
     max_age_seconds: float,
-    known: list[ProviderReport] = (),
-    allow_run: bool = True,
     force: bool = False,
     run: Runner | None = None,
 ) -> ProviderReport:
-    """Return the probe's view: a fresh probe when allowed and safe, else the validated cached reading.
-
-    `known` holds the other readings (status line file) for the billing veto.
-    """
+    """Return a fresh probe when allowed and safe, else the validated cached reading."""
 
     def cached_view() -> ProviderReport | None:
         cached = load_cache(state_file, now)
@@ -326,8 +324,6 @@ def read(
     cached_report = cached_view()
     if cached_report is not None and cached_report.status is Status.OK and not force:
         return cached_report
-    if not (allow_run or force):
-        return without_probe(cached_report, "not needed while the status line file is fresh")
     if binary is None:
         return without_probe(cached_report, "claude binary not found; install Claude Code or set [claude] binary")
 
@@ -347,7 +343,7 @@ def read(
         cached_report = cached_view()
         if cached_report is not None and cached_report.status is Status.OK and not force:
             return cached_report
-        veto = _veto([*known, *([cached_report] if cached_report else [])], now)
+        veto = _veto(cached_report, now) if cached_report is not None else None
         if veto:
             return without_probe(cached_report, f"{veto}; a probe would be billed as extra usage")
         last, problem = _last_attempt(attempt_path, now)
@@ -371,6 +367,8 @@ def read(
             return report
         if cached_report is None or cached_report.status is Status.UNKNOWN:
             return report
+        if cached_report.status is Status.OK:
+            return cached_report
         return replace(cached_report, reason=f"{cached_report.reason}; new probe failed: {report.reason}")
     finally:
         os.close(lock)  # releases the flock

@@ -3,10 +3,9 @@
 max_age_seconds = 900          # older vendor data is reported as stale
 
 [claude]
-rate_limits_file = "~/.claude/rate-limits.json"
-probe = false                  # opt in: run a tiny `claude -p` to read rate limits (spends a little quota)
+probe = true                   # run a tiny `claude -p` to read rate limits (spends a little quota)
 probe_model = "haiku"
-probe_min_interval_seconds = 900   # reuse the cached probe reading while it is newer than this
+probe_min_interval_seconds = 900   # minimum time between ordinary probe attempts
 binary = "claude"              # used by the probe only
 timeout_seconds = 60           # probe timeout
 probe_state_file = "~/.local/state/quota-router/claude-probe.json"   # default honours $XDG_STATE_HOME
@@ -80,8 +79,7 @@ class PaceSettings:
 @dataclass(frozen=True)
 class Config:
     max_age_seconds: float = 900.0
-    claude_rate_limits_file: Path = field(default_factory=lambda: Path("~/.claude/rate-limits.json").expanduser())
-    claude_probe: bool = False
+    claude_probe: bool = True
     claude_probe_model: str = "haiku"
     claude_probe_min_interval_seconds: float = 900.0
     claude_binary: str = "claude"
@@ -150,7 +148,6 @@ def parse_config(data: dict) -> Config:
     allowed = {
         "": {"max_age_seconds", "claude", "codex", "gemini", "providers", "web", "prices", "pace"},
         "claude": {
-            "rate_limits_file",
             "probe",
             "probe_model",
             "probe_min_interval_seconds",
@@ -284,9 +281,10 @@ def _prices(table: object) -> dict[str, Price]:
 
 def _claude_section(section: dict) -> dict[str, object]:
     kwargs: dict[str, object] = {}
-    for key in ("rate_limits_file", "probe_state_file"):
-        if key in section:
-            kwargs[f"claude_{key}"] = Path(_text(section[key], f"claude.{key}")).expanduser()
+    if "probe_state_file" in section:
+        kwargs["claude_probe_state_file"] = Path(
+            _text(section["probe_state_file"], "claude.probe_state_file")
+        ).expanduser()
     if "probe" in section:
         if not isinstance(section["probe"], bool):
             raise ConfigError(f"claude.probe must be true or false, got {section['probe']!r}")

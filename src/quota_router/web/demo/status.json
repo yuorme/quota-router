@@ -6,7 +6,7 @@
    "provider": "claude",
    "status": "ok",
    "reason": null,
-   "source": "claude status line (~/.claude/rate-limits.json)",
+   "source": "claude -p rate_limit_event",
    "observed_at": "2026-12-10T19:57:00Z",
    "windows": [
     {
@@ -15,7 +15,7 @@
      "used_percent": 63.29,
      "resets_at": "2026-12-10T22:00:00Z",
      "window_minutes": 300,
-     "source": "claude status line (~/.claude/rate-limits.json)",
+     "source": "claude -p rate_limit_event",
      "observed_at": "2026-12-10T19:58:00Z"
     },
     {
@@ -24,7 +24,7 @@
      "used_percent": 45.54,
      "resets_at": "2026-12-13T09:00:00Z",
      "window_minutes": 10080,
-     "source": "claude status line (~/.claude/rate-limits.json)",
+     "source": "claude -p rate_limit_event",
      "observed_at": "2026-12-10T19:57:00Z"
     }
    ],

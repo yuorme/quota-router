@@ -5,7 +5,7 @@ import pytest
 from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router import cli
 from quota_router.model import ProviderReport, Status, unknown
-from quota_router.sensors import codex, gemini
+from quota_router.sensors import claude_probe, codex, gemini
 from quota_router.sensors._proc import RunResult
 
 
@@ -19,15 +19,22 @@ def gemini_ok(cfg, now):
     return gemini.parse_usage(fixture_bytes("gemini", "live.json"), now=now, max_age_seconds=MAX_AGE)
 
 
+def claude_ok(cfg, now):
+    report, _ = claude_probe.parse_stream(
+        fixture_bytes("claude", "probe_live.jsonl"), now=now, max_age_seconds=MAX_AGE
+    )
+    return report
+
+
 def claude_unknown(cfg, now):
-    return unknown("claude", "file:test", "file not found")
+    return unknown("claude", claude_probe.SOURCE, "no rate_limit_event")
 
 
 def claude_stale(cfg, now):
-    return ProviderReport(provider="claude", status=Status.STALE, source="file:test", reason="old")
+    return ProviderReport(provider="claude", status=Status.STALE, source=claude_probe.CACHE_SOURCE, reason="old")
 
 
-ALL_OK = {"claude": gemini_ok, "codex": codex_ok, "gemini": gemini_ok}
+ALL_OK = {"claude": claude_ok, "codex": codex_ok, "gemini": gemini_ok}
 MIXED = {"claude": claude_unknown, "codex": codex_ok, "gemini": gemini_ok}
 
 
@@ -50,7 +57,7 @@ def test_status_exit_0_when_all_ok(capsys):
 def test_status_exit_3_when_any_unknown(capsys):
     code, out = run(capsys, ["status"], MIXED)
     assert code == cli.EXIT_NOT_OK == 3
-    assert "claude unknown: file not found" in out.out
+    assert "claude unknown: no rate_limit_event" in out.out
 
 
 def test_status_exit_3_when_stale(capsys):
@@ -86,8 +93,8 @@ def test_json_schema_is_stable(capsys):
     assert claude == {
         "provider": "claude",
         "status": "unknown",
-        "reason": "file not found",
-        "source": "file:test",
+        "reason": "no rate_limit_event",
+        "source": "claude -p rate_limit_event",
         "observed_at": None,
         "windows": [],
         "credits": None,
@@ -115,39 +122,42 @@ def test_config_error_exits_2(capsys, tmp_path):
     assert "max_age_seconds must be a finite positive number" in out.err
 
 
-def test_doctor_passes_when_everything_is_ok(capsys, tmp_path):
-    rl = tmp_path / "rl.json"
-    rl.write_text("{}")
+def test_removed_claude_file_key_is_a_config_error(capsys, tmp_path):
     cfg = tmp_path / "c.toml"
-    cfg.write_text(f'[claude]\nrate_limits_file = "{rl}"\n')
-    code, out = run(capsys, ["--config", str(cfg), "doctor"], ALL_OK, resolve=lambda name: f"/bin/{name}")
+    cfg.write_text('[claude]\nrate_limits_file = "~/.claude/rate-limits.json"\n')
+    code, out = run(capsys, ["--config", str(cfg), "status", "--provider", "claude"], ALL_OK)
+    assert code == 2
+    assert f"{cfg}: unknown key claude.rate_limits_file" in out.err
+
+
+def test_doctor_passes_when_everything_is_ok(capsys):
+    code, out = run(capsys, ["doctor"], ALL_OK, resolve=lambda name: f"/bin/{name}")
     assert code == 0, out.out
     assert "FAIL" not in out.out
+    assert "[PASS] claude: binary: /bin/claude" in out.out
+    assert "[PASS] claude: probe rate limits: ok (2 windows)" in out.out
     assert "[PASS] codex: binary: /bin/codex" in out.out
 
 
-def test_doctor_fails_with_fixes(capsys, tmp_path):
-    cfg = tmp_path / "c.toml"
-    cfg.write_text(f'[claude]\nrate_limits_file = "{tmp_path / "missing.json"}"\n')
+def test_doctor_fails_with_fixes(capsys):
     resolve = {"codex": "/bin/codex", "agy": None}.get
     sensors = {**ALL_OK, "codex": lambda c, n: unknown("codex", "x", "not logged in")}
-    code, out = run(capsys, ["--config", str(cfg), "doctor"], sensors, resolve=resolve)
+    code, out = run(capsys, ["doctor"], sensors, resolve=resolve)
     assert code == cli.EXIT_DOCTOR_FAILED == 1
-    assert "[FAIL] claude: rate-limits file" in out.out
-    assert "claude-statusline-snippet.sh" in out.out
+    assert "[FAIL] claude: binary: 'claude' not found" in out.out
+    assert "Install Claude Code" in out.out
     assert "[FAIL] codex: app-server rate limits: unknown: not logged in" in out.out
     assert "codex login" in out.out
     assert "[FAIL] gemini: binary: 'agy' not found" in out.out
 
 
-def test_doctor_stale_claude_gets_refresh_advice(capsys, tmp_path):
-    rl = tmp_path / "rl.json"
-    rl.write_text("{}")
-    cfg = tmp_path / "c.toml"
-    cfg.write_text(f'[claude]\nrate_limits_file = "{rl}"\n')
-    code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "claude"], {"claude": claude_stale})
+def test_doctor_stale_claude_gets_refresh_advice(capsys):
+    code, out = run(
+        capsys, ["doctor", "--provider", "claude"], {"claude": claude_stale}, resolve=lambda n: f"/bin/{n}"
+    )
     assert code == 1
-    assert "stale: old" in out.out and "only updates after an API reply" in out.out
+    assert "[FAIL] claude: probe rate limits: stale: old" in out.out
+    assert "quota-router status --refresh --provider claude" in out.out
 
 
 def test_refresh_sets_probe_force(capsys):
@@ -155,45 +165,29 @@ def test_refresh_sets_probe_force(capsys):
 
     def spy(cfg, now):
         seen.append(cfg.claude_probe_force)
-        return gemini_ok(cfg, now)
+        return claude_ok(cfg, now)
 
     run(capsys, ["status", "--provider", "claude"], {**ALL_OK, "claude": spy})
     run(capsys, ["status", "--refresh", "--provider", "claude"], {**ALL_OK, "claude": spy})
     assert seen == [False, True]
 
 
-def test_doctor_stale_file_suggests_probe(capsys, tmp_path):
-    rl = tmp_path / "rl.json"
-    rl.write_text("{}")
+def test_doctor_disabled_claude_suggests_enabling_probe(capsys, tmp_path):
     cfg = tmp_path / "c.toml"
-    cfg.write_text(f'[claude]\nrate_limits_file = "{rl}"\n')
-    code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "claude"], {"claude": claude_stale})
-    assert code == 1
-    assert "probe = true" in out.out
+    cfg.write_text("[claude]\nprobe = false\n")
 
+    def unexpected_call(*args):
+        pytest.fail("doctor touched the disabled probe")
 
-def test_doctor_with_probe_enabled(capsys, tmp_path):
-    cfg = tmp_path / "c.toml"
-    cfg.write_text(f'[claude]\nrate_limits_file = "{tmp_path / "absent.json"}"\nprobe = true\n')
     code, out = run(
         capsys,
         ["--config", str(cfg), "doctor", "--provider", "claude"],
-        {"claude": gemini_ok},
-        resolve=lambda name: f"/bin/{name}",
-    )
-    assert code == 0, out.out
-    assert "[PASS] claude: binary: /bin/claude" in out.out
-    assert "absent (optional with the probe)" in out.out
-    assert "[PASS] claude: rate limits (file or probe)" in out.out
-    code, out = run(
-        capsys,
-        ["--config", str(cfg), "doctor", "--provider", "claude"],
-        {"claude": claude_unknown},
-        resolve=lambda n: None,
+        {"claude": unexpected_call},
+        resolve=unexpected_call,
     )
     assert code == 1
-    assert "[FAIL] claude: binary: 'claude' not found" in out.out
-    assert "status --refresh" in out.out
+    assert "[FAIL] claude: probe: disabled by configuration" in out.out
+    assert "[claude] probe = true" in out.out
 
 
 def test_freshness_is_rechecked_after_the_sensor_returns():  # B7
