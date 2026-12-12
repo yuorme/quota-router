@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import threading
 from datetime import datetime, timedelta
@@ -171,6 +172,61 @@ def test_static_files(client):
         assert client.get(path)[0] == 404, path
 
 
+# Each static-path guard on its own: every refused path below passes the other guards, so only the guard named
+# in the test stands between the request and a real file.
+
+
+def test_static_refuses_dot_dot_segments_even_inside_the_root(client):
+    """The segment check refuses `..` outright, before any path is resolved: these stay inside the root."""
+    assert client.get("/vendor/uPlot.min.css")[0] == 200
+    for path in ("/vendor/../app.js", "/vendor/../vendor/uPlot.min.css", "/static/vendor/../app.js"):
+        assert client.get(path)[0] == 404, path
+
+
+def test_static_refuses_dotfiles(env, client):
+    """Allowed extension, inside the root, a real file: only the leading dot refuses them."""
+    static = env / "static"
+    (static / ".hidden.js").write_text("dot")
+    (static / ".config").mkdir()
+    (static / ".config" / "app.json").write_text("{}")
+    (static / "vendor" / ".env.txt").write_text("dot")
+    (static / "visible.js").write_text("dot")
+    assert client.get("/visible.js")[2] == b"dot"  # the same file without the dot is served
+    for path in ("/.hidden.js", "/.config/app.json", "/vendor/.env.txt", "/static/.hidden.js"):
+        assert client.get(path)[0] == 404, path
+
+
+def test_static_refuses_extensions_off_the_allowlist(env, client):
+    """Safe names, inside the root, real files: only the extension refuses them."""
+    static = env / "static"
+    for name in ("Makefile", "app.js.bak", "quota.db", "key.pem"):
+        (static / name).write_text("x")
+    assert client.get("/app.js")[0] == 200
+    for path in ("/notes.py", "/Makefile", "/app.js.bak", "/quota.db", "/key.pem", "/static/notes.py"):
+        assert client.get(path)[0] == 404, path
+
+
+def test_static_refuses_paths_that_resolve_outside_the_root(env, client):
+    """Safe segments and an allowed extension, but a symlink leads out of the root: only the containment check
+    (after resolving) refuses them."""
+    static = env / "static"
+    (static / "link.js").symlink_to(env / "secret.js")
+    (static / "outside").symlink_to(env, target_is_directory=True)
+    (static / "alias.js").symlink_to(static / "app.js")
+    assert client.get("/alias.js")[2] == b"console.log(1)"  # a link that stays inside is served
+    for path in ("/link.js", "/outside/secret.js", "/static/link.js"):
+        assert client.get(path)[0] == 404, path
+
+
+def test_server_binds_loopback_only(client):
+    """The socket is bound to 127.0.0.1 itself. The other tests can't tell: they connect to 127.0.0.1, which a
+    0.0.0.0 (or "") bind would also accept."""
+    sock = client.server.socket
+    assert sock.family == socket.AF_INET
+    assert sock.getsockname() == ("127.0.0.1", client.port)
+    assert client.server.server_address == ("127.0.0.1", client.port)
+
+
 def test_api_responses_have_security_headers(client):
     status, resp, _ = client.get("/api/status")
     assert status == 200
@@ -210,6 +266,20 @@ def test_foreign_origin_is_refused_on_patch_and_delete(client, method):
     assert client.get(f"/api/ledger/{e['id']}")[2]["note"] == "keep"  # neither edited nor deleted
     same = {"Origin": f"http://{client.host}"}
     assert client.request(method, f"/api/ledger/{e['id']}", body, headers=same)[0] == 200
+
+
+@pytest.mark.parametrize("second", ["{host}", "evil.example", TAILNET])
+def test_duplicate_host_is_refused(client, second):
+    """Two Host headers are refused whatever they say: neither the first nor the last is picked."""
+    dup = {"Host": second.format(host=client.host)}  # sent after the client's own Host header
+    for path in ("/api/status", "/"):
+        status, resp, body = client.get(path, headers=dup)
+        assert status == 421, path
+        assert_security_headers(resp)
+    assert body == {"error": "Host not allowed"}
+    status, _, body = client.request("POST", "/api/refresh", {}, headers=dup)
+    assert status == 421 and body == {"error": "Host not allowed"}
+    assert all(p["recorded_at"] is None for p in client.get("/api/status")[2]["providers"])  # no refresh ran
 
 
 @pytest.mark.parametrize("host", ["localhost:{port}", "127.0.0.1:{port}", TAILNET, TAILNET.upper()])
@@ -338,12 +408,16 @@ def test_refresh_keeps_sub_second_order_against_a_cli_record(env, client, monkey
         # The refresh's readings are observed at the clock's full-precision time, in both tables.
         snap = conn.execute("SELECT observed_at FROM snapshots WHERE recorded_at LIKE '%.800000Z'").fetchall()
         windows = conn.execute(
-            "SELECT w.observed_at FROM snapshot_windows w JOIN snapshots s ON s.id = w.snapshot_id"
-            " WHERE s.provider = 'codex' AND s.recorded_at LIKE '%.800000Z'"
+            "SELECT s.provider, w.name, w.observed_at FROM snapshot_windows w"
+            " JOIN snapshots s ON s.id = w.snapshot_id WHERE s.recorded_at LIKE '%.800000Z'"
         ).fetchall()
     assert [r[0] for r in stored] == ["2026-12-10T19:03:24.100000Z", "2026-12-10T19:03:24.800000Z"]
     assert snap and {r[0] for r in snap} == {"2026-12-10T19:03:24.800000Z"}
-    assert windows and {r[0] for r in windows} == {"2026-12-10T19:03:24.800000Z"}
+    # Every provider's windows, Claude's included, keep the full-precision time.
+    claude = sorted((name, at) for provider, name, at in windows if provider == "claude")
+    assert claude == [("five_hour", "2026-12-10T19:03:24.800000Z"), ("seven_day", "2026-12-10T19:03:24.800000Z")]
+    assert {r[0] for r in windows} == {"claude", "codex", "gemini"}
+    assert {r[2] for r in windows} == {"2026-12-10T19:03:24.800000Z"}
     # Round only for display.
     assert doc["now"] == fresh["now"] == "2026-12-10T19:03:24Z"
     assert by_name(doc, "codex")["recorded_at"] == "2026-12-10T19:03:24Z"
@@ -357,7 +431,9 @@ def test_refresh_takes_no_body_and_one_at_a_time(client):
     assert client.request("POST", "/api/refresh", {"x": 1})[0] == 400
     client.app.refresh_lock.acquire()
     try:
-        assert client.request("POST", "/api/refresh")[0] == 429
+        status, resp, body = client.request("POST", "/api/refresh")
+        assert status == 429 and body == {"error": "a refresh is already running"}
+        assert_security_headers(resp)  # CSP, nosniff, no-store and DENY on the busy reply too
     finally:
         client.app.refresh_lock.release()
 
@@ -839,8 +915,6 @@ def test_csp_directives_on_success_and_error(client):
 
 def raw_request(client, data: bytes):
     """Send bytes as-is and parse the reply with http.client (for http.server's own error paths)."""
-    import socket
-
     sock = socket.create_connection(("127.0.0.1", client.port), timeout=10)
     sock.sendall(data)
     sock.shutdown(socket.SHUT_WR)  # nothing more is coming, so a short body ends here
