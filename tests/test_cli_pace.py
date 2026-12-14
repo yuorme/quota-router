@@ -88,6 +88,40 @@ def test_plan_ranks_a_cold_pool_first_from_recorded_history(capsys, paths, tmp_p
     assert doc["reasons"][1] == "pace cold: windows[0] weekly projects 70% at reset vs target 99%, ~29 pts unused"
 
 
+def test_hot_start_warns_and_ranks_after_a_cooler_runnable_candidate(capsys, paths, tmp_path):
+    (tmp_path / ".quota-router.toml").write_text(FLIP)
+    sensors = {"claude": lambda c, n: claude(80, 48), "codex": lambda c, n: codex(30, 155)}
+    record(paths, claude, 80, 120, 48)
+    argv = ["plan", "--role", "c", "--json"]
+    code, out = run(capsys, argv, paths, sensors)
+    assert code == 0 and json.loads(out.out)["model"] == "sol"  # higher urgency
+
+    record(paths, codex, 30, 11, 155, every=1)
+    code, out = run(capsys, argv, paths, sensors)
+    doc = json.loads(out.out)
+    assert code == 0 and doc["model"] == "opus"
+    opus, sol = doc["considered"]
+    assert opus["pace"]["state"] == "on_pace" and sol["pace"]["state"] == "hot"
+    assert "low confidence" in sol["reasons"][1]
+
+    code, out = run(capsys, ["advise", "--json"], paths, sensors)
+    doc = json.loads(out.out)
+    assert code == 0 and doc["schema_version"] == 1
+    weekly = doc["windows"][1]
+    assert weekly["state"] == "hot" and weekly["basis_hours"] == 11
+    assert "low confidence" in weekly["note"]
+    for command in ("advise", "status"):
+        _, out = run(capsys, [command], paths, sensors)
+        assert "low confidence" in out.out
+
+    # When the cooler candidate hits its stop, the warning cannot make the role wait.
+    sensors["claude"] = lambda c, n: claude(99, 48)
+    code, out = run(capsys, argv, paths, sensors)
+    doc = json.loads(out.out)
+    assert code == 0 and doc["model"] == "sol" and doc["considered"][0]["decision"] == "wait"
+    assert "hot" in doc["reasons"][0] and "unused" not in " ".join(doc["reasons"])
+
+
 def test_pace_disabled_ignores_the_history(capsys, paths, tmp_path):
     (tmp_path / ".quota-router.toml").write_text(FLIP)
     (tmp_path / "config.toml").write_text("[pace]\nenabled = false\n")
@@ -112,7 +146,7 @@ def test_a_store_error_is_the_plan_without_pace(capsys, paths, tmp_path):
 
 def test_thin_history_is_the_plan_without_pace(capsys, paths, tmp_path):
     (tmp_path / ".quota-router.toml").write_text(FLIP)
-    record(paths, codex, 10, 11, 144)  # spans 11 h: under the weekly 12 h minimum
+    record(paths, codex, 10, 11, 144)  # under 12 h of readings, only 10% used a day into the week
     code, doc = plan_doc(capsys, paths)
     assert (code, doc) == disabled_doc(capsys, paths, tmp_path)
 

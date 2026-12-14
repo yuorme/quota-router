@@ -395,8 +395,12 @@ by vendor group names, unrecognized window names or bucket ids (`status` shows t
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
-2. Among the candidates that can run now, pick the highest **urgency**: the quota most at risk of expiring
-   unused, per hour.
+2. Group the candidates that can run now by **pace**. Rank **cold** first, then **on pace** or no pace,
+   then **hot**. A candidate's pace comes from its own windows only (its provider and `group`, at the
+   reading's reset time). It is hot if any window is hot, cold if a weekly window is cold, on pace otherwise.
+   Without a paced window it has no pace.
+
+   Within each group pick the highest **urgency**, the quota that would expire unused per hour if work stopped.
    - Weekly window: the candidate's `weekly` or `seven_day` window with a reset time (the fullest one if
      several).
    - Counted free resets: the provider's resets that expire after now and strictly before the weekly reset.
@@ -413,11 +417,9 @@ by vendor group names, unrecognized window names or bucket ids (`status` shows t
    Ties keep the role's candidate order. A candidate without a weekly window (or whose weekly window has no reset
    time) has no urgency and ranks after every candidate that has one, in candidate order.
 
-   **Pace comes first, and only here.** Candidates that can run now are grouped by their pace: **cold** first,
-   then **on pace** or no pace, then **hot**, and urgency decides inside each group as above. A candidate's pace
-   comes from its own windows only (its provider and `group`, at the reading's reset time): hot if any of them is
-   hot, cold if a weekly window is cold, on pace otherwise. Each of them gets a `pace ...` reason. Pace never
-   changes steps 1 and 3.
+   If every runnable candidate is hot, the winner still runs. Its reason advises slowing down and names the
+   hot windows. It omits the usual reminder about quota expiring unused, even if another window is cold.
+   `plan --json` keeps the urgency score and all paced windows. Pace never changes steps 1 and 3.
 3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
    the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
    vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
@@ -503,20 +505,31 @@ can end a week before a drop in usage is recorded. A corrected reset time also s
 - **cold** when `projected <= target - margin`: "~Y pts unused", that is `target - projected`;
 - **on pace** otherwise.
 
-**Thin data means no pace**, never a hold: fewer than 3 recorded readings of the current window, readings
-spanning less than `min_hours` (12 h for weekly windows, 1 h for five-hour; the dashboard's 30-minute floor does
-not apply to pace), no usable slope, no history database, a database of another schema version, or any error
-reading it. The plan is then exactly what the gates and urgency give.
+Pace needs at least 3 distinct recorded readings of the current window. They normally must span `min_hours`
+(12 h for weekly windows, 1 h for five-hour windows). The dashboard's 30-minute minimum does not apply.
+
+**Weekly hot starts.** When readings span less than `min_hours`, a `weekly` or `seven_day` window can give a
+**low confidence** hot warning. The readings must span at least 1 h within the week ending at the live reset.
+The fitted projection must reach `target + margin`, and the live used% must reach
+`(target + margin) × fraction of the week elapsed`. This second check keeps a short burst in a quiet week
+from triggering the warning. The projection still uses the fitted slope. Cold and on-pace forecasts and all
+five-hour forecasts require the full configured span.
+
+**Thin data means no pace.** With too few readings, insufficient span, no usable slope or a missing,
+incompatible or unreadable history database, the plan follows the gates and urgency alone.
 
 ```toml
 [pace]
 enabled = true                              # false: no pace anywhere, and no history read
 margin_points = 15                          # finite, at least 0
-min_hours = { weekly = 12, five_hour = 1 }  # positive; weekly also covers seven_day
+min_hours = { weekly = 12, five_hour = 1 }  # normal span in hours, weekly also covers seven_day
 ```
 
 **Worked examples** (a seven-day window with `stop_at` 99 and the default margin of 15):
 
+- 30% used 13 h into the week, with readings rising from 0% to 30% over 11.7 h. The fit projects
+  30 + (30 / 11.7) × 155 ≈ 427%. After 13 h the hot threshold is (99 + 15) × 13 / 168 ≈ 8.8% used.
+  Both checks pass, so the window is **hot** with low confidence.
 - 40% used 3 days in (72 h), 96 h to the reset: slope 40 / 72 = 0.556 pts/h, projected 40 + 0.556 × 96 = 93%.
   The target is 99 and 93 is within 15 points of it: **on pace**.
 - 60% used 3 days in: slope 0.833 pts/h, projected 60 + 0.833 × 96 = **140%**, at least 99 + 15: **hot**. The
@@ -565,9 +578,9 @@ nearest `.quota-router.toml`, or `--project`), it adds **suggestions** from each
 }
 ```
 
-`note` says why no window has pace (pace disabled, no history, an unreadable history); each window's `note`
-says why that window has none, with `state` and the numbers `null`. `kind` is `route`, `promote` or `warning`;
-`to` is set for `route` only.
+`note` says why no window has pace (pace disabled, no history, an unreadable history). Each window's `note`
+explains missing pace when `state` is `null`, or gives the confidence warning for a hot start. `kind` is
+`route`, `promote` or `warning`. `to` is set for `route` only.
 
 Speaking in jobs ("≈ N jobs") from the ledger's median `quota_delta` is not implemented yet; suggestions speak in
 points and hold until the next reset.

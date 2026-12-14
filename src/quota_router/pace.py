@@ -13,10 +13,10 @@ readings whose reset time exactly matches the live window's), and it is projecte
     cold      projected <= target - margin
     on pace   otherwise
 
-Thin data (fewer than history.PROJECTION_MIN_POINTS readings, readings spanning less than `min_hours`, recorded
-readings from another window, no usable slope) means no pace for that window, with a note saying why. The only
-I/O is `read_points()`, which opens the history database read-only and never creates or migrates it; `collect()`
-turns every failure into no pace.
+Before `min_hours`, a weekly fit can warn of a hot start if the week's usage so far agrees. It still needs
+history.PROJECTION_MIN_POINTS matching readings spanning at least an hour. Thin data means no pace for that
+window, with a note saying why. The only I/O is `read_points()`, which opens the history database read-only
+and never creates or migrates it; `collect()` turns every failure into no pace.
 
 Pace is advisory (AGENTS.md "Pace"): the planner may reorder candidates that already pass every gate and add a
 `pace:` reason. Nothing here can hold, veto, wait or run a candidate.
@@ -42,6 +42,8 @@ from .store import Point
 
 # The planner's WEEKLY_NAMES (a test keeps them equal; the planner imports this module, not the reverse).
 WEEKLY_NAMES = ("weekly", "seven_day")
+WEEK = timedelta(weeks=1)
+HOT_START_MIN_HOURS = 1.0
 FIVE_HOUR = "five_hour"
 STORE_TIMEOUT_SECONDS = 2.0
 
@@ -74,6 +76,7 @@ class WindowPace:
     points_unused: float | None  # cold: points of `target` left unused at the reset
     readings: int
     basis_hours: float  # span of the readings fitted
+    confidence_note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -86,7 +89,7 @@ class Assessment:
     used: float
     resets_at: datetime | None
     pace: WindowPace | None
-    note: str | None  # why there is no pace
+    note: str | None  # why there is no pace, or a confidence note for a hot start
 
 
 class HistoryUnavailable(RuntimeError):
@@ -128,6 +131,15 @@ def same_reset(points: list[Point], resets_at: datetime) -> list[Point]:
     return points[start:]
 
 
+def _supports_hot_start(w: Window, fit: history.Fit, now: datetime, threshold: float) -> bool:
+    """A short burst can be misleading. Check a hot fit against average use since the weekly reset."""
+    if w.name not in WEEKLY_NAMES or fit.basis_hours < HOT_START_MIN_HOURS:
+        return False
+    start = fit.reset - WEEK
+    elapsed_fraction = (now - start) / WEEK
+    return start <= fit.first.at and w.used_percent >= threshold * elapsed_fraction
+
+
 def _assess_window(
     report: ProviderReport,
     w: Window,
@@ -154,11 +166,7 @@ def _assess_window(
     need = history.PROJECTION_MIN_POINTS
     if len(points) < need:
         return none(f"{len(points)} recorded reading(s) since the last reset; pace needs {need}")
-    min_hours = settings.min_hours_five_hour if w.name == FIVE_HOUR else settings.min_hours_weekly
-    span = (points[-1].at - points[0].at).total_seconds() / 3600
-    if span < min_hours:
-        return none(f"readings since the last reset span {span:.1f}h; pace needs {min_hours:g}h")
-    f = history.fit(points, now, min_span=timedelta(0))  # `min_hours` above is the span rule for pace
+    f = history.fit(points, now, min_span=timedelta(0))  # pace checks the span below
     hours_left = (w.resets_at - now).total_seconds() / 3600
     projected = None if f is None else finite_number(w.used_percent + f.slope * hours_left)
     if f is None or projected is None:
@@ -167,14 +175,21 @@ def _assess_window(
     # above its target is never cold and never has negative points unused.
     projected = max(projected, w.used_percent)
     target, counted = target_for(report.provider, w, policy, free_resets, now)
-    margin = settings.margin_points
+    hot_threshold = target + settings.margin_points
+    hot = projected >= hot_threshold
+    min_hours = settings.min_hours_five_hour if w.name == FIVE_HOUR else settings.min_hours_weekly
+    note = None
+    if f.basis_hours < min_hours:
+        if not hot or not _supports_hot_start(w, f, now, hot_threshold):
+            return none(f"readings since the last reset span {f.basis_hours:.1f}h; pace needs {min_hours:g}h")
+        note = f"low confidence from {f.readings} readings over {f.basis_hours:.1f}h"
     early = unused = None
-    if projected >= target + margin:
+    if hot:
         state = PaceState.HOT
         # projected > target > used here unless used is already at the target, so the slope is positive.
         reach = 0.0 if w.used_percent >= target else (target - w.used_percent) / f.slope
         early = max(0.0, hours_left - reach)
-    elif projected <= target - margin:
+    elif projected <= target - settings.margin_points:
         state = PaceState.COLD
         unused = target - projected  # >= margin >= 0: projected >= used
     else:
@@ -194,8 +209,9 @@ def _assess_window(
         points_unused=unused,
         readings=f.readings,
         basis_hours=f.basis_hours,
+        confidence_note=note,
     )
-    return Assessment(report.provider, w.group, w.name, w.used_percent, w.resets_at, pace, None)
+    return Assessment(report.provider, w.group, w.name, w.used_percent, w.resets_at, pace, note)
 
 
 def assess(
@@ -293,14 +309,22 @@ def state_text(state: PaceState | None) -> str:
     return "no pace" if state is None else str(state).replace("_", " ")
 
 
+def projection_text(p: WindowPace) -> str:
+    """One window's projection for status and planner reasons."""
+    text = f"{p.projected:.0f}% at reset vs target {p.target:g}%"
+    if p.state is PaceState.HOT and p.hours_early is not None:
+        text += f", reached ~{p.hours_early:.0f}h early"
+    elif p.state is PaceState.COLD and p.points_unused is not None:
+        text += f", ~{p.points_unused:.0f} pts unused"
+    if p.confidence_note:
+        text += f", {p.confidence_note}"
+    return text
+
+
 def describe(label: str, p: WindowPace) -> str:
     """One window's pace for a reason. `label` is the planner's positional label: no vendor text."""
-    base = f"{label} projects {p.projected:.0f}% at reset vs target {p.target:g}%"
-    if p.state is PaceState.HOT and p.hours_early is not None:
-        return f"{base}, reached ~{p.hours_early:.0f}h early"
-    if p.state is PaceState.COLD and p.points_unused is not None:
-        return f"{base}, ~{p.points_unused:.0f} pts unused"
-    return f"{base}, on pace"
+    base = f"{label} projects {projection_text(p)}"
+    return f"{base}, on pace" if p.state is PaceState.ON_PACE else base
 
 
 def window_pace_to_dict(p: WindowPace) -> dict:

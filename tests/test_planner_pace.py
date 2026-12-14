@@ -105,6 +105,32 @@ def test_hot_ranks_after_on_pace_and_no_pace():
     assert p.candidate == GEMINI and p.considered[1].reasons[1].startswith("pace on pace: ")
 
 
+def test_all_hot_still_runs_the_most_urgent_candidate_with_a_warning():
+    hot = {
+        key("codex", CODEX_W): wp("codex", CODEX_W, PaceState.HOT),
+        key("gemini", GEMINI_W): wp("gemini", GEMINI_W, PaceState.HOT),
+    }
+    p = run(role(GEMINI, CODEX), REPORTS, hot)
+    assert (p.decision, p.candidate, p.wait_until) == (Decision.RUN, CODEX, None)
+    chosen = p.considered[1]
+    assert chosen.urgency.per_hour == 1 and chosen.reasons == p.reasons
+    assert "hot" in p.reasons[0] and "Slow down" in p.reasons[0]
+    assert "unused" not in " ".join(p.reasons)
+
+
+def test_hot_five_hour_warning_takes_precedence_over_a_cold_week():
+    five = win("five_hour", 60, 3)
+    week = win("seven_day", 10, 100)
+    pace = {
+        key("claude", five): wp("claude", five, PaceState.HOT),
+        key("claude", week): wp("claude", week, PaceState.COLD),
+    }
+    p = run(role(CLAUDE), {"claude": rep("claude", week, five)}, pace)
+    assert p.decision is Decision.RUN and "hot" in p.reasons[0]
+    assert "windows[1] five_hour" in p.reasons[1] and "unused" not in " ".join(p.reasons)
+    assert len(p.considered[0].pace.windows) == 2
+
+
 def test_urgency_decides_inside_a_pace_group():
     both = {
         key("codex", CODEX_W): wp("codex", CODEX_W, PaceState.COLD),

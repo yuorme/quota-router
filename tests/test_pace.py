@@ -60,6 +60,17 @@ def test_example_hot_60_percent_at_day_3():
     assert p.hours_early == pytest.approx(96 - 39 / (60 / 72))
 
 
+def test_hot_start_before_twelve_hours_of_weekly_history():
+    # The recorder missed the start of the week. At hour 13 we have 11.7 h of matching readings.
+    pool = dict(provider="codex", group="codex", window="weekly")
+    pts = readings(30, 11.7, 155, every=5.85, **pool)
+    a = assess_one(pts, report(30, 155, **pool))
+    assert a.pace.state is PaceState.HOT
+    assert a.pace.per_hour == pytest.approx(30 / 11.7)
+    assert a.pace.projected == pytest.approx(30 + 30 / 11.7 * 155)
+    assert a.pace.basis_hours == 11.7 and "low confidence" in a.note
+
+
 def test_example_cold_10_percent_at_day_4_with_a_free_reset():
     # 10 + (10 / 96) * 72 = 17.5%; target 99 + 100 (one free reset expiring before the reset) = 199: cold,
     # 199 - 17.5 = 181.5 points unused.
@@ -163,12 +174,33 @@ def test_fewer_than_three_readings_is_no_pace():
     assert a.pace is None and "pace needs 3" in a.note
 
 
-def test_weekly_readings_spanning_under_12_hours_is_no_pace():
+def test_non_hot_weekly_fit_still_needs_twelve_hours():
     pts = [p for p in readings(40, 72, 96) if p.at >= h(-11)]
     a = assess_one(pts, report(40, 96))
     assert a.pace is None and "span 11.0h; pace needs 12h" in a.note
     a = assess_one([p for p in readings(40, 72, 96) if p.at >= h(-12)], report(40, 96))
-    assert a.pace is not None
+    assert a.pace is not None and a.note is None
+
+
+def test_early_warning_needs_three_current_readings_spanning_an_hour():
+    pts = readings(3, 1, 167, every=0.5)
+    rep = report(3, 167)
+    assert assess_one(pts[1:], rep).pace is None
+    assert assess_one(readings(3, 0.9, 167, every=0.45), rep).pace is None
+    a = assess_one(pts, rep)
+    assert a.pace.state is PaceState.HOT and "low confidence" in a.note
+
+
+def test_short_hot_fit_needs_usage_ahead_of_elapsed_time_at_the_same_target_and_margin():
+    # Seven hours into the week, the hot threshold is (99 + 15) * 7 / 168 = 4.75 points.
+    pts = readings(4, 2, 161)
+    assert assess_one(pts, report(4.74, 161)).pace is None
+    assert assess_one(pts, report(4.75, 161)).pace.state is PaceState.HOT
+    assert assess_one(pts, report(4.75, 161), free=[FreeReset("claude", h(1))]).pace is None
+
+
+def test_a_short_fit_cannot_warn_before_the_week_has_started():
+    assert assess_one(readings(5, 2, 169), report(5, 169)).pace is None
 
 
 def test_five_hour_needs_one_hour_and_min_hours_is_configurable():

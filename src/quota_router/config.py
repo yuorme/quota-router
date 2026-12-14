@@ -33,7 +33,7 @@ source = "https://..."
 [pace]                         # advisory forecast; never gates (see pace.py)
 enabled = true
 margin_points = 15             # hot at target + 15 or above, cold at target - 15 or below
-min_hours = { weekly = 12, five_hour = 1 }   # readings since the last reset must span this long
+min_hours = { weekly = 12, five_hour = 1 }   # weekly hot starts can warn after 1 hour
 
 overrides.json beside the config file is layered on top (see overrides.py).
 """
@@ -72,7 +72,7 @@ class PaceSettings:
 
     enabled: bool = True
     margin_points: float = 15.0  # hot at target + margin or above, cold at target - margin or below
-    min_hours_weekly: float = 12.0  # readings since the last reset must span this long (weekly, seven_day)
+    min_hours_weekly: float = 12.0  # normal span for weekly and seven_day, except hot starts
     min_hours_five_hour: float = 1.0
 
 
