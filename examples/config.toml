@@ -28,7 +28,7 @@ max_concurrent = 1
 [pace]
 enabled = true
 margin_points = 15                          # hot at target + 15 or above, cold at target - 15 or below
-min_hours = { weekly = 12, five_hour = 1 }  # readings since the last reset must span this long
+min_hours = { weekly = 12, five_hour = 1 }  # weekly hot starts can warn after 1 hour
 
 # Local dashboard (`quota-router web`). It binds 127.0.0.1 only; see README.md "Web dashboard".
 [web]

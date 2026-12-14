@@ -63,8 +63,11 @@ class CandidatePace:
 
     @property
     def reason(self) -> str:
+        # A cold window's unused quota would contradict the warning about a hot one.
         return f"pace {pacing.state_text(self.state)}: " + "; ".join(
-            pacing.describe(label, p) for label, p in self.windows
+            pacing.describe(label, p)
+            for label, p in self.windows
+            if self.state is not PaceState.HOT or p.state is PaceState.HOT
         )
 
 
@@ -334,6 +337,8 @@ def plan(
 
 
 def _chosen_reason(item: Considered) -> str:
+    if item.pace is not None and item.pace.state is PaceState.HOT:
+        return "can run now, but pace is hot. Slow down to avoid running out early"
     u = item.urgency
     if u is None:
         return "can run now; no weekly window, so ranked by candidate order"

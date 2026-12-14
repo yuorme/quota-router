@@ -395,15 +395,6 @@ def _window_name(a: Assessment) -> str:
     return f"{a.group}/{a.window}" if a.group else a.window
 
 
-def _pace_detail(p: WindowPace) -> str:
-    text = f"{p.projected:.0f}% at reset vs target {p.target:g}%"
-    if p.hours_early is not None:
-        return f"{text}, reached ~{p.hours_early:.0f}h early"
-    if p.points_unused is not None:
-        return f"{text}, ~{p.points_unused:.0f} pts unused"
-    return text
-
-
 def format_pace(reports: list[ProviderReport], assessed: list[Assessment], note: str | None) -> list[str]:
     """One pace line per provider for `status`."""
     if note is not None:
@@ -418,7 +409,7 @@ def format_pace(reports: list[ProviderReport], assessed: list[Assessment], note:
         parts = [
             f"{_window_name(a)} none ({a.note})"
             if a.pace is None
-            else f"{_window_name(a)} {pacing.state_text(a.pace.state)} ({_pace_detail(a.pace)})"
+            else f"{_window_name(a)} {pacing.state_text(a.pace.state)} ({pacing.projection_text(a.pace)})"
             for a in mine
         ]
         lines.append(f"pace: {r.provider}: " + "; ".join(parts))
@@ -437,7 +428,8 @@ class Suggestion:
 def _hot_text(c: Considered) -> str:
     hot = [p for _, p in c.pace.windows if p.state is PaceState.HOT and p.hours_early is not None]
     p = max(hot, key=lambda p: p.hours_early)
-    return f"at this pace {p.provider} hits its {p.window} stop ~{p.hours_early:.0f}h before the reset"
+    text = f"at this pace {p.provider} hits its {p.window} stop ~{p.hours_early:.0f}h before the reset"
+    return f"{text}, {p.confidence_note}" if p.confidence_note else text
 
 
 def _cold_text(cp: CandidatePace) -> str:
@@ -552,6 +544,8 @@ def format_advice(
                 )
                 if p.free_resets:
                     extra = f"{extra}{'; ' if extra else ''}target counts {p.free_resets} free reset(s)"
+                if p.confidence_note:
+                    extra = f"{extra}, {p.confidence_note}"
                 state = pacing.state_text(p.state)
                 cells = (f"{p.projected:.0f}%", f"{p.target:g}%", state, f"{p.per_hour:.2f}", extra)
             rows.append(
