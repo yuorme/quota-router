@@ -209,6 +209,10 @@ class App:
         return reports, recorded
 
     def get_status(self, query: dict) -> dict:
+        if _one(query, "after_refresh", "0") == "1" and self.refresh_lock.locked():
+            # A second tab got a 429. Wait for the writer, then read without holding up new refreshes.
+            with self.refresh_lock:
+                pass
         cfg = self.layers().config
         now = self.clock()
         reports, recorded = self.recorded_reports(cfg, now)

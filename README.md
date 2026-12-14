@@ -100,6 +100,10 @@ python3.15 -m venv .venv
 
 ## Sensors
 
+`status`, `record`, `plan`, `advise` and dashboard refreshes read the requested providers concurrently.
+Each sensor keeps its own timeout. Once all reads finish, the collector checks every report against the
+same time and returns them in the order below.
+
 | Provider | Source | Needs |
 | --- | --- | --- |
 | `claude` | `rate_limit_event` from a cached headless `claude -p` probe | Claude Code CLI signed in with a Claude.ai subscription |
@@ -655,9 +659,12 @@ and first-time setup runs under a file lock. In the same transaction, `record` d
 `[web] keep_days` (default 90) days earlier, with their readings (see the ledger's `quota_delta` below).
 
 The page reads the **latest recorded** reading (`/api/status`), re-checked against the current time, so a reading
-older than `max_age_seconds` shows as `stale`; **Refresh** runs a live collection and records it. In the history
-chart a **reset** is a drop in used% together with a later reset time. The **projection** is a least-squares line
-over the current window's readings since its last reset (at least 3 readings spanning 30 minutes), extended to the
+older than `max_age_seconds` shows as `stale`. **Refresh** runs a live collection and records it. The button shows
+**Refreshing…** until the page finishes reloading the readings. If another tab is refreshing, the page waits
+for that collection to finish. Use `quota-router web --verbose` to log each sensor's duration in milliseconds.
+
+In the history chart a **reset** is a drop in used% together with a later reset time. The **projection** is a
+least-squares line fit to readings since the last reset (at least 3 spanning 30 minutes), extended to the
 window's reset and clamped to 0-100%: the pace so far, for display only. The fit also drops every reading up to the
 last one whose own reset time had passed by the latest reading, and every reading taken before the latest such
 reset time, so a reset hidden by a gap in the recordings (no drop seen) is not fitted across. A window missing
@@ -721,8 +728,11 @@ jobs, tokens, `coder_usd` (every job that isn't a review), `review_usd`, blocker
 ### JSON API
 
 All under `/api/`, JSON in and out, errors as `{"error": "..."}` with a 4xx or 5xx status. A mutation refused by
-the `X-QR-Token` check returns 403 with an additional `"code": "invalid_page_token"` field. `GET /api/status`,
-`POST /api/refresh`, `GET /api/history?range=5h|24h|7d|30d`, `GET /api/resets`, `POST /api/free-resets`,
+the `X-QR-Token` check returns 403 with an additional `"code": "invalid_page_token"` field.
+
+`POST /api/refresh` returns 429 if a refresh is running. `GET /api/status?after_refresh=1` waits for it to
+finish before reading the store. Plain `GET /api/status` reads immediately. Other endpoints include
+`GET /api/history?range=5h|24h|7d|30d`, `GET /api/resets`, `POST /api/free-resets`,
 `POST /api/free-resets/use`, `GET|PATCH /api/settings`, `GET /api/audit?limit=`, `GET|POST /api/ledger`,
 `GET|PATCH|DELETE /api/ledger/<id>`, `GET /api/ledger/rollup?repo=`. Static files are served from `/` (index.html)
 and `/<path>`.

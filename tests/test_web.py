@@ -8,6 +8,7 @@ import shutil
 import socket
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -439,6 +440,35 @@ def test_refresh_takes_no_body_and_one_at_a_time(client):
         assert_security_headers(resp)  # CSP, nosniff, no-store and DENY on the busy reply too
     finally:
         client.app.refresh_lock.release()
+
+
+def test_status_can_wait_for_a_busy_refresh_without_starting_another(client):
+    started = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    def slow_sensor(cfg, now):
+        reads.append(now)
+        started.set()
+        assert release.wait(timeout=5)
+        return claude_ok(cfg, now)
+
+    client.app.sensors = {**SENSORS, "claude": slow_sensor}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refresh = pool.submit(client.request, "POST", "/api/refresh")
+        try:
+            assert started.wait(timeout=5)
+            assert client.request("POST", "/api/refresh")[0] == 429
+            waiting = pool.submit(client.get, "/api/status?after_refresh=1")
+            assert by_name(client.get("/api/status")[2], "claude")["recorded_at"] is None
+            with pytest.raises(TimeoutError):
+                waiting.result(timeout=0.1)
+        finally:
+            release.set()
+        assert refresh.result()[0] == 200
+        status, _, doc = waiting.result()
+    assert status == 200 and by_name(doc, "claude")["status"] == "ok"
+    assert reads == [NOW]
 
 
 def test_project_error_is_reported_not_raised(env, client):
