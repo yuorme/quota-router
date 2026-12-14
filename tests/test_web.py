@@ -427,22 +427,41 @@ def test_refresh_keeps_sub_second_order_against_a_cli_record(env, client, monkey
     assert by_name(doc, "codex")["recorded_at"] == "2026-12-10T19:03:24Z"
 
 
+def test_slow_refresh_keeps_newer_observation_and_plan(env, client):
+    (env / ".quota-router.toml").write_text(
+        "[roles.coder]\nallow_wait = true\n"
+        'candidates = [{ provider = "codex", model = "sol", effort = "high", group = "codex" }]\n'
+    )
+
+    def reading(at, used):
+        window = Window("weekly", used, NOW + timedelta(days=2), "test", at, group="codex")
+        return ProviderReport(
+            "codex", Status.OK, "test", observed_at=at, windows=(window,), details={"ordinary_usage_allowed": True}
+        )
+
+    # The CLI saved a later observation before the refresh finished waiting for another sensor.
+    newer = NOW - timedelta(seconds=1)
+    with store.opened(client.app.db_path) as conn:
+        store.record(conn, [reading(newer, 99)], newer)
+    client.app.sensors = {**SENSORS, "codex": lambda cfg, now: reading(now - timedelta(seconds=2), 10)}
+    for status, _, doc in (client.request("POST", "/api/refresh"), client.get("/api/status")):
+        assert status == 200
+        codex = by_name(doc, "codex")
+        assert codex["windows"][0]["used_percent"] == 99
+        assert codex["recorded_at"] == "2026-12-10T19:03:23Z"
+        assert doc["plans"][0]["decision"] == "wait"
+
+
 def by_name(doc, provider):
     return next(p for p in doc["providers"] if p["provider"] == provider)
 
 
-def test_refresh_takes_no_body_and_one_at_a_time(client):
+def test_refresh_takes_no_body(client):
     assert client.request("POST", "/api/refresh", {"x": 1})[0] == 400
-    client.app.refresh_lock.acquire()
-    try:
-        status, resp, body = client.request("POST", "/api/refresh")
-        assert status == 429 and body == {"error": "a refresh is already running"}
-        assert_security_headers(resp)  # CSP, nosniff, no-store and DENY on the busy reply too
-    finally:
-        client.app.refresh_lock.release()
 
 
-def test_status_can_wait_for_a_busy_refresh_without_starting_another(client):
+def test_status_can_wait_for_a_busy_refresh_without_starting_another(client, monkeypatch):
+    waiting_started = threading.Event()
     started = threading.Event()
     release = threading.Event()
     reads = []
@@ -458,11 +477,23 @@ def test_status_can_wait_for_a_busy_refresh_without_starting_another(client):
         refresh = pool.submit(client.request, "POST", "/api/refresh")
         try:
             assert started.wait(timeout=5)
-            assert client.request("POST", "/api/refresh")[0] == 429
+            status, resp, body = client.request("POST", "/api/refresh")
+            assert status == 429 and body == {"error": "a refresh is already running"}
+            assert_security_headers(resp)
+
+            done = client.app.refresh_done
+            wait = done.wait
+
+            def observed_wait():
+                waiting_started.set()
+                assert wait(timeout=5)
+
+            monkeypatch.setattr(done, "wait", observed_wait)
             waiting = pool.submit(client.get, "/api/status?after_refresh=1")
+            assert waiting_started.wait(timeout=5)
+            assert not client.app.refresh_lock.locked()
             assert by_name(client.get("/api/status")[2], "claude")["recorded_at"] is None
-            with pytest.raises(TimeoutError):
-                waiting.result(timeout=0.1)
+            assert not waiting.done()
         finally:
             release.set()
         assert refresh.result()[0] == 200

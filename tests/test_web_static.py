@@ -1080,10 +1080,12 @@ def test_busy_refresh_waits_for_the_running_refresh_without_retrying(tmp_path: P
         const toast = byId("toast");
         const state = () => [btn.disabled, btn.textContent, byId("plans").textContent, toast.textContent];
         const recorded = held();
+        const latePoll = held();
         const waits = [];
         routes["POST /api/refresh"] = () => ({ httpStatus: 429, error: "a refresh is already running" });
         routes["GET /api/status"] = (_, url) => {
           waits.push(url);
+          if (waits.length > 1) return latePoll.promise.then(() => ({ httpStatus: 500, error: "poll failed" }));
           if (!url.includes("after_refresh=1")) return plan("run", "codex");
           return recorded.promise.then(() => plan("veto", null));
         };
@@ -1102,13 +1104,17 @@ def test_busy_refresh_waits_for_the_running_refresh_without_retrying(tmp_path: P
         await click;
         await flush();
         out.done = state();
+        latePoll.release();
+        await flush();
+        out.afterFailure = state();
         out.reads = calls.map((c) => c.path).sort();
         """,
     )
     assert out["waiting"] == out["duringPoll"] == [True, "Refreshing…", "coderupdating…", ""]
-    assert out["waits"] == ["/api/status?after_refresh=1"] * (2 if with_poll else 1)
+    assert out["done"] == [False, "Refresh", "coderveto", "Latest readings loaded."]
+    assert out["afterFailure"] == out["done"]
+    assert out["waits"] == ["/api/status?after_refresh=1"]
     assert out["posts"] == 1
-    assert out["done"] == [False, "Refresh", "coderveto", "" if with_poll else "Latest readings loaded."]
     assert out["reads"] == ["/api/history", "/api/resets"]
 
 

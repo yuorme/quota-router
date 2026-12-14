@@ -102,7 +102,8 @@ python3.15 -m venv .venv
 
 `status`, `record`, `plan`, `advise` and dashboard refreshes read the requested providers concurrently.
 Each sensor keeps its own timeout. Once all reads finish, the collector checks every report against the
-same time and returns them in the order below.
+same time and returns them in the order below. If you press Ctrl-C during collection, the command waits
+for active sensors to finish or time out. A running Claude probe can still update its cache.
 
 | Provider | Source | Needs |
 | --- | --- | --- |
@@ -658,17 +659,21 @@ as `status` does. Concurrent runs are safe: every write is one `BEGIN IMMEDIATE`
 and first-time setup runs under a file lock. In the same transaction, `record` deletes snapshots recorded more than
 `[web] keep_days` (default 90) days earlier, with their readings (see the ledger's `quota_delta` below).
 
-The page reads the **latest recorded** reading (`/api/status`), re-checked against the current time, so a reading
-older than `max_age_seconds` shows as `stale`. **Refresh** runs a live collection and records it. The button shows
-**Refreshing…** until the page finishes reloading the readings. If another tab is refreshing, the page waits
-for that collection to finish. Use `quota-router web --verbose` to log each sensor's duration in milliseconds.
+The page shows each provider's **newest observation** (`/api/status`). If collections overlap, a slower batch
+cannot replace a newer observation with an older one. A report without an observation time, including an
+`unknown` result, uses the batch recording time. Ties go to the last row saved. The page rechecks freshness
+against the current time, so a reading older than `max_age_seconds` shows as `stale`.
+
+**Refresh** runs a live collection and records it. The button shows **Refreshing…** until the page finishes
+reloading the readings. If another tab is refreshing, the page waits for that collection to finish.
+Use `quota-router web --verbose` to log each sensor's duration in milliseconds.
 
 In the history chart a **reset** is a drop in used% together with a later reset time. The **projection** is a
 least-squares line fit to readings since the last reset (at least 3 spanning 30 minutes), extended to the
 window's reset and clamped to 0-100%: the pace so far, for display only. The fit also drops every reading up to the
 last one whose own reset time had passed by the latest reading, and every reading taken before the latest such
 reset time, so a reset hidden by a gap in the recordings (no drop seen) is not fitted across. A window missing
-from its provider's latest recorded snapshot (for example a Codex five-hour window that is no longer reported, or
+from its provider's newest observation (for example a Codex five-hour window that is no longer reported, or
 any window when the latest report is `unknown` or carries credits only) gets no projection. The planner reads the
 history only for the advisory [pace](#pace-advisory), read-only, and applies it only to windows in the live
 reading.

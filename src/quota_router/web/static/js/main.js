@@ -13,7 +13,7 @@ const state = { status: null, settings: null, history: null, range: "7d", updati
 // Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
 let statusSeq = 0;
 let historySeq = 0;
-// While waiting on another tab's refresh, even a newer poll must wait for its write.
+// Status reads triggered by edits must also wait for another tab's refresh.
 let refreshPhase = null;
 
 function drawNow() {
@@ -168,7 +168,8 @@ function start() {
   }, 30000);
   // Pick up new recorded snapshots (the recorder runs every 10 minutes).
   setInterval(() => {
-    if (document.visibilityState !== "visible") return;
+    // Refresh reloads these sections itself. A poll would supersede its pending status response.
+    if (document.visibilityState !== "visible" || refreshPhase) return;
     loadStatus();
     loadHistory();
     loadResets();

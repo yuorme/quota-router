@@ -213,7 +213,7 @@ def test_latest_reports_steps_down_the_index_instead_of_scanning(tmp_path):
         plan = _plan(conn, select)
     assert {p: r.report.windows[0].used_percent for p, r in latest.items()} == {"codex": 4, "gemini": 4}
     assert "SCAN snapshots" not in plan and "TEMP B-TREE" not in plan, plan
-    assert plan.count("USING INDEX snapshots_provider_recorded") == 3, plan
+    assert plan.count("USING INDEX snapshots_provider_observed") == 3, plan
 
 
 def test_latest_reports_with_no_providers(tmp_path):
@@ -349,11 +349,15 @@ def test_latest_window_keys_come_from_the_latest_snapshot(tmp_path):
         )
         store.record(conn, [credits_only], later)
         assert store.latest_window_keys(conn, ("codex",)) == {"codex": frozenset()}
-        # Same recorded_at: the higher id is the latest, whatever its status.
+        # A slower batch with an older observation cannot restore the vanished windows.
+        store.record(conn, [two(T0)], later + timedelta(seconds=1))
+        assert store.latest_window_keys(conn, ("codex",)) == {"codex": frozenset()}
+        # Same observed_at: the higher id is the latest, whatever its status.
         store.record(conn, [two(later)], later)
         assert store.latest_window_keys(conn, ("codex",)) == {"codex": both}
         store.record(conn, [unknown("codex", "x", "y")], later)
         assert store.latest_window_keys(conn, ("codex",)) == {"codex": frozenset()}
+        assert store.latest_reports(conn, ("codex",))["codex"].report.status is Status.UNKNOWN
         assert store.latest_window_keys(conn, ()) == {}
 
 
