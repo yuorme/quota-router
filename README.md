@@ -471,7 +471,8 @@ candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, 
 reasons and, for candidates that could run, `urgency` (`per_hour`, the highest deadline score; `at_risk`, the
 quota expiring by that `deadline`). `pace` is `null` or the candidate's pace: its `state` (`hot`, `cold` or
 `on_pace`) and each paced window (as in [`advise --json`](#quota-router-advise)). It is shown for any candidate
-with an `ok` reading, but only candidates that can run now are ordered by it.
+with an `ok` reading, but only candidates that can run now are ordered by it. A hot start includes the
+optional `confidence_note` on its window even when a gate blocks the candidate.
 
 Schema versions of the `plan` document: version 2 replaced version 1's `urgency.budget` (the weekly remainder
 plus 100 per counted free reset) with `urgency.at_risk` (the quota expiring unused by the highest-scoring
@@ -578,9 +579,10 @@ nearest `.quota-router.toml`, or `--project`), it adds **suggestions** from each
 }
 ```
 
-`note` says why no window has pace (pace disabled, no history, an unreadable history). Each window's `note`
-explains missing pace when `state` is `null`, or gives the confidence warning for a hot start. `kind` is
-`route`, `promote` or `warning`. `to` is set for `route` only.
+`note` says why no window has pace (pace disabled, no history, an unreadable history). A window's `note`
+is `null` when it has pace. Otherwise it explains why `state` and the forecast numbers are `null`.
+Only hot starts include the optional `confidence_note` field. Suggestions based on that forecast repeat
+the qualifier in `text`. `kind` is `route`, `promote` or `warning`. `to` is set for `route` only.
 
 Speaking in jobs ("≈ N jobs") from the ledger's median `quota_delta` is not implemented yet; suggestions speak in
 points and hold until the next reset.

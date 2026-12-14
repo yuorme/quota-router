@@ -428,7 +428,8 @@ class Suggestion:
 def _hot_text(c: Considered) -> str:
     hot = [p for _, p in c.pace.windows if p.state is PaceState.HOT and p.hours_early is not None]
     p = max(hot, key=lambda p: p.hours_early)
-    return f"at this pace {p.provider} hits its {p.window} stop ~{p.hours_early:.0f}h before the reset"
+    text = f"at this pace {p.provider} hits its {p.window} stop ~{p.hours_early:.0f}h before the reset"
+    return f"{text}, {p.confidence_note}" if p.confidence_note else text
 
 
 def _cold_text(cp: CandidatePace) -> str:
@@ -543,8 +544,8 @@ def format_advice(
                 )
                 if p.free_resets:
                     extra = f"{extra}{'; ' if extra else ''}target counts {p.free_resets} free reset(s)"
-                if a.note:
-                    extra = f"{extra}, {a.note}"
+                if p.confidence_note:
+                    extra = f"{extra}, {p.confidence_note}"
                 state = pacing.state_text(p.state)
                 cells = (f"{p.projected:.0f}%", f"{p.target:g}%", state, f"{p.per_hour:.2f}", extra)
             rows.append(

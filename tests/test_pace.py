@@ -68,7 +68,7 @@ def test_hot_start_before_twelve_hours_of_weekly_history():
     assert a.pace.state is PaceState.HOT
     assert a.pace.per_hour == pytest.approx(30 / 11.7)
     assert a.pace.projected == pytest.approx(30 + 30 / 11.7 * 155)
-    assert a.pace.basis_hours == 11.7 and "low confidence" in a.note
+    assert a.pace.basis_hours == 11.7 and "low confidence" in a.pace.confidence_note
 
 
 def test_example_cold_10_percent_at_day_4_with_a_free_reset():
@@ -188,7 +188,7 @@ def test_early_warning_needs_three_current_readings_spanning_an_hour():
     assert assess_one(pts[1:], rep).pace is None
     assert assess_one(readings(3, 0.9, 167, every=0.45), rep).pace is None
     a = assess_one(pts, rep)
-    assert a.pace.state is PaceState.HOT and "low confidence" in a.note
+    assert a.pace.state is PaceState.HOT and "low confidence" in a.pace.confidence_note
 
 
 def test_short_hot_fit_needs_usage_ahead_of_elapsed_time_at_the_same_target_and_margin():
@@ -203,13 +203,20 @@ def test_a_short_fit_cannot_warn_before_the_week_has_started():
     assert assess_one(readings(5, 2, 169), report(5, 169)).pace is None
 
 
-def test_five_hour_needs_one_hour_and_min_hours_is_configurable():
+def test_five_hour_needs_one_hour_by_default():
     pts = readings(20, 0.9, 3, window="five_hour", every=0.1)
     assert "pace needs 1h" in assess_one(pts, report(20, 3, window="five_hour")).note
     pts = readings(20, 1, 3, window="five_hour", every=0.1)
     assert assess_one(pts, report(20, 3, window="five_hour")).pace is not None
-    slow = PaceSettings(min_hours_five_hour=2)
-    assert "pace needs 2h" in assess_one(pts, report(20, 3, window="five_hour"), settings=slow).note
+
+
+def test_short_hot_fit_cannot_override_the_five_hour_minimum():
+    # Even the elapsed-week check would pass if the weekly-only guard were removed.
+    pts = readings(59, 1, 4, window="five_hour", every=0.5)
+    policy = ProviderPolicy(stop_at={"five_hour": 60})
+    slow = PaceSettings(min_hours_five_hour=2, margin_points=0)
+    a = assess_one(pts, report(59, 4, window="five_hour"), {"claude": policy}, settings=slow)
+    assert a.pace is None and "pace needs 2h" in a.note
 
 
 def test_readings_of_a_passed_window_are_no_pace():

@@ -89,7 +89,7 @@ class Assessment:
     used: float
     resets_at: datetime | None
     pace: WindowPace | None
-    note: str | None  # why there is no pace, or a confidence note for a hot start
+    note: str | None  # why there is no pace
 
 
 class HistoryUnavailable(RuntimeError):
@@ -178,11 +178,11 @@ def _assess_window(
     hot_threshold = target + settings.margin_points
     hot = projected >= hot_threshold
     min_hours = settings.min_hours_five_hour if w.name == FIVE_HOUR else settings.min_hours_weekly
-    note = None
+    confidence_note = None
     if f.basis_hours < min_hours:
         if not hot or not _supports_hot_start(w, f, now, hot_threshold):
             return none(f"readings since the last reset span {f.basis_hours:.1f}h; pace needs {min_hours:g}h")
-        note = f"low confidence from {f.readings} readings over {f.basis_hours:.1f}h"
+        confidence_note = f"low confidence from {f.readings} readings over {f.basis_hours:.1f}h"
     early = unused = None
     if hot:
         state = PaceState.HOT
@@ -209,9 +209,9 @@ def _assess_window(
         points_unused=unused,
         readings=f.readings,
         basis_hours=f.basis_hours,
-        confidence_note=note,
+        confidence_note=confidence_note,
     )
-    return Assessment(report.provider, w.group, w.name, w.used_percent, w.resets_at, pace, note)
+    return Assessment(report.provider, w.group, w.name, w.used_percent, w.resets_at, pace, None)
 
 
 def assess(
@@ -328,7 +328,7 @@ def describe(label: str, p: WindowPace) -> str:
 
 
 def window_pace_to_dict(p: WindowPace) -> dict:
-    return {
+    data = {
         "window": p.window,
         "group": p.group,
         "state": str(p.state),
@@ -342,3 +342,6 @@ def window_pace_to_dict(p: WindowPace) -> dict:
         "readings": p.readings,
         "basis_hours": round(p.basis_hours, 2),
     }
+    if p.confidence_note:
+        data["confidence_note"] = p.confidence_note
+    return data

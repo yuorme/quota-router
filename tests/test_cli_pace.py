@@ -109,7 +109,8 @@ def test_hot_start_warns_and_ranks_after_a_cooler_runnable_candidate(capsys, pat
     assert code == 0 and doc["schema_version"] == 1
     weekly = doc["windows"][1]
     assert weekly["state"] == "hot" and weekly["basis_hours"] == 11
-    assert "low confidence" in weekly["note"]
+    assert weekly["note"] is None and weekly["projected"] is not None
+    assert "low confidence" in weekly["confidence_note"]
     for command in ("advise", "status"):
         _, out = run(capsys, [command], paths, sensors)
         assert "low confidence" in out.out
@@ -218,6 +219,29 @@ ADVISE_SENSORS = {
 def advise_history(paths):
     record(paths, claude, 60, 72, 96, every=6)
     record(paths, codex, 10, 24, 144)
+
+
+def test_hot_start_confidence_in_suggestions_and_gated_plan(capsys, paths, tmp_path):
+    (tmp_path / ".quota-router.toml").write_text(ADVISE_PROJECT)
+    record(paths, claude, 30, 11, 155, every=1)
+    record(paths, codex, 10, 24, 144)
+    sensors = {**ADVISE_SENSORS, "claude": lambda c, n: claude(30, 155)}
+    code, out = run(capsys, ["advise", "--json"], paths, sensors)
+    doc = json.loads(out.out)
+    assert code == 0
+    hot, cold = doc["windows"]
+    qualifier = hot["confidence_note"]
+    assert "low confidence" in qualifier and "confidence_note" not in cold
+    suggestions = {s["kind"]: s["text"] for s in doc["suggestions"]}
+    assert qualifier in suggestions["route"] and qualifier in suggestions["warning"]
+
+    sensors["claude"] = lambda c, n: claude(99, 155)
+    code, out = run(capsys, ["plan", "--role", "reviewer", "--json"], paths, sensors)
+    doc = json.loads(out.out)
+    assert code == 0 and doc["schema_version"] == 3
+    gated = doc["considered"][0]
+    assert gated["decision"] == "wait" and "stop_at" in gated["reasons"][0]
+    assert gated["pace"]["windows"][0]["confidence_note"] == qualifier
 
 
 def test_advise_suggests_route_warning_and_promote(capsys, paths, tmp_path):
