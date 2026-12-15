@@ -379,6 +379,10 @@ are read after it, so a reading that expired or a job that started while the sen
 Reasons follow the threat model: windows are named by position and normalized name (`windows[0] weekly`), never
 by vendor group names, unrecognized window names or bucket ids (`status` shows those in its table).
 
+The credit veto, `stop_at`, orchestrator floor and hot and cold pace boundaries count values within
+`1e-9` percentage points as equal. This covers floating-point rounding and can block a job slightly early.
+For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor for a 66.6% reserve.
+
 1. Drop excluded models. Then, for each remaining candidate, in this order:
    - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading names any pool and the
      candidate names none; if it has no windows (in the candidate's `group`); if any window's reset time has
@@ -390,10 +394,8 @@ by vendor group names, unrecognized window names or bucket ids (`status` shows t
    - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
      only when the vendor says included usage is allowed.
    - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
-     or above `100 - reserve`. Gemini and Claude fractions and TOML thresholds keep their decimal digits
-     through the credit veto, stop and floor comparisons, including when re-planning from a recording.
-     For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor for a 66.6% reserve.
-     With several blocking windows, wait for the latest reset. A blocking window with no reset time is a **hold**.
+     or above `100 - reserve`. With several blocking windows, the latest of their resets (the first time every
+     one has cleared). A blocking window with no reset time is a **hold**.
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
@@ -502,7 +504,7 @@ can end a week before a drop in usage is recorded. A corrected reset time also s
   falls within a window, so a window already at its target is never cold);
 - `target` = the window's `stop_at` (or `100 - reserve` when the orchestrator floor on that window is lower),
   plus 100 for each free reset expiring after now and before that reset (weekly windows only, counted as
-  urgency counts them). Pace compares the projection with the target plus or minus the margin in decimal.
+  urgency counts them);
 - **hot** when `projected >= target + margin`: "reached ~X h early", the hours before the reset at which the
   window reaches its target at this pace;
 - **cold** when `projected <= target - margin`: "~Y pts unused", that is `target - projected`;

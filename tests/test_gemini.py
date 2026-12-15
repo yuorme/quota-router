@@ -1,16 +1,10 @@
 import json
 from datetime import UTC, datetime
-from decimal import localcontext
 
 import pytest
 
 from conftest import MAX_AGE, NOW, fixture_bytes
-from quota_router import store
-from quota_router.config import load_config
 from quota_router.model import Status
-from quota_router.planner import Decision, plan
-from quota_router.policy import ProviderPolicy
-from quota_router.project import Candidate, Role
 from quota_router.sensors import gemini
 from quota_router.sensors._proc import RunResult
 
@@ -47,63 +41,6 @@ def idle_json(*, five_remaining=None, five_reset=None, weekly_reset=True) -> byt
 
 def parse_bytes(raw: bytes):
     return gemini.parse_usage(raw, now=NOW, max_age_seconds=MAX_AGE)
-
-
-@pytest.mark.parametrize(("remaining", "stop"), [(0.8, 20), (0.9875, 1.25)])
-def test_exact_five_hour_stop_waits_for_reset(remaining, stop):
-    report = parse_bytes(idle_json(five_remaining=remaining, five_reset="2026-12-10T21:00:00Z"))
-    assert report.status is Status.OK, report.reason
-    candidate = Candidate("gemini", "neon", "high", group="Gemini Models")
-    five = next(w for w in report.windows if w.group == candidate.group and w.name == "five_hour")
-    assert five.used_percent == stop
-    # The fixture's weekly usage already exceeds the default stop.
-    policy = ProviderPolicy(stop_at={"weekly": 100, "five_hour": stop})
-    p = plan(Role("r", (candidate,), allow_wait=True), {"gemini": report}, {"gemini": policy}, [], {}, NOW)
-    assert p.decision is Decision.WAIT
-    assert p.wait_until == datetime(2026, 12, 10, 21, tzinfo=UTC)
-
-
-@pytest.mark.parametrize(
-    ("remaining", "stop", "reserve", "decision"),
-    [
-        ("0.057359827946175415", 95, "5.7359827946175415", Decision.WAIT),
-        ("0.48756640087646694", "51.243359912353306", 0, Decision.WAIT),
-        ("0.666", 95, "66.6", Decision.WAIT),
-        ("0.8", 20, 0, Decision.WAIT),
-        ("0.9875", "1.25", 0, Decision.WAIT),
-        ("1e-324", 95, 0, Decision.WAIT),
-        (0.05123456789012345, 95, 5.123456789012345, Decision.WAIT),
-        (0.35000000000000003, 65, 0, Decision.RUN),
-        (6e-17, 95, 0, Decision.WAIT),
-        (5e-324, 95, 0, Decision.WAIT),
-        (0, 95, 0, Decision.VETO),
-    ],
-)
-def test_fraction_gates_live_and_recorded(tmp_path, remaining, stop, reserve, decision):
-    candidate = Candidate("gemini", "neon", "high", group="Gemini Models")
-    role = Role("r", (candidate,), allow_wait=True)
-    path = tmp_path / "config.toml"
-    path.write_text(
-        f"""[providers.gemini]
-orchestrator = true
-stop_at = {{ weekly = 100, five_hour = {stop} }}
-orchestrator_floor = {{ window = "five_hour", reserve = {reserve} }}
-"""
-    )
-    # Inject literal JSON numbers without a float round trip in the test itself.
-    raw = fixture_bytes("gemini", "live.json").replace(
-        b'"remaining_fraction": 1,', f'"remaining_fraction": {remaining},'.encode(), 1
-    )
-    with localcontext(prec=2):
-        policies = load_config(path).providers
-        live = parse_bytes(raw)
-        assert live.status is Status.OK, live.reason
-        with store.opened(tmp_path / "quota.db") as conn:
-            store.record(conn, [live], NOW)
-            saved = store.latest_reports(conn, ("gemini",))["gemini"].report
-        for reading in (live, saved):
-            p = plan(role, {"gemini": reading}, policies, [], {}, NOW)
-            assert p.decision is decision
 
 
 def test_idle_five_hour_bucket_without_reset_keeps_the_reading_ok():  # issue #15

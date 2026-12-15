@@ -16,13 +16,12 @@ import json
 import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
-from decimal import ROUND_HALF_UP, localcontext
 from pathlib import Path
 
 from . import __version__, commands, commands_web
 from .config import ConfigError, load_config
 from .doctor import format_checks, run_doctor
-from .model import PERCENT_CONTEXT, ProviderReport, Status, status_document
+from .model import ProviderReport, Status, status_document
 from .sensors import PROVIDERS, Sensor, collect_at
 
 EXIT_OK = 0
@@ -70,8 +69,7 @@ def format_table(reports: list[ProviderReport], now: datetime) -> str:
             rows.append((r.provider, str(r.status), "-", "-", "-", "-", "-"))
         for w in r.windows:
             resets = w.resets_at.strftime("%Y-%m-%d %H:%M") if w.resets_at else "-"
-            with localcontext(PERCENT_CONTEXT, rounding=ROUND_HALF_UP):
-                used = f"{w.usage:.1f}%".replace(".0%", "%")
+            used = f"{w.used_percent:.1f}%".replace(".0%", "%")
             rows.append(
                 (
                     r.provider,

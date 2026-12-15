@@ -1,5 +1,4 @@
 from datetime import UTC, datetime, timedelta
-from decimal import localcontext
 
 import pytest
 
@@ -196,20 +195,6 @@ def test_orchestrator_floor_exactly_reached_waits():
     p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 80, 3), win("seven_day", 10, 90))}, FLOOR)
     assert (p.decision, p.wait_until) == (Decision.WAIT, h(3))
     assert "orchestrator floor (80%)" in p.reasons[0]
-
-
-@pytest.mark.parametrize(("used", "decision"), [(33.4, Decision.WAIT), (33.39999999999999, Decision.RUN)])
-def test_decimal_orchestrator_floor(used, decision):
-    policy = ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("five_hour", 66.6))
-    p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", used, 2))}, {"claude": policy})
-    assert p.decision is decision
-
-
-def test_caller_decimal_precision_does_not_change_floor():
-    policy = ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("five_hour", 66.4))
-    with localcontext(prec=2):
-        p = run_plan(role(CLAUDE), {"claude": rep("claude", win("five_hour", 33.6, 2))}, {"claude": policy})
-    assert p.decision is Decision.WAIT
 
 
 def test_orchestrator_floor_just_below_runs():

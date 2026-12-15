@@ -2,7 +2,6 @@
 
 import sqlite3
 from datetime import timedelta
-from decimal import localcontext
 
 import pytest
 
@@ -115,33 +114,29 @@ def test_projection_exactly_at_target_minus_margin_is_cold():
     assert (p.projected, p.state, p.points_unused) == (84.0, PaceState.COLD, 15.0)
 
 
-@pytest.mark.parametrize(("target", "state"), [(0.1, PaceState.HOT), (0.5, PaceState.COLD)])
-def test_flat_usage_at_decimal_margin(target, state):
-    pts = [Point("claude", None, "seven_day", h(t), 0.3, h(96)) for t in (-24, -12, 0)]
-    policy = ProviderPolicy(stop_at={"seven_day": target})
-    with localcontext(prec=2):
-        p = assess_one(pts, report(0.3, 96), {"claude": policy}, settings=PaceSettings(margin_points=0.2)).pace
-    assert p.state is state
+@pytest.mark.parametrize(
+    ("used", "interval", "target", "margin"),
+    [(0.2, 1, 0.6, 0.1), (2.5, 0.75, 8, 0.5), (0.12, 1, 0.7, 0.4)],
+)
+def test_growth_at_cold_boundary(used, interval, target, margin):
+    pts = readings(used, 2 * interval, 3, window="five_hour", every=interval)
+    rep = report(used, 3, window="five_hour")
+    policies = {"claude": ProviderPolicy(stop_at={"five_hour": target})}
+    p = assess_one(pts, rep, policies, settings=PaceSettings(margin_points=margin)).pace
+    assert p.projected == pytest.approx(target - margin)
+    assert p.state is PaceState.COLD
 
 
-def test_growth_exactly_at_decimal_cold_boundary():
-    pts = readings(0.2, 2, 3, window="five_hour")
-    rep = report(0.2, 3, window="five_hour")
-    policies = {"claude": ProviderPolicy(stop_at={"five_hour": 0.6})}
-    p = assess_one(pts, rep, policies, settings=PaceSettings(margin_points=0.1)).pace
-    assert (p.projected, p.state, p.points_unused) == (0.5, PaceState.COLD, 0.1)
+def test_flat_usage_at_fractional_floor_is_hot_with_zero_margin():
+    pts = [Point("claude", None, "seven_day", h(t), 33.4, h(96)) for t in (-24, -12, 0)]
+    policy = ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("seven_day", 66.6))
+    p = assess_one(pts, report(33.4, 96), {"claude": policy}, settings=PaceSettings(margin_points=0)).pace
+    assert (p.state, p.hours_early) == (PaceState.HOT, 96)
 
 
 def test_margin_zero_is_inclusive_on_both_sides():
     # With no margin a projection is hot at or above the target and cold at or below it: never on pace.
     p = assess_one(readings(60, 72, 96), report(60, 96), settings=PaceSettings(margin_points=0)).pace
-    assert p.state is PaceState.HOT
-
-
-def test_projection_exactly_at_decimal_floor_is_hot_with_zero_margin():
-    policy = ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("seven_day", 66.6))
-    p = assess_one(*exact(30.4, 3), {"claude": policy}, settings=PaceSettings(margin_points=0)).pace
-    assert p.projected == p.target == 33.4
     assert p.state is PaceState.HOT
 
 
@@ -220,6 +215,7 @@ def test_short_hot_fit_needs_usage_ahead_of_elapsed_time_at_the_same_target_and_
     # Seven hours into the week, the hot threshold is (99 + 15) * 7 / 168 = 4.75 points.
     pts = readings(4, 2, 161)
     assert assess_one(pts, report(4.74, 161)).pace is None
+    assert assess_one(pts, report(4.75 - 5e-10, 161)).pace.state is PaceState.HOT
     assert assess_one(pts, report(4.75, 161)).pace.state is PaceState.HOT
     assert assess_one(pts, report(4.75, 161), free=[FreeReset("claude", h(1))]).pace is None
 

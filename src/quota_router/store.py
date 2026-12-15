@@ -22,7 +22,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from ._lock import locked
@@ -236,11 +235,6 @@ def record(
             conn.execute("DELETE FROM snapshots WHERE recorded_at < ?", (db_time(cutoff),))
         for r in reports:
             doc = report_to_dict(r)
-            # The dashboard replans from this private snapshot. Keep the exact decimal there,
-            # while the chart table and the public status document retain numeric percentages.
-            for saved, window in zip(doc["windows"], r.windows, strict=True):
-                if window.exact_percent is not None:
-                    saved["used_percent"] = str(window.exact_percent)
             cur = conn.execute(
                 "INSERT INTO snapshots (observed_at, recorded_at, provider, status, reason, source, credits_json,"
                 " details_json, report_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -286,25 +280,12 @@ def _time(value: object) -> datetime | None:
     return dt.astimezone(UTC)
 
 
-def _stored_percent(value: object) -> Decimal | None:
-    if not isinstance(value, str | Decimal):  # integer or already-decoded float
-        return None
-    try:
-        used = value if isinstance(value, Decimal) else Decimal(value)
-    except InvalidOperation:
-        raise ValueError("invalid stored percentage") from None
-    if not used.is_finite() or not 0 <= used <= 100:
-        raise ValueError("invalid stored percentage")
-    return used
-
-
 def report_from_dict(doc: dict) -> ProviderReport:
     """Rebuild a report saved by `record` (our own report_to_dict output). Raises on any malformed field."""
     windows = tuple(
         Window(
             name=str(w["name"]),
             used_percent=float(w["used_percent"]),
-            exact_percent=_stored_percent(w["used_percent"]),
             resets_at=_time(w["resets_at"]),
             source=str(w["source"]),
             observed_at=_time(w["observed_at"]),
@@ -350,7 +331,7 @@ def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict
     for row in rows:
         provider = row["provider"]
         try:
-            report = report_from_dict(loads(row["report_json"], decimal_floats=True))
+            report = report_from_dict(loads(row["report_json"]))
         except ValueError, KeyError, TypeError, AttributeError:
             report = unknown(provider, "store", "recorded snapshot is unreadable")
         out[provider] = Recorded(report, parse_db_time(row["recorded_at"]))

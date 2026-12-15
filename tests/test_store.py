@@ -3,7 +3,6 @@ import multiprocessing
 import sqlite3
 import stat
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 
 import pytest
 
@@ -69,29 +68,6 @@ def test_unreadable_snapshot_is_unknown(tmp_path):
         conn.execute("UPDATE snapshots SET report_json = '{\"provider\": 1}'")
         latest = store.latest_reports(conn, ("codex",))
     assert latest["codex"].report.status is Status.UNKNOWN
-
-
-@pytest.mark.parametrize("value", ["NaN", "Infinity", "-0.01", "100.000000000000001"])
-def test_invalid_decimal_snapshot_is_unknown(tmp_path, value):
-    doc = report_to_dict(report(T0))
-    doc["windows"][0]["used_percent"] = value
-    with store.opened(tmp_path / "q.db") as conn:
-        store.record(conn, [report(T0)], T0)
-        with store.transaction(conn):
-            conn.execute("UPDATE snapshots SET report_json = ?", (json.dumps(doc),))
-        latest = store.latest_reports(conn, ("codex",))
-    assert latest["codex"].report.status is Status.UNKNOWN
-
-
-def test_numeric_snapshot_preserves_literal_percentage(tmp_path):
-    # Older snapshots used JSON numbers. Keep all digits present in the original recording.
-    with store.opened(tmp_path / "q.db") as conn:
-        store.record(conn, [report(T0, 10.5)], T0)
-        with store.transaction(conn):
-            conn.execute("UPDATE snapshots SET report_json = replace(report_json, '10.5', '10.4999999999999999')")
-        saved = store.latest_reports(conn, ("codex",))["codex"].report
-    assert saved.windows[0].usage == Decimal("10.4999999999999999")
-    json.dumps(report_to_dict(saved))
 
 
 def test_window_and_credit_points_skip_unknown(tmp_path):

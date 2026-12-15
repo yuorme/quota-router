@@ -8,7 +8,6 @@ import math
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
 
 
 class ParseError(ValueError):
@@ -76,19 +75,14 @@ def _no_lone_surrogates(value: object) -> None:
             stack.extend(v)
 
 
-def loads(raw: bytes | str, *, decimal_floats: bool = False) -> object:
+def loads(raw: bytes | str) -> object:
     """The one JSON decoder for vendor output and our own state: rejects invalid JSON, duplicate keys and
-    unpaired surrogates. Fraction sensors need the literal decimal before any conversion to float."""
+    unpaired surrogates."""
     try:
-        value = json.loads(
-            raw,
-            object_pairs_hook=_no_duplicate_keys,
-            parse_constant=_no_constants,
-            parse_float=Decimal if decimal_floats else float,
-        )
+        value = json.loads(raw, object_pairs_hook=_no_duplicate_keys, parse_constant=_no_constants)
     except ParseError:
         raise
-    except ValueError, UnicodeDecodeError, RecursionError, InvalidOperation:
+    except ValueError, UnicodeDecodeError, RecursionError:
         raise ParseError("not valid JSON") from None
     _no_lone_surrogates(value)
     return value
@@ -123,16 +117,6 @@ def number(value: object, path: str) -> float:
     return result
 
 
-def fraction(value: object, path: str) -> float | Decimal:
-    """Keep JSON decimal literals intact. Direct parser callers may also supply ints and floats."""
-    result = value if isinstance(value, Decimal) else number(value, path)
-    if isinstance(result, Decimal) and not result.is_finite():
-        raise ParseError(f"{path}: number is not finite")
-    if not 0 <= result <= 1:
-        raise ParseError(f"{path}: outside 0-1")
-    return result
-
-
 def integer(value: object, path: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ParseError(f"{path}: expected an integer, got {_kind(value)}")
@@ -164,8 +148,6 @@ def percent(value: object, path: str) -> float:
 
 
 def epoch_seconds(value: object, path: str) -> datetime:
-    if isinstance(value, Decimal):
-        value = float(value)
     seconds = integer(value, path) if not isinstance(value, float) else number(value, path)
     # Reject milliseconds or nonsense: anything outside 2001-2286 is not a Unix-seconds timestamp.
     if not 1_000_000_000 <= seconds < 10_000_000_000:

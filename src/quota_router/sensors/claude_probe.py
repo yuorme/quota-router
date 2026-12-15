@@ -35,12 +35,11 @@ import os
 import tempfile
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from pathlib import Path
 
-from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, decimal_percent, finalize, unknown
+from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, finalize, unknown
 from ._proc import Runner, RunResult, read_regular_file, run_command, write_private_file
-from ._validate import ParseError, boolean, epoch_seconds, fail_closed, fraction, loads, obj, optional, req, string
+from ._validate import ParseError, boolean, epoch_seconds, fail_closed, loads, number, obj, optional, req, string
 
 PROVIDER = "claude"
 SOURCE = "claude -p rate_limit_event"
@@ -110,13 +109,13 @@ def parse_event(
     for i, (name, value) in enumerate(sorted(unified.items())):
         wpath = f"{path}.{name}" if name in KNOWN_MINUTES else f"{path}[{i}]"  # never a vendor-chosen key
         w = obj(value, wpath)
-        utilization = fraction(req(w, "utilization", wpath), f"{wpath}.utilization")
-        used = decimal_percent(utilization, fraction=True)
+        utilization = number(req(w, "utilization", wpath), f"{wpath}.utilization")
+        if not 0 <= utilization <= 1:
+            raise ParseError(f"{wpath}.utilization: outside 0-1")
         windows.append(
             Window(
                 name=name,
-                used_percent=float(used),
-                exact_percent=used,
+                used_percent=utilization * 100,  # vendor precision; displays round
                 resets_at=epoch_seconds(req(w, "resetsAt", wpath), f"{wpath}.resetsAt"),
                 source=source,
                 observed_at=observed_at,
@@ -154,7 +153,7 @@ def parse_stream(stdout: bytes, *, now: datetime, max_age_seconds: float) -> tup
         if not line.strip():
             continue
         try:
-            msg = loads(line, decimal_floats=True)
+            msg = loads(line)
         except ParseError:
             return unknown(PROVIDER, SOURCE, f"probe output line {i} is not JSON or repeats a key"), None
         if not isinstance(msg, dict):
@@ -244,7 +243,7 @@ def _not_future(t: datetime, now: datetime) -> bool:
 def load_cache(path: Path, now: datetime) -> CachedReading | None:
     """The cached probe event, fully validated; anything unreadable, malformed or from the future is absent."""
     try:
-        data = loads(read_regular_file(path), decimal_floats=True)
+        data = loads(read_regular_file(path))
         version = data.get("version") if isinstance(data, dict) else None
         if type(version) is not int or version != CACHE_VERSION:
             return None
@@ -258,17 +257,8 @@ def load_cache(path: Path, now: datetime) -> CachedReading | None:
     return CachedReading(observed, event, fingerprint)
 
 
-def _cache_json(value: object) -> str:
-    """The probe cache contains only objects and scalars. Keep fractions as exact JSON numbers."""
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{json.dumps(k)}: {_cache_json(v)}" for k, v in value.items()) + "}"
-    if isinstance(value, Decimal) and value.is_finite():
-        return str(value)
-    return json.dumps(value, allow_nan=False)
-
-
 def _write_json(path: Path, payload: dict) -> None:
-    write_private_file(path, (_cache_json(payload) + "\n").encode())
+    write_private_file(path, (json.dumps(payload) + "\n").encode())
 
 
 def save_cache(path: Path, event: dict, observed_at: datetime, fingerprint: str) -> None:
@@ -306,7 +296,7 @@ def _last_attempt(path: Path, now: datetime) -> tuple[datetime | None, str | Non
 
 def _veto(report: ProviderReport, now: datetime) -> str | None:
     """Why a probe would be billed as extra usage, even if the last reading is stale."""
-    exhausted = [w for w in report.windows if w.usage >= 100 and w.resets_at is not None]
+    exhausted = [w for w in report.windows if w.used_percent >= 100 and w.resets_at is not None]
     for w in exhausted:
         if w.resets_at > now:
             label = w.name if w.name in KNOWN_MINUTES else "a window"

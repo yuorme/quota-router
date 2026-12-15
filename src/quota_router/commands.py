@@ -598,7 +598,7 @@ def cmd_advise(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -
             "schema_version": ADVISE_SCHEMA,
             "generated_at": iso(now),
             "enabled": cfg.pace.enabled,
-            "margin_points": float(cfg.pace.margin_points),
+            "margin_points": cfg.pace.margin_points,
             "note": note,
             "project": None if project is None else str(project.path),
             "windows": [_assessment_dict(a) for a in assessed],
@@ -609,5 +609,5 @@ def cmd_advise(args, cfg: Config, now: datetime | None, sensors, paths: Paths) -
         }
         print(json.dumps(doc, indent=2))
     else:
-        print(format_advice(reports, assessed, note, suggestions, project, float(cfg.pace.margin_points), now))
+        print(format_advice(reports, assessed, note, suggestions, project, cfg.pace.margin_points, now))
     return 0
