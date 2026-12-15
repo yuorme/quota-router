@@ -35,7 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="quota-router", description="Read AI coding plans' vendor-reported usage limits."
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--config", type=Path, help="config file (default ~/.config/quota-router/config.toml)")
+    parser.add_argument("--config", help="config file (default ~/.config/quota-router/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="print each provider's usage windows")
     status.add_argument("--json", action="store_true", help="emit the JSON document (schema_version 1)")
@@ -43,7 +43,7 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument(
         "--refresh", action="store_true", help="run a fresh Claude probe (when [claude] probe is enabled)"
     )
-    status.add_argument("--project", type=Path, help="project config for the role table (default: nearest)")
+    status.add_argument("--project", help="project config for the role table (default: nearest)")
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
     commands.add_parsers(sub)
@@ -113,7 +113,7 @@ def main(
         cfg = load_config(args.config)
         paths = paths or commands.Paths.default()
         if getattr(args, "project", None) is not None:
-            args.project = expand_path(args.project, "--project")
+            args.project = Path(expand_path(args.project, "--project"))
         if args.command == "record":
             return commands_web.cmd_record(cfg, now, sensors, db_path)
         if args.command == "web":

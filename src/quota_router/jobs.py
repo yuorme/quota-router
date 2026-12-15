@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ._checks import finite_number, utc
 from ._lock import locked
-from .config import default_state_dir, expand_path
+from .config import default_state_dir
 from .model import ProviderReport, iso
 from .policy import PROVIDER_NAMES
 from .sensors._validate import ParseError, loads
@@ -213,7 +213,6 @@ def _load(path: Path) -> list[Job]:
 
 def read_jobs(path: Path) -> list[Job]:
     """Read the log, oldest first, under the lock so a half-written append is never seen."""
-    path = expand_path(path, "jobs file")
     if not path.exists():
         return []
     with locked(path):
@@ -273,7 +272,6 @@ def log_start(
     now: datetime,
     job_id: str | None = None,
 ) -> dict:
-    path = expand_path(path, "jobs file")
     record = {
         "event": "start",
         "id": job_id or new_job_id(now),
@@ -293,7 +291,6 @@ def log_start(
 
 
 def log_end(path: Path, job_id: str, *, report: ProviderReport, now: datetime, tokens: int | None) -> dict:
-    path = expand_path(path, "jobs file")
     with locked(path):
         job = {j.id: j for j in _load(path)}.get(job_id)
         if job is None:

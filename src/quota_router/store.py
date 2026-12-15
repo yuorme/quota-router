@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ._lock import locked
-from .config import default_state_dir, expand_path
+from .config import default_state_dir
 from .model import Credits, ProviderReport, Status, Window, report_to_dict, unknown
 from .sensors._validate import loads
 
@@ -147,7 +147,7 @@ def _private_file(path: Path) -> None:
 
 def connect(path: Path | None = None) -> sqlite3.Connection:
     """Open (creating if needed) and migrate the store. Autocommit mode: writes go through `transaction`."""
-    path = expand_path(path or default_db_path(), "database path")
+    path = path or default_db_path()
     _private_file(path)
     conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
     try:

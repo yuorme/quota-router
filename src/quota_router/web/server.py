@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .. import history, ledger, pace, store
 from ..commands import PLANNER_ERRORS, Paths, UsageError, _plan_role
-from ..config import Config, ConfigError, default_state_dir, expand_path, load_layers, parse_config
+from ..config import Config, ConfigError, default_state_dir, load_layers, parse_config
 from ..free_resets import (
     FreeReset,
     FreeResetError,
@@ -112,7 +112,7 @@ def _shown(dt: datetime) -> str | None:
 class App:
     """Everything a request needs. `sensors`, `clock`, `paths` and `db_path` are seams for tests."""
 
-    config_path: Path | None
+    config_path: str | Path | None
     token: str
     demo: bool = False
     sensors: dict[str, Sensor] | None = None
@@ -161,7 +161,7 @@ class App:
             project = load_project(cfg.web_project)
             by_provider = {r.provider: r for r in reports}
             free = load_free_resets(self.paths.free_resets)
-            db = expand_path(self.db_path or store.default_db_path(), "database path")
+            db = self.db_path or store.default_db_path()
             assessed, _ = pace.collect(db, reports, cfg.providers, free, cfg.pace, now)
             by_key = pace.pace_map(assessed)
             out = []
