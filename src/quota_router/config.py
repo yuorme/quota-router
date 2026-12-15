@@ -143,6 +143,14 @@ def _text(value: object, key: str) -> str:
     return value
 
 
+def _path(value: object, key: str) -> Path:
+    path = Path(_text(value, key))
+    try:
+        return path.expanduser()
+    except RuntimeError as e:
+        raise ConfigError(f"{key}: cannot expand home directory") from e
+
+
 def parse_config(data: dict) -> Config:
     """Build a Config from parsed TOML. Unknown keys are rejected so typos don't silently fall back."""
     allowed = {
@@ -245,7 +253,7 @@ def _web_section(section: object) -> dict[str, object]:
                 raise ConfigError(f"web.allowed_hosts[{i}] must be a host name (optionally :port), got {host!r}")
         kwargs["web_allowed_hosts"] = tuple(h.lower() for h in hosts)
     if "project" in section:
-        kwargs["web_project"] = Path(_text(section["project"], "web.project")).expanduser()
+        kwargs["web_project"] = _path(section["project"], "web.project")
     if "keep_days" in section:
         days = section["keep_days"]
         if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_KEEP_DAYS:
@@ -282,9 +290,7 @@ def _prices(table: object) -> dict[str, Price]:
 def _claude_section(section: dict) -> dict[str, object]:
     kwargs: dict[str, object] = {}
     if "probe_state_file" in section:
-        kwargs["claude_probe_state_file"] = Path(
-            _text(section["probe_state_file"], "claude.probe_state_file")
-        ).expanduser()
+        kwargs["claude_probe_state_file"] = _path(section["probe_state_file"], "claude.probe_state_file")
     if "probe" in section:
         if not isinstance(section["probe"], bool):
             raise ConfigError(f"claude.probe must be true or false, got {section['probe']!r}")

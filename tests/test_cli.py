@@ -122,6 +122,15 @@ def test_config_error_exits_2(capsys, tmp_path):
     assert "max_age_seconds must be a finite positive number" in out.err
 
 
+@pytest.mark.parametrize(("section", "key"), [("web", "project"), ("claude", "probe_state_file")])
+def test_unresolvable_home_exits_2_with_field_name(capsys, tmp_path, section, key):
+    cfg = tmp_path / "c.toml"
+    cfg.write_text(f'[{section}]\n{key} = "~quota-router-nonexistent-user/path"\n')
+    code, out = run(capsys, ["--config", str(cfg), "status"], ALL_OK)
+    assert code == 2
+    assert f"{section}.{key}: cannot expand home directory" in out.err
+
+
 def test_removed_claude_file_key_is_a_config_error(capsys, tmp_path):
     cfg = tmp_path / "c.toml"
     cfg.write_text('[claude]\nrate_limits_file = "~/.claude/rate-limits.json"\n')
