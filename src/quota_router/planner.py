@@ -124,7 +124,7 @@ def credit_draw(report: ProviderReport, windows: list[Window]) -> list[str]:
     reasons = [
         f"{_label(report, w)} at {_pct(w.used_percent)}: further use draws on credits"
         for w in windows
-        if w.used_percent >= 100
+        if w.usage >= 100
     ]
     for key in REQUIRED_TRUE.get(report.provider, ()):
         if report.details.get(key) is False:
@@ -222,12 +222,12 @@ def evaluate(
     blocking: list[tuple[Window, str]] = []
     for w in windows:
         stop = policy.stop_for(w.name)
-        if decimal_percent(w.used_percent) >= decimal_percent(stop):
+        if w.usage >= decimal_percent(stop):
             blocking.append((w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
     if floor is not None:
         limit = decimal_percent(floor.reserve, remaining=True)
         for w in windows:
-            if w.name == floor.window and decimal_percent(w.used_percent) >= limit:
+            if w.name == floor.window and w.usage >= limit:
                 blocking.append(
                     (
                         w,

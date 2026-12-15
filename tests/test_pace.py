@@ -2,6 +2,7 @@
 
 import sqlite3
 from datetime import timedelta
+from decimal import localcontext
 
 import pytest
 
@@ -112,6 +113,15 @@ def test_projection_exactly_at_target_minus_margin_is_cold():
     pts, rep = exact(48, 36)  # 48 + 36 = 84 = 99 - 15
     p = assess_one(pts, rep).pace
     assert (p.projected, p.state, p.points_unused) == (84.0, PaceState.COLD, 15.0)
+
+
+@pytest.mark.parametrize(("target", "state"), [(0.1, PaceState.HOT), (0.5, PaceState.COLD)])
+def test_flat_usage_at_decimal_margin(target, state):
+    pts = [Point("claude", None, "seven_day", h(t), 0.3, h(96)) for t in (-24, -12, 0)]
+    policy = ProviderPolicy(stop_at={"seven_day": target})
+    with localcontext(prec=2):
+        p = assess_one(pts, report(0.3, 96), {"claude": policy}, settings=PaceSettings(margin_points=0.2)).pace
+    assert p.state is state
 
 
 def test_margin_zero_is_inclusive_on_both_sides():

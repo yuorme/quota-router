@@ -75,10 +75,12 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                     raise ParseError(f"{bpath}.remaining_fraction: outside 0-1")
                 wname, minutes = NAMES.get(window, (window, None))
                 raw_windows.add(window)
+                used = decimal_percent(remaining, fraction=True, remaining=True)
                 windows.append(
                     Window(
                         name=wname,
-                        used_percent=float(decimal_percent(remaining, fraction=True, remaining=True)),
+                        used_percent=float(used),
+                        exact_percent=used,
                         resets_at=optional(bucket, "reset_time", bpath, iso_datetime),
                         source=SOURCE,
                         observed_at=now,

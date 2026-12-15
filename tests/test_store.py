@@ -70,6 +70,18 @@ def test_unreadable_snapshot_is_unknown(tmp_path):
     assert latest["codex"].report.status is Status.UNKNOWN
 
 
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-0.01", "100.000000000000001"])
+def test_invalid_decimal_snapshot_is_unknown(tmp_path, value):
+    doc = report_to_dict(report(T0))
+    doc["windows"][0]["used_percent"] = value
+    with store.opened(tmp_path / "q.db") as conn:
+        store.record(conn, [report(T0)], T0)
+        with store.transaction(conn):
+            conn.execute("UPDATE snapshots SET report_json = ?", (json.dumps(doc),))
+        latest = store.latest_reports(conn, ("codex",))
+    assert latest["codex"].report.status is Status.UNKNOWN
+
+
 def test_window_and_credit_points_skip_unknown(tmp_path):
     with store.opened(tmp_path / "q.db") as conn:
         store.record(conn, [report(T0, 5, credits=Credits(True, False, "10"))], T0)

@@ -112,10 +112,12 @@ def parse_event(
         utilization = number(req(w, "utilization", wpath), f"{wpath}.utilization")
         if not 0 <= utilization <= 1:
             raise ParseError(f"{wpath}.utilization: outside 0-1")
+        used = decimal_percent(utilization, fraction=True)
         windows.append(
             Window(
                 name=name,
-                used_percent=float(decimal_percent(utilization, fraction=True)),
+                used_percent=float(used),
+                exact_percent=used,
                 resets_at=epoch_seconds(req(w, "resetsAt", wpath), f"{wpath}.resetsAt"),
                 source=source,
                 observed_at=observed_at,
@@ -296,7 +298,7 @@ def _last_attempt(path: Path, now: datetime) -> tuple[datetime | None, str | Non
 
 def _veto(report: ProviderReport, now: datetime) -> str | None:
     """Why a probe would be billed as extra usage, even if the last reading is stale."""
-    exhausted = [w for w in report.windows if w.used_percent >= 100 and w.resets_at is not None]
+    exhausted = [w for w in report.windows if w.usage >= 100 and w.resets_at is not None]
     for w in exhausted:
         if w.resets_at > now:
             label = w.name if w.name in KNOWN_MINUTES else "a window"

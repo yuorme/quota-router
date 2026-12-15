@@ -390,9 +390,10 @@ by vendor group names, unrecognized window names or bucket ids (`status` shows t
    - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
      only when the vendor says included usage is allowed.
    - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
-     or above `100 - reserve`. Fraction conversions and reserve subtraction use decimal arithmetic. For example,
-     80% remaining reaches a 20% stop, and 33.4% used reaches the floor for a 66.6% reserve. With several
-     blocking windows, wait for the latest reset. A blocking window with no reset time is a **hold**.
+     or above `100 - reserve`. The planner keeps fraction conversions in decimal through the credit veto,
+     stop and floor comparisons. For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the
+     floor for a 66.6% reserve. With several blocking windows, wait for the latest reset. A blocking window
+     with no reset time is a **hold**.
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
@@ -501,7 +502,7 @@ can end a week before a drop in usage is recorded. A corrected reset time also s
   falls within a window, so a window already at its target is never cold);
 - `target` = the window's `stop_at` (or `100 - reserve` when the orchestrator floor on that window is lower),
   plus 100 for each free reset expiring after now and before that reset (weekly windows only, counted as
-  urgency counts them);
+  urgency counts them). Pace compares the projection with the target plus or minus the margin in decimal.
 - **hot** when `projected >= target + margin`: "reached ~X h early", the hours before the reset at which the
   window reaches its target at this pace;
 - **cold** when `projected <= target - margin`: "~Y pts unused", that is `target - projected`;

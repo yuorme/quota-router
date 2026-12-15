@@ -8,18 +8,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Context, Decimal, localcontext
 from enum import StrEnum
 
 SCHEMA_VERSION = 1
 
+# Enough digits to add even the smallest and largest finite float inputs without losing either.
+PERCENT_CONTEXT = Context(prec=700)
+
 
 def decimal_percent(value: float, *, fraction: bool = False, remaining: bool = False) -> Decimal:
     """Scale and complement validated inputs in decimal so equality survives percentage arithmetic."""
-    percent = Decimal(str(value))
-    if fraction:
-        percent *= 100
-    return 100 - percent if remaining else percent
+    with localcontext(PERCENT_CONTEXT):
+        percent = Decimal(str(value))
+        if fraction:
+            percent *= 100
+        return 100 - percent if remaining else percent
 
 
 class Status(StrEnum):
@@ -39,6 +43,13 @@ class Window:
     observed_at: datetime  # when the vendor produced (or we read) this number
     group: str | None = None  # vendor pool the window belongs to, e.g. "Gemini Models"
     window_minutes: int | None = None
+    # Fraction conversions can carry more digits than the float used by JSON and history charts.
+    exact_percent: Decimal | None = field(default=None, kw_only=True)
+
+    @property
+    def usage(self) -> Decimal:
+        """The unrounded percentage for all usage gates."""
+        return self.exact_percent if self.exact_percent is not None else decimal_percent(self.used_percent)
 
 
 @dataclass(frozen=True)
@@ -83,11 +94,11 @@ NORMALIZED_NAMES = ("five_hour", "seven_day", "weekly")
 # use). Only that case may keep a window with `resets_at = None`: Gemini, five_hour, and below this used percent.
 # A five-hour bucket at or above it, a weekly bucket, and every other provider stay fatal. Keyed on the report's
 # provider, which survives the store round trip, so every later `finalize` (web server, planner) agrees.
-GEMINI_IDLE_FIVE_HOUR_PERCENT = 5.0
+GEMINI_IDLE_FIVE_HOUR_PERCENT = 5
 
 
 def _reset_optional(provider: str, w: Window) -> bool:
-    return provider == "gemini" and w.name == "five_hour" and w.used_percent < GEMINI_IDLE_FIVE_HOUR_PERCENT
+    return provider == "gemini" and w.name == "five_hour" and w.usage < GEMINI_IDLE_FIVE_HOUR_PERCENT
 
 
 def _label(i: int, w: Window) -> str:
@@ -123,7 +134,7 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
         if key in seen:
             fatal.append(f"duplicate window {_label(i, w)}")
         seen.add(key)
-        if w.used_percent > 0 and w.resets_at is None and not _reset_optional(report.provider, w):
+        if w.usage > 0 and w.resets_at is None and not _reset_optional(report.provider, w):
             fatal.append(f"{_label(i, w)} is {w.used_percent:g}% used but has no reset time")
         age = (now - w.observed_at).total_seconds()
         if age < -CLOCK_SKEW_SECONDS:

@@ -3,6 +3,7 @@ import json
 import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import localcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,9 +11,11 @@ import pytest
 
 from conftest import MAX_AGE, fixture_bytes
 from quota_router import sensors
+from quota_router.cli import format_table
 from quota_router.config import Config
 from quota_router.model import Status
 from quota_router.planner import Decision, plan
+from quota_router.policy import Floor, ProviderPolicy
 from quota_router.project import Candidate, Role
 from quota_router.sensors import claude_probe
 from quota_router.sensors._proc import RunResult
@@ -537,10 +540,38 @@ def at(hours: float) -> int:
     return int((NOW + timedelta(hours=hours)).timestamp())
 
 
-def test_decimal_utilization_preserves_exact_percent():
-    event = live_event({**HEALTHY, "five_hour": {"utilization": 0.29, "resetsAt": at(1)}})
+@pytest.mark.parametrize(
+    ("utilization", "stop", "decision"),
+    [(0.29, 29, Decision.WAIT), (0.7000000000000005, 70.00000000000006, Decision.RUN)],
+)
+def test_decimal_utilization_at_stop(utilization, stop, decision):
+    event = live_event({**HEALTHY, "five_hour": {"utilization": utilization, "resetsAt": at(1)}})
     report, _ = claude_probe.parse_stream(live_stream(event), now=NOW, max_age_seconds=MAX_AGE)
-    assert next(w.used_percent for w in report.windows if w.name == "five_hour") == 29
+    role = Role("r", (Candidate("claude", "opus", "high"),), allow_wait=True)
+    policy = ProviderPolicy(stop_at={"five_hour": stop})
+    p = plan(role, {"claude": report}, {"claude": policy}, [], {}, NOW)
+    assert p.decision is decision
+
+
+@pytest.mark.parametrize(
+    ("utilization", "decision"),
+    [(0.7813477913214687, Decision.RUN), (0.7813477913214688, Decision.WAIT), (1, Decision.VETO)],
+)
+def test_exact_utilization_at_orchestrator_floor(utilization, decision):
+    event = live_event({**HEALTHY, "five_hour": {"utilization": utilization, "resetsAt": at(1)}})
+    policy = ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("five_hour", 21.86522086785312))
+    role = Role("r", (Candidate("claude", "opus", "high"),), allow_wait=True)
+    with localcontext(prec=2):
+        report, _ = claude_probe.parse_stream(live_stream(event), now=NOW, max_age_seconds=MAX_AGE)
+        p = plan(role, {"claude": report}, {"claude": policy}, [], {}, NOW)
+    assert p.decision is decision
+
+
+@pytest.mark.parametrize(("utilization", "display"), [(0.0035, "0.4%"), (0.0025, "0.3%")])
+def test_status_rounds_decimal_ties_half_up(utilization, display):
+    event = live_event({**HEALTHY, "five_hour": {"utilization": utilization, "resetsAt": at(1)}})
+    report, _ = claude_probe.parse_stream(live_stream(event), now=NOW, max_age_seconds=MAX_AGE)
+    assert display in format_table([report], NOW)
 
 
 def claude_plan(report, now=NOW):

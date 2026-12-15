@@ -29,6 +29,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal, localcontext
 from enum import StrEnum
 from pathlib import Path
 
@@ -36,7 +37,7 @@ from . import history, store
 from ._checks import finite_number
 from .config import PaceSettings
 from .free_resets import FreeReset
-from .model import ProviderReport, Status, Window, decimal_percent
+from .model import PERCENT_CONTEXT, ProviderReport, Status, Window, decimal_percent
 from .policy import ProviderPolicy
 from .store import Point
 
@@ -110,7 +111,7 @@ def target_for(
     policy: ProviderPolicy,
     free_resets: Sequence[FreeReset],
     now: datetime,
-) -> tuple[float, int]:
+) -> tuple[Decimal, int]:
     """The usable ceiling of a window and the number of free resets counted in it. Free resets count only for
     weekly windows, exactly as `planner.urgency` counts them (expiring after now and before the reset)."""
     target = decimal_percent(policy.stop_for(w.name))
@@ -120,7 +121,8 @@ def target_for(
     counted = 0
     if w.name in WEEKLY_NAMES and w.resets_at is not None:
         counted = sum(1 for r in free_resets if r.provider == provider and now < r.expires_at < w.resets_at)
-    return float(target + 100 * counted), counted
+    with localcontext(PERCENT_CONTEXT):
+        return target + 100 * counted, counted
 
 
 def same_reset(points: list[Point], resets_at: datetime) -> list[Point]:
@@ -131,13 +133,15 @@ def same_reset(points: list[Point], resets_at: datetime) -> list[Point]:
     return points[start:]
 
 
-def _supports_hot_start(w: Window, fit: history.Fit, now: datetime, threshold: float) -> bool:
+def _supports_hot_start(w: Window, fit: history.Fit, now: datetime, threshold: Decimal) -> bool:
     """A short burst can be misleading. Check a hot fit against average use since the weekly reset."""
     if w.name not in WEEKLY_NAMES or fit.basis_hours < HOT_START_MIN_HOURS:
         return False
     start = fit.reset - WEEK
-    elapsed_fraction = (now - start) / WEEK
-    return start <= fit.first.at and w.used_percent >= threshold * elapsed_fraction
+    # Cross-multiply to keep equality at the elapsed fraction of the weekly threshold.
+    elapsed = (now - start) // timedelta(microseconds=1)
+    week = WEEK // timedelta(microseconds=1)
+    return start <= fit.first.at and w.usage * week >= threshold * elapsed
 
 
 def _assess_window(
@@ -168,32 +172,34 @@ def _assess_window(
         return none(f"{len(points)} recorded reading(s) since the last reset; pace needs {need}")
     f = history.fit(points, now, min_span=timedelta(0))  # pace checks the span below
     hours_left = (w.resets_at - now).total_seconds() / 3600
-    projected = None if f is None else finite_number(w.used_percent + f.slope * hours_left)
-    if f is None or projected is None:
+    growth = None if f is None else finite_number(f.slope * hours_left)
+    if f is None or growth is None:
         return none("no usable slope")
-    # Usage never falls within a window: a falling fit projects the live reading, so a window already at or
-    # above its target is never cold and never has negative points unused.
-    projected = max(projected, w.used_percent)
     target, counted = target_for(report.provider, w, policy, free_resets, now)
-    hot_threshold = target + settings.margin_points
-    hot = projected >= hot_threshold
-    min_hours = settings.min_hours_five_hour if w.name == FIVE_HOUR else settings.min_hours_weekly
-    confidence_note = None
-    if f.basis_hours < min_hours:
-        if not hot or not _supports_hot_start(w, f, now, hot_threshold):
-            return none(f"readings since the last reset span {f.basis_hours:.1f}h; pace needs {min_hours:g}h")
-        confidence_note = f"low confidence from {f.readings} readings over {f.basis_hours:.1f}h"
-    early = unused = None
-    if hot:
-        state = PaceState.HOT
-        # projected > target > used here unless used is already at the target, so the slope is positive.
-        reach = 0.0 if w.used_percent >= target else (target - w.used_percent) / f.slope
-        early = max(0.0, hours_left - reach)
-    elif projected <= target - settings.margin_points:
-        state = PaceState.COLD
-        unused = target - projected  # >= margin >= 0: projected >= used
-    else:
-        state = PaceState.ON_PACE
+    with localcontext(PERCENT_CONTEXT):
+        # A falling fit projects the live reading. Keep both sides of the inclusive comparisons
+        # in decimal, even when the live reading or target falls between two floats.
+        projected = w.usage + decimal_percent(max(0.0, growth))
+        margin = decimal_percent(settings.margin_points)
+        hot_threshold = target + margin
+        hot = projected >= hot_threshold
+        min_hours = settings.min_hours_five_hour if w.name == FIVE_HOUR else settings.min_hours_weekly
+        confidence_note = None
+        if f.basis_hours < min_hours:
+            if not hot or not _supports_hot_start(w, f, now, hot_threshold):
+                return none(f"readings since the last reset span {f.basis_hours:.1f}h; pace needs {min_hours:g}h")
+            confidence_note = f"low confidence from {f.readings} readings over {f.basis_hours:.1f}h"
+        early = unused = None
+        if hot:
+            state = PaceState.HOT
+            # A hot projection above live usage requires a positive slope.
+            reach = 0.0 if w.usage >= target else float(target - w.usage) / f.slope
+            early = max(0.0, hours_left - reach)
+        elif projected <= target - margin:
+            state = PaceState.COLD
+            unused = float(target - projected)
+        else:
+            state = PaceState.ON_PACE
     pace = WindowPace(
         provider=report.provider,
         group=w.group,
@@ -201,8 +207,8 @@ def _assess_window(
         resets_at=w.resets_at,
         used=w.used_percent,
         per_hour=f.slope,
-        projected=projected,
-        target=target,
+        projected=float(projected),
+        target=float(target),
         free_resets=counted,
         state=state,
         hours_early=early,
