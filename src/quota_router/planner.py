@@ -25,7 +25,7 @@ WEEKLY_NAMES = ("weekly", "seven_day")
 # `plan --json` has its own schema version (`status --json` stays at model.SCHEMA_VERSION). Version 2 replaced
 # version 1's `urgency.budget` (weekly remainder plus every counted free reset) with `urgency.at_risk` (the quota
 # expiring unused by the highest-scoring deadline). Version 3 added `considered[].pace`, and pace may reorder
-# candidates that can run now. Version 4 adds strict tiers (`considered[].tier`).
+# candidates that can run now. Version 4 adds strict tiers (`considered[].tier`) and `next_check_at`.
 PLAN_SCHEMA_VERSION = 4
 
 
@@ -89,6 +89,11 @@ class Plan:
     wait_until: datetime | None
     reasons: tuple[str, ...]
     considered: tuple[Considered, ...] = field(default=())
+
+    @property
+    def next_check_at(self) -> datetime | None:
+        """Earliest timed candidate wait, even when the plan itself has no wait time."""
+        return min((item.wait_until for item in self.considered if item.wait_until is not None), default=None)
 
 
 def _label(report: ProviderReport, w: Window) -> str:
@@ -422,6 +427,7 @@ def plan_to_dict(p: Plan) -> dict:
         "model": c.model if c else None,
         "effort": c.effort if c else None,
         "wait_until": iso(p.wait_until),
+        "next_check_at": iso(p.next_check_at),
         "reasons": list(p.reasons),
         "considered": [considered_to_dict(item) for item in p.considered],
     }

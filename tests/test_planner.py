@@ -471,13 +471,15 @@ def test_earliest_wait_among_candidates():
     reports = {"claude": rep("claude", win("five_hour", 99, 2)), "gemini": rep("gemini", win("five_hour", 99, 1))}
     p = run_plan(role(CLAUDE, GEMINI), reports)
     assert (p.decision, p.wait_until) == (Decision.WAIT, h(1))
+    assert p.next_check_at == h(1)
 
 
-def test_wait_without_time_hides_other_times():
+def test_untimed_wait_leaves_next_check_at_intact():
     reports = {"claude": rep("claude", win("five_hour", 99, 2)), "codex": rep("codex", win("weekly", 1, 50))}
     policies = {"codex": ProviderPolicy(max_concurrent=1)}
     p = run_plan(role(CLAUDE, CODEX), reports, policies, running={"codex": 1})
     assert (p.decision, p.wait_until) == (Decision.WAIT, None)
+    assert p.next_check_at == h(2)
 
 
 def test_any_hold_beats_waits_and_vetoes():
@@ -508,6 +510,7 @@ def test_veto_and_wait_gives_wait():
 def test_role_without_allow_wait_holds_instead():
     p = run_plan(role(CLAUDE, allow_wait=False), {"claude": rep("claude", win("five_hour", 99, 2))})
     assert (p.decision, p.wait_until) == (Decision.HOLD, None)
+    assert p.next_check_at == h(2)
     assert "does not allow waiting" in p.reasons[0] and "earliest start 2026-12-10T21:03:24Z" in p.reasons[0]
 
 
@@ -537,7 +540,18 @@ def test_empty_role_is_a_configuration_error():
 def test_plan_to_dict_shape():
     reports = {"codex": rep("codex", win("weekly", 100, 45)), "gemini": rep("gemini", win("weekly", 20, 80))}
     doc = plan_to_dict(run_plan(role(CODEX, GEMINI), reports))
-    assert set(doc) == {"role", "decision", "provider", "model", "effort", "wait_until", "reasons", "considered"}
+    assert set(doc) == {
+        "role",
+        "decision",
+        "provider",
+        "model",
+        "effort",
+        "wait_until",
+        "next_check_at",
+        "reasons",
+        "considered",
+    }
+    assert doc["next_check_at"] is None
     assert (doc["decision"], doc["provider"], doc["model"], doc["effort"]) == ("run", "gemini", "neon", "high")
     assert doc["considered"][0]["decision"] == "veto"
     assert doc["considered"][1]["urgency"] == {

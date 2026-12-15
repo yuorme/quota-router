@@ -213,7 +213,7 @@ def format_plan(p: Plan, now: datetime) -> str:
         head += f" {p.candidate.label} (effort {p.candidate.effort})"
     if p.decision is Decision.WAIT:
         head += f" until {_until(p.wait_until, now)}" if p.wait_until else " (re-plan when a running job ends)"
-    lines = [head, *(f"  {r}" for r in p.reasons), ""]
+    lines = [head, *(f"  {r}" for r in p.reasons), f"  next_check_at: {iso(p.next_check_at) or 'null'}", ""]
     rows = [("TIER", "CANDIDATE", "EFFORT", "DECISION", "UNTIL (UTC)", "WHY")]
     for item in p.considered:
         rows.append(

@@ -442,8 +442,8 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
 **Worked example.** Suppose Codex, Gemini and Claude all have tier 1, in that order, with no pace data.
 Codex's weekly window is 55% used and resets in 45 hours, so its deadline scores 45 / 45 = 1.0 point per hour.
 Gemini's is 20% used and resets in 80 hours, scoring 80 / 80 = 1.0. Claude's `seven_day` is 40% used
-and resets in 100 hours, and the inventory holds one
-Claude free reset expiring in 60 hours (before the weekly reset, so it counts). Claude's deadlines score
+and resets in 100 hours. One Claude free reset expires in 60 hours, before the weekly reset, so it counts.
+Claude's deadlines score
 100 / 60 ≈ 1.67 at the free-reset expiry and (100 + 60) / 100 = 1.6 at the weekly reset, so its urgency is 1.67
 and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6, and Codex and Gemini tie at
 1.0, so Codex (first in the role's order) would run. With Claude in tier 2 as in the example config above,
@@ -464,6 +464,7 @@ Prints one assignment. With `--json` (`schema_version` 4):
   "role": "reviewer",
   "decision": "hold",
   "provider": null, "model": null, "effort": null, "wait_until": null,
+  "next_check_at": "2026-12-14T06:40:50Z",
   "reasons": ["claude/opus: claude is stale: old"],
   "considered": [
     {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "group": "codex", "tier": 1, "decision": "veto",
@@ -483,22 +484,30 @@ Prints one assignment. With `--json` (`schema_version` 4):
 }
 ```
 
-`decision` is `run`, `wait`, `hold` or `veto`; `provider`, `model` and `effort` are set only for `run`, and
-`wait_until` only for `wait` (and may be `null` then: re-plan when a running job ends). `considered` lists every
-candidate in list order with its `tier` and `decision` (`run` for the winner, `outranked` for other runnable
-candidates, `wait`, `hold`, `veto` or `excluded`), plus its reasons. For runnable candidates, `urgency` gives
-the highest deadline score (`per_hour`) and the quota expiring by that `deadline` (`at_risk`).
-`pace` is `null` or the candidate's pace: its `state` (`hot`, `cold` or
-`on_pace`) and each paced window (as in [`advise --json`](#quota-router-advise)). It is shown for any candidate
-with an `ok` reading, but only candidates that can run now are ordered by it. A hot start includes the
-optional `confidence_note` on its window even when a gate blocks the candidate.
-When a fallback could run but an earlier tier wins, its `outranked` reason names both tiers.
+`decision` is `run`, `wait`, `hold` or `veto`. Only `run` sets `provider`, `model` and `effort`. Only `wait` sets
+`wait_until`, which can still be `null` when a running job must end.
+
+Both text and JSON show `next_check_at` for every decision. It is the earliest non-null
+`considered[].wait_until` across all tiers, in UTC, or `null` if no candidate has a timed wait.
+Use it to schedule a fresh plan. In the `hold` above, check again at Gemini's reset even though Claude's
+reading is stale. A `veto` has no waiting candidates, so `next_check_at` is `null`. A `run` can still
+report another candidate's reset, and a `wait` can report it even when a running job leaves `wait_until` null.
+
+`considered` lists every candidate in project order with its `tier`, `decision` and reasons. The winner gets
+`run`. Other runnable candidates get `outranked`, with both tiers named when an earlier tier wins. The remaining
+decisions are `wait`, `hold`, `veto` and `excluded`. For runnable candidates, `urgency` gives the highest
+deadline score (`per_hour`) and the quota expiring by that `deadline` (`at_risk`).
+
+`pace` is `null` or contains the candidate's `state` (`hot`, `cold` or `on_pace`) and each paced window
+(as in [`advise --json`](#quota-router-advise)). It is shown for any candidate with an `ok` reading, but only
+runnable candidates within a tier compete on pace. A hot start includes the optional `confidence_note` on
+its window even when a gate blocks the candidate.
 
 Schema versions of the `plan` document: version 2 replaced version 1's `urgency.budget` (the weekly remainder
 plus 100 per counted free reset) with `urgency.at_risk` (the quota expiring unused by the highest-scoring
 deadline). Version 2's `deadline` and `per_hour` describe that highest-scoring deadline, where version 1 used
 the earliest one. Version 3 added `considered[].pace`, and pace may change which runnable candidate is chosen.
-Version 4 adds `considered[].tier` and ranks runnable candidates by tier before pace and urgency.
+Version 4 adds `considered[].tier` and `next_check_at`, and ranks runnable candidates by tier before pace and urgency.
 
 Inside a project, `status` also prints the free-reset inventory, the pace line of each provider and each role's
 candidates with their current decision. `status --json` is unchanged.

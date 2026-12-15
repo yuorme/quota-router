@@ -74,6 +74,7 @@ def test_live_picture_coder_holds(capsys, paths, project):
     code, doc = plan_json(capsys, ["--role", "coder"], paths)
     assert code == cli.EXIT_NOT_OK == 3
     assert doc["schema_version"] == 4 and doc["decision"] == "hold" and doc["provider"] is None
+    assert doc["wait_until"] is None and doc["next_check_at"] == "2026-12-14T06:40:50Z"
     assert [c["tier"] for c in doc["considered"]] == [1, 1, 1, 2]
     by_model = {c["model"]: c for c in doc["considered"]}
     assert by_model["gpt-6.2-sol"]["decision"] == "veto"
@@ -98,6 +99,7 @@ def test_plan_runs_when_claude_is_fresh(capsys, paths, project):
     code, doc = plan_json(capsys, ["--role", "reviewer"], paths, {**LIVE, "claude": claude_ok})
     assert code == 0
     assert (doc["decision"], doc["provider"], doc["model"], doc["effort"]) == ("run", "claude", "opus", "high")
+    assert doc["wait_until"] is None and doc["next_check_at"] == "2026-12-14T06:40:50Z"
 
 
 def test_plan_wait_exit_4(capsys, paths, project):
@@ -107,6 +109,7 @@ def test_plan_wait_exit_4(capsys, paths, project):
     # Opus excluded, Codex vetoed, Gemini waits: wait until Gemini's weekly reset.
     assert code == 4
     assert (doc["decision"], doc["wait_until"]) == ("wait", "2026-12-14T06:40:50Z")
+    assert doc["next_check_at"] == doc["wait_until"]
 
 
 def test_plan_all_vetoed_exit_5(capsys, paths, tmp_path):
@@ -116,6 +119,9 @@ def test_plan_all_vetoed_exit_5(capsys, paths, tmp_path):
     code, out = run(capsys, ["plan", "--role", "c"], paths)
     assert code == 5
     assert out.out.startswith("plan for role c: VETO")
+    assert "next_check_at: null" in out.out
+    code, out = run(capsys, ["plan", "--role", "c", "--json"], paths)
+    assert code == 5 and json.loads(out.out)["next_check_at"] is None
 
 
 def gemini_idle(weekly_remaining=None):
@@ -208,6 +214,7 @@ def test_plan_text_output(capsys, paths, project):
     code, out = run(capsys, ["--config", "config.toml", "plan", "--role", "coder"], paths)
     assert code == 3
     assert out.out.startswith("plan for role coder: HOLD\n  claude/opus: claude is stale: old")
+    assert "next_check_at: 2026-12-14T06:40:50Z" in out.out
     assert "TIER  CANDIDATE" in out.out and "2     claude/opus" in out.out
     assert "gemini/gemini-4-neon [Gemini Models]  high    wait      2026-12-14 06:40 (3.5d)" in out.out
 
@@ -228,6 +235,7 @@ def test_plan_counts_running_jobs(capsys, paths, project, tmp_path):
     assert code == 4  # max_concurrent = 2 for claude; Codex vetoed; Gemini waits
     assert doc["considered"][0]["reasons"] == ["2 of 2 jobs running; re-plan when one ends"]
     assert doc["wait_until"] is None
+    assert doc["next_check_at"] == "2026-12-14T06:40:50Z"
 
 
 def test_plan_uses_free_resets(capsys, paths, tmp_path):
