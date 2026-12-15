@@ -743,7 +743,7 @@ globalThis.fetch = async (url, init = {}) => {
   calls.push({ method, path, body: init.body ?? null });
   const route = routes[`${method} ${path}`];
   if (!route) return { ok: false, status: 404, text: async () => JSON.stringify({ error: `no route ${path}` }) };
-  const data = await route(init);
+  const data = await route(init, url);
   if (data && data.httpStatus) {
     const { httpStatus, ...body } = data;
     return { ok: false, status: httpStatus, text: async () => JSON.stringify(body) };
@@ -1065,6 +1065,57 @@ def test_saved_with_warning_toast_survives_a_failed_reload(tmp_path: Path) -> No
     assert out["timedOut"]["hidden"]
     assert out["errorAfterTimeout"]["text"] == "Status: database is locked"
     assert not out["errorAfterTimeout"]["hidden"]
+
+
+@pytest.mark.parametrize("with_poll", [False, True])
+def test_busy_refresh_waits_for_the_running_refresh_without_retrying(tmp_path: Path, with_poll: bool) -> None:
+    out = run_page(
+        tmp_path,
+        PLAN_STATUS
+        + f"const withPoll = {json.dumps(with_poll)};"
+        + """
+        routes["GET /api/status"] = () => plan("run", "codex");
+        await loadPage();
+        const btn = byId("refresh-btn");
+        const toast = byId("toast");
+        const state = () => [btn.disabled, btn.textContent, byId("plans").textContent, toast.textContent];
+        const recorded = held();
+        const latePoll = held();
+        const waits = [];
+        routes["POST /api/refresh"] = () => ({ httpStatus: 429, error: "a refresh is already running" });
+        routes["GET /api/status"] = (_, url) => {
+          waits.push(url);
+          if (waits.length > 1) return latePoll.promise.then(() => ({ httpStatus: 500, error: "poll failed" }));
+          if (!url.includes("after_refresh=1")) return plan("run", "codex");
+          return recorded.promise.then(() => plan("veto", null));
+        };
+        calls.length = 0;
+        const click = btn.fire("click");
+        await flush();
+        out.waiting = state();
+        btn.fire("click");
+        if (withPoll) poll();
+        await flush();
+        out.duringPoll = state();
+        out.waits = waits.slice();
+        out.posts = calls.filter((c) => c.method === "POST").length;
+        calls.length = 0;
+        recorded.release();
+        await click;
+        await flush();
+        out.done = state();
+        latePoll.release();
+        await flush();
+        out.afterFailure = state();
+        out.reads = calls.map((c) => c.path).sort();
+        """,
+    )
+    assert out["waiting"] == out["duringPoll"] == [True, "Refreshing…", "coderupdating…", ""]
+    assert out["done"] == [False, "Refresh", "coderveto", "Latest readings loaded."]
+    assert out["afterFailure"] == out["done"]
+    assert out["waits"] == ["/api/status?after_refresh=1"]
+    assert out["posts"] == 1
+    assert out["reads"] == ["/api/history", "/api/resets"]
 
 
 def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None:

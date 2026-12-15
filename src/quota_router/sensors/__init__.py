@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime
+from time import monotonic
 
 from ..config import Config, resolve_binary
 from ..model import ProviderReport, finalize, unknown
 from . import claude_probe, codex, gemini
 
 PROVIDERS = ("claude", "codex", "gemini")
+logger = logging.getLogger(__name__)
 
 Sensor = Callable[[Config, datetime], ProviderReport]
 
@@ -60,11 +64,11 @@ def collect_at(
     refresh: bool = False,
     clock: Callable[[], datetime] | None = None,
 ) -> tuple[list[ProviderReport], datetime]:
-    """Read each requested provider once, in PROVIDERS order; return the reports and the time they hold at.
+    """Read requested providers concurrently, returning reports in PROVIDERS order and the time they hold at.
 
     Each sensor runs under one guard (any exception -> unknown). After ALL sensors return, one clock reading
-    is taken and every report is finalized against it, so a reset that passes during a later provider's read
-    still downgrades an earlier report. That reading is also the document time. `now` pins the clock (tests);
+    is taken and every report is finalized against it, so a reset that passes during a slower provider's read
+    still downgrades a faster report. That reading is also the document time. `now` pins the clock (tests);
     `refresh` forces a Claude probe when the probe is enabled.
     """
     sensors = sensors or SENSORS
@@ -72,15 +76,19 @@ def collect_at(
         clock = (lambda: now) if now is not None else (lambda: datetime.now(UTC))
     if refresh:
         cfg = replace(cfg, claude_probe_force=True)
-    wanted = providers or list(PROVIDERS)
-    raw = []
-    for name in PROVIDERS:
-        if name not in wanted:
-            continue
+
+    def read(name: str) -> ProviderReport:
+        start = monotonic()
         try:
-            raw.append(sensors[name](cfg, clock()))
+            return sensors[name](cfg, clock())
         except Exception as e:
-            raw.append(unknown(name, "sensor", f"sensor failed ({type(e).__name__})"))
+            return unknown(name, "sensor", f"sensor failed ({type(e).__name__})")
+        finally:
+            logger.debug("%s sensor took %.0f ms", name, (monotonic() - start) * 1000)
+
+    wanted = [name for name in PROVIDERS if not providers or name in providers]
+    with ThreadPoolExecutor(max_workers=len(PROVIDERS)) as pool:
+        raw = list(pool.map(read, wanted))
     end = clock()
     return [finalize(r, end, cfg.max_age_seconds) for r in raw], end
 

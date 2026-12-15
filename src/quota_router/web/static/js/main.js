@@ -13,8 +13,8 @@ const state = { status: null, settings: null, history: null, range: "7d", updati
 // Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
 let statusSeq = 0;
 let historySeq = 0;
-// Refreshes whose POST (the collection) hasn't completed yet.
-let refreshing = 0;
+// Status reads triggered by edits must also wait for another tab's refresh.
+let refreshPhase = null;
 
 function drawNow() {
   if (state.status) renderNow(state.status, state.settings, state.updating);
@@ -40,10 +40,12 @@ function applyStatus(status, settles = true) {
 async function loadStatus() {
   const mine = ++statusSeq;
   // A read that starts before a refresh's POST completes can't show what that refresh records.
-  const settles = refreshing === 0;
+  const settles = refreshPhase !== "collecting";
   try {
-    const status = await api.status();
-    if (mine === statusSeq) applyStatus(status, settles);
+    const status = await api.status(refreshPhase === "waiting");
+    if (mine !== statusSeq) return;
+    applyStatus(status, settles);
+    return true;
   } catch (e) {
     if (mine !== statusSeq) return;
     document.getElementById("updated").textContent = "Status unavailable";
@@ -114,30 +116,33 @@ const commit = makeCommit((saved) => Promise.all([loadSettings(), loadAudit(), s
 
 async function refresh() {
   const btn = document.getElementById("refresh-btn");
+  if (btn.disabled) return;
   btn.disabled = true;
   btn.textContent = "Refreshing…";
   // Plans stay "updating" through the whole collection: polls that start meanwhile can't clear it.
   state.updating = true;
   drawNow();
   ++statusSeq; // status reads still in flight from before the click are discarded when they return
-  refreshing += 1;
-  let ok = false;
+  refreshPhase = "collecting";
   try {
     await api.refresh();
-    ok = true;
+    refreshPhase = "recorded";
   } catch (e) {
-    reportError(e, "Refresh");
-  } finally {
-    refreshing -= 1;
+    if (e.status === 429) {
+      refreshPhase = "waiting";
+    } else {
+      refreshPhase = null;
+      reportError(e, "Refresh");
+    }
   }
   try {
-    // Started after the POST completed, so it reads what the refresh recorded (or, if it failed, what's there).
-    await loadStatus();
-    if (ok) {
+    const loaded = await loadStatus();
+    if (refreshPhase) {
       await Promise.all([loadHistory(), loadResets()]);
-      toast("Readings refreshed.");
+      if (loaded) toast(refreshPhase === "recorded" ? "Readings refreshed." : "Latest readings loaded.");
     }
   } finally {
+    refreshPhase = null;
     btn.disabled = false;
     btn.textContent = "Refresh";
   }
@@ -163,7 +168,8 @@ function start() {
   }, 30000);
   // Pick up new recorded snapshots (the recorder runs every 10 minutes).
   setInterval(() => {
-    if (document.visibilityState !== "visible") return;
+    // Refresh reloads these sections itself. A poll would supersede its pending status response.
+    if (document.visibilityState !== "visible" || refreshPhase) return;
     loadStatus();
     loadHistory();
     loadResets();

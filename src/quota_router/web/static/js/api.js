@@ -62,7 +62,7 @@ function qs(params) {
 }
 
 export const api = {
-  status: () => request("GET", "/api/status"),
+  status: (afterRefresh = false) => request("GET", afterRefresh ? "/api/status?after_refresh=1" : "/api/status"),
   refresh: () => request("POST", "/api/refresh", {}),
   history: (range) => request("GET", `/api/history${qs({ range })}`),
   resets: () => request("GET", "/api/resets"),

@@ -201,20 +201,67 @@ def test_freshness_is_rechecked_after_the_sensor_returns():  # B7
     assert report.status is Status.STALE and "windows[0] weekly reset at" in report.reason
 
 
+def test_sensors_overlap_and_return_in_provider_order(caplog):
+    from threading import Barrier
+
+    from quota_router.config import Config
+    from quota_router.sensors import PROVIDERS, collect_at
+
+    # No sensor can finish until all three are running. A serial reader times out at the barrier.
+    ready = Barrier(3, timeout=5)
+
+    def together(sensor):
+        def read(cfg, now):
+            ready.wait()
+            return sensor(cfg, now)
+
+        return read
+
+    sensors = {name: together(sensor) for name, sensor in ALL_OK.items()}
+    with caplog.at_level("DEBUG", logger="quota_router.sensors"):
+        reports, at = collect_at(Config(), NOW, ["gemini", "codex", "claude", "codex"], sensors)
+    assert at == NOW
+    assert [r.provider for r in reports] == list(PROVIDERS)
+    assert all(r.status is Status.OK for r in reports)
+    for name in PROVIDERS:
+        assert caplog.text.count(f"{name} sensor took") == 1
+
+
 def test_every_report_is_finalized_at_the_end_of_collection():  # F6
     from datetime import timedelta
+    from threading import Event
 
     from quota_router.config import Config
     from quota_router.sensors import collect_at
 
-    times = iter([NOW, NOW, NOW + timedelta(days=3)])  # codex read, gemini read (slow), end
+    codex_done = Event()
+    gemini_done = Event()
+    times = []
+
+    def fast_codex(cfg, now):
+        report = codex_ok(cfg, now)
+        codex_done.set()
+        return report
+
+    def slow_gemini(cfg, now):
+        assert codex_done.wait(timeout=5)
+        report = gemini_ok(cfg, now)
+        gemini_done.set()
+        return report
+
+    def clock():
+        at = NOW + timedelta(days=3) if gemini_done.is_set() else NOW
+        times.append(at)
+        return at
+
     reports, at = collect_at(
         Config(),
         providers=["codex", "gemini"],
-        sensors={"codex": codex_ok, "gemini": gemini_ok},
-        clock=lambda: next(times),
+        sensors={"codex": fast_codex, "gemini": slow_gemini},
+        clock=clock,
     )
     assert at == NOW + timedelta(days=3)
+    assert times == [NOW, NOW, at]
     assert [r.status for r in reports] == [Status.STALE, Status.STALE]
 
 
@@ -222,6 +269,8 @@ def test_a_crashing_sensor_becomes_unknown(capsys):  # B8
     def boom(cfg, now):
         raise OverflowError("huge")
 
-    code, out = run(capsys, ["status", "--json", "--provider", "gemini"], {**ALL_OK, "gemini": boom})
+    code, out = run(capsys, ["status", "--json"], {**ALL_OK, "codex": boom})
     assert code == 3
-    assert json.loads(out.out)["providers"][0]["reason"] == "sensor failed (OverflowError)"
+    providers = json.loads(out.out)["providers"]
+    assert [p["status"] for p in providers] == ["ok", "unknown", "ok"]
+    assert providers[1]["reason"] == "sensor failed (OverflowError)"

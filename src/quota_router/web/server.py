@@ -124,6 +124,7 @@ class App:
     demo_dir: Path = DEMO_DIR
     quiet: bool = True
     refresh_lock: threading.Lock = field(default_factory=threading.Lock)
+    refresh_done: threading.Event | None = None
 
     # --- helpers ---------------------------------------------------------------------------------------
 
@@ -209,6 +210,12 @@ class App:
         return reports, recorded
 
     def get_status(self, query: dict) -> dict:
+        if _one(query, "after_refresh", "0") == "1":
+            # Wait only for the collection in progress when this request arrived.
+            with self.refresh_lock:
+                done = self.refresh_done
+            if done is not None:
+                done.wait()
         cfg = self.layers().config
         now = self.clock()
         reports, recorded = self.recorded_reports(cfg, now)
@@ -216,8 +223,10 @@ class App:
 
     def post_refresh(self, body: dict) -> dict:
         _no_fields(body)
-        if not self.refresh_lock.acquire(blocking=False):
-            raise ApiError(429, "a refresh is already running")
+        with self.refresh_lock:
+            if self.refresh_done is not None:
+                raise ApiError(429, "a refresh is already running")
+            self.refresh_done = threading.Event()
         try:
             cfg = self.layers().config
             reports, at = collect_at(cfg, None, None, self.sensors, clock=self.clock)
@@ -225,7 +234,9 @@ class App:
                 store.record(conn, reports, at)
             return self.status_document(cfg, reports, {r.provider: at for r in reports}, at)
         finally:
-            self.refresh_lock.release()
+            with self.refresh_lock:
+                self.refresh_done.set()
+                self.refresh_done = None
 
     # --- history and resets ----------------------------------------------------------------------------
 

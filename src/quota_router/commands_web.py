@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,7 +27,7 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     web = sub.add_parser("web", help="serve the local dashboard on 127.0.0.1")
     web.add_argument("--port", type=int, help="port (default [web] port, 8787)")
     web.add_argument("--demo", action="store_true", help="answer the API from built-in demo data")
-    web.add_argument("--verbose", action="store_true", help="log each request to stderr")
+    web.add_argument("--verbose", action="store_true", help="log requests and sensor timings to stderr")
 
     ag = sub.add_parser("agent", help="install or remove the launchd agents (macOS)")
     ag_sub = ag.add_subparsers(dest="agent_command", required=True)
@@ -102,6 +103,8 @@ def cmd_web(args, config_path: Path | None, cfg: Config, sensors, paths) -> int:
     token = new_token()
     app = App(config_path=config_path, token=token, demo=args.demo, sensors=sensors, paths=paths)
     app.quiet = not args.verbose
+    if args.verbose:
+        logging.basicConfig(level=logging.DEBUG)
     if not args.demo:
         with store.opened():  # create and migrate the database before the first request
             pass
