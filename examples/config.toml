@@ -24,7 +24,7 @@ max_concurrent = 1
 
 # Advisory pace (`quota-router advise`, and the ranking in `plan`): each window's least-squares projection to
 # its reset from the recorded history (`quota-router record`). It never holds, vetoes or waits; it only reorders
-# candidates that can run now. These are the defaults.
+# runnable candidates within the same tier. These are the defaults.
 [pace]
 enabled = true
 margin_points = 15                          # hot at target + 15 or above, cold at target - 15 or below

@@ -25,8 +25,8 @@ WEEKLY_NAMES = ("weekly", "seven_day")
 # `plan --json` has its own schema version (`status --json` stays at model.SCHEMA_VERSION). Version 2 replaced
 # version 1's `urgency.budget` (weekly remainder plus every counted free reset) with `urgency.at_risk` (the quota
 # expiring unused by the highest-scoring deadline). Version 3 added `considered[].pace`, and pace may reorder
-# candidates that can run now.
-PLAN_SCHEMA_VERSION = 3
+# candidates that can run now. Version 4 adds strict tiers (`considered[].tier`).
+PLAN_SCHEMA_VERSION = 4
 
 
 class Decision(StrEnum):
@@ -260,8 +260,8 @@ def plan(
     exclude: Iterable[str] = (),
     pace: Mapping[PaceKey, WindowPace] | None = None,
 ) -> Plan:
-    """`pace` is advisory: it only reorders the candidates that can run now (cold, then on pace or no pace, then
-    hot; urgency inside each group) and adds a `pace` reason to them. The gates never see it."""
+    """Rank runnable candidates by tier, then advisory pace and urgency within that tier.
+    Neither tier nor pace affects the gates."""
     notes: list[str] = []
     excluded = {m.casefold() for m in exclude}
     if excluded and not role.exclude_authors:
@@ -290,12 +290,11 @@ def plan(
         return Plan(role.name, decision, chosen, until, tuple(notes + reasons), tuple(considered))
 
     if runnable:
-        # Rule 2: pace group first (advisory: cold, then on pace or none, then hot); then highest urgency; no
-        # urgency ranks after every provider that has one; ties keep order.
-        def rank(pos: int) -> tuple[int, bool, float, int]:
+        # Rule 2: lowest tier first. Within a pace group, missing urgency ranks last and ties keep order.
+        def rank(pos: int) -> tuple[int, int, bool, float, int]:
             item = considered[pos]
             u = item.urgency
-            return (pace_rank(item), u is None, -u.per_hour if u else 0.0, pos)
+            return (item.candidate.tier, pace_rank(item), u is None, -u.per_hour if u else 0.0, pos)
 
         best_pos, *others = sorted(runnable, key=rank)
         best = considered[best_pos]
@@ -373,6 +372,11 @@ def _pace_reasons(item: Considered) -> list[str]:
 
 
 def _outranked_reason(item: Considered, best: Considered) -> str:
+    if best.candidate.tier < item.candidate.tier:
+        return (
+            f"can run now, but {best.candidate.label} in tier {best.candidate.tier} "
+            f"takes priority over tier {item.candidate.tier}"
+        )
     u, b = item.urgency, best.urgency
     if pace_rank(best) < pace_rank(item):
         mine = pacing.state_text(None if item.pace is None else item.pace.state)
@@ -393,6 +397,7 @@ def considered_to_dict(item: Considered) -> dict:
         "model": c.model,
         "effort": c.effort,
         "group": c.group,
+        "tier": c.tier,
         "decision": str(item.verdict),
         "wait_until": iso(item.wait_until),
         "reasons": list(item.reasons),

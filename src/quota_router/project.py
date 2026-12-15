@@ -5,10 +5,11 @@ description = "Adversarial PR review"      # optional
 exclude_authors = true                     # honor `plan --exclude MODEL`
 allow_wait = true                          # without it, a role that can't start now gets `hold`, not `wait`
 candidates = [
-  { provider = "claude", model = "opus", effort = "high" },
+  { provider = "claude", model = "opus", effort = "high", tier = 2 },
   { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
 ]
 
+`tier` defaults to 1. The lowest tier with a runnable candidate wins.
 `group` limits a candidate to one vendor pool's windows (the GROUP column of `status`); windows without a
 group (Claude's) always count. Without it, every window the provider reports counts.
 """
@@ -34,6 +35,7 @@ class Candidate:
     model: str
     effort: str
     group: str | None = None
+    tier: int = 1
 
     @property
     def label(self) -> str:
@@ -75,7 +77,7 @@ def _bool(value: object, key: str) -> bool:
 def _candidate(value: object, key: str) -> Candidate:
     if not isinstance(value, dict):
         raise ProjectError(f"{key} must be a table like {{ provider = ..., model = ..., effort = ... }}")
-    allowed = {"provider", "model", "effort", "group"}
+    allowed = {"provider", "model", "effort", "group", "tier"}
     for k in value:
         if k not in allowed:
             raise ProjectError(f"unknown key {key}.{k}")
@@ -85,11 +87,15 @@ def _candidate(value: object, key: str) -> Candidate:
     provider = _text(value["provider"], f"{key}.provider")
     if provider not in PROVIDER_NAMES:
         raise ProjectError(f"{key}.provider: unknown provider {provider!r} (known: {', '.join(PROVIDER_NAMES)})")
+    tier = value.get("tier", 1)
+    if isinstance(tier, bool) or not isinstance(tier, int) or tier < 1:
+        raise ProjectError(f"{key}.tier must be a positive integer, got {tier!r}")
     return Candidate(
         provider=provider,
         model=_text(value["model"], f"{key}.model"),
         effort=_text(value["effort"], f"{key}.effort"),
         group=_text(value["group"], f"{key}.group") if "group" in value else None,
+        tier=tier,
     )
 
 

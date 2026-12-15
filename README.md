@@ -241,7 +241,7 @@ veto and 60-second minimum between attempts still apply.
 
 `--json` prints this document (`schema_version` 1). Fields are only added within a schema version; a removal,
 rename or change of meaning bumps it. Each command's document has its own version: `status` is at version 1,
-`plan` at version 3 (see [`quota-router plan`](#quota-router-plan)) and `advise` at version 1 (see
+`plan` at version 4 (see [`quota-router plan`](#quota-router-plan)) and `advise` at version 1 (see
 [`quota-router advise`](#quota-router-advise)). None is released until the first tag.
 
 The text output (not `--json`) also prints the free-reset inventory, a pace line per provider (see
@@ -336,7 +336,7 @@ Numbers must be finite: `nan` and `inf` are configuration errors (exit 2), as ev
 ### Roles (project config)
 
 A repository declares its roles in `.quota-router.toml`, found by walking up from the working directory (or
-`--project PATH`). Each role lists candidates in preference order. Role names are free-form. See
+`--project PATH`). Each role lists candidates with optional fallback tiers. Role names are free-form. See
 [`examples/.quota-router.toml`](examples/.quota-router.toml).
 
 ```toml
@@ -344,13 +344,17 @@ A repository declares its roles in `.quota-router.toml`, found by walking up fro
 exclude_authors = true     # honor `plan --exclude MODEL` (otherwise --exclude is ignored, with a note)
 allow_wait = true          # without it, a role that can't start now gets `hold` rather than `wait`
 candidates = [
-  { provider = "claude", model = "opus", effort = "high" },
   { provider = "codex", model = "gpt-6.2-sol", effort = "high", group = "codex" },
   { provider = "gemini", model = "gemini-4-neon", effort = "high", group = "Gemini Models" },
+  { provider = "claude", model = "opus", effort = "high", tier = 2 },
 ]
 ```
 
 Every role needs at least one candidate: an empty `candidates` list is a configuration error (exit 2).
+
+`tier` is a positive integer (default `1`). The lowest numbered tier with a runnable candidate wins.
+In this example Claude can run only if neither Codex nor Gemini can start now, even if Claude is cold.
+Tier numbers can have gaps. Within a tier, pace ranks first, then urgency, then list order.
 
 `group` names the vendor pool whose windows limit the candidate (the GROUP column of `status`). When a
 provider's reading names any pool (Codex and Gemini always do; Claude doesn't), every non-excluded candidate for
@@ -404,7 +408,8 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
-2. Group the candidates that can run now by **pace**. Rank **cold** first, then **on pace** or no pace,
+2. Choose the lowest **tier** with a candidate that can run now. Within that tier, group the runnable
+   candidates by **pace**. Rank **cold** first, then **on pace** or no pace,
    then **hot**. A candidate's pace comes from its own windows only (its provider and `group`, at the
    reading's reset time). It is hot if any window is hot, cold if a weekly window is cold, on pace otherwise.
    Without a paced window it has no pace.
@@ -426,21 +431,23 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
    Ties keep the role's candidate order. A candidate without a weekly window (or whose weekly window has no reset
    time) has no urgency and ranks after every candidate that has one, in candidate order.
 
-   If every runnable candidate is hot, the winner still runs. Its reason advises slowing down and names the
-   hot windows. It omits the usual reminder about quota expiring unused, even if another window is cold.
+   If every runnable candidate in that tier is hot, the winner still runs. Its reason advises slowing down
+   and names the hot windows. It omits the usual reminder about quota expiring unused, even if another window is cold.
    `plan --json` keeps the urgency score and all paced windows. Pace never changes steps 1 and 3.
 3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
    the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
    vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
    `allow_wait = true` turns a `wait` into a **hold** whose reason gives the earliest start.
 
-**Worked example.** A reviewer role lists Codex, Gemini, Claude in that order. Codex's weekly window is 55% used
-and resets in 45 hours: its one deadline scores 45 / 45 = 1.0 point per hour. Gemini's is 20% used and resets in
-80 hours: 80 / 80 = 1.0. Claude's `seven_day` is 40% used and resets in 100 hours, and the inventory holds one
+**Worked example.** Suppose Codex, Gemini and Claude all have tier 1, in that order, with no pace data.
+Codex's weekly window is 55% used and resets in 45 hours, so its deadline scores 45 / 45 = 1.0 point per hour.
+Gemini's is 20% used and resets in 80 hours, scoring 80 / 80 = 1.0. Claude's `seven_day` is 40% used
+and resets in 100 hours, and the inventory holds one
 Claude free reset expiring in 60 hours (before the weekly reset, so it counts). Claude's deadlines score
 100 / 60 ≈ 1.67 at the free-reset expiry and (100 + 60) / 100 = 1.6 at the weekly reset, so its urgency is 1.67
 and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6, and Codex and Gemini tie at
-1.0, so Codex (first in the role's order) would run.
+1.0, so Codex (first in the role's order) would run. With Claude in tier 2 as in the example config above,
+Codex wins even with the Claude free reset.
 
 ### `quota-router plan`
 
@@ -448,45 +455,50 @@ and Claude runs. Without the free reset Claude's urgency would be 60 / 100 = 0.6
 quota-router plan --role NAME [--exclude MODEL]... [--json] [--project PATH]
 ```
 
-Prints one assignment. With `--json` (`schema_version` 3):
+Prints one assignment. With `--json` (`schema_version` 4):
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "generated_at": "2026-12-10T22:53:14Z",
-  "role": "coder",
+  "role": "reviewer",
   "decision": "hold",
   "provider": null, "model": null, "effort": null, "wait_until": null,
-  "reasons": ["claude/opus: claude is stale: ..."],
+  "reasons": ["claude/opus: claude is stale: old"],
   "considered": [
-    {"provider": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "group": "codex", "decision": "veto",
+    {"provider": "codex", "model": "gpt-6.2-sol", "effort": "high", "group": "codex", "tier": 1, "decision": "veto",
      "wait_until": null, "urgency": null, "pace": null,
      "reasons": ["windows[0] weekly at 100%: further use draws on credits",
                  "vendor reports ordinary_usage_allowed = false (credits only)"]},
     {"provider": "gemini", "model": "gemini-4-neon", "effort": "high", "group": "Gemini Models",
-     "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
+     "tier": 1, "decision": "wait", "wait_until": "2026-12-14T06:40:50Z", "urgency": null,
      "reasons": ["windows[0] weekly at 99.92% >= stop_at 99% until 2026-12-14T06:40:50Z"],
      "pace": {"state": "hot", "windows": [
        {"window": "weekly", "group": "Gemini Models", "state": "hot", "used_percent": 99.92, "projected": 121.46,
         "target": 99.0, "free_resets": 0, "per_hour": 0.27, "hours_early": 79.79, "points_unused": null,
-        "readings": 61, "basis_hours": 84.0}]}}
+        "readings": 61, "basis_hours": 84.0}]}},
+    {"provider": "claude", "model": "opus", "effort": "high", "group": null, "tier": 2, "decision": "hold",
+     "wait_until": null, "urgency": null, "pace": null, "reasons": ["claude is stale: old"]}
   ]
 }
 ```
 
 `decision` is `run`, `wait`, `hold` or `veto`; `provider`, `model` and `effort` are set only for `run`, and
 `wait_until` only for `wait` (and may be `null` then: re-plan when a running job ends). `considered` lists every
-candidate with its own `decision`: `run` (chosen), `outranked`, `wait`, `hold`, `veto` or `excluded`, plus its
-reasons and, for candidates that could run, `urgency` (`per_hour`, the highest deadline score; `at_risk`, the
-quota expiring by that `deadline`). `pace` is `null` or the candidate's pace: its `state` (`hot`, `cold` or
+candidate in list order with its `tier` and `decision` (`run` for the winner, `outranked` for other runnable
+candidates, `wait`, `hold`, `veto` or `excluded`), plus its reasons. For runnable candidates, `urgency` gives
+the highest deadline score (`per_hour`) and the quota expiring by that `deadline` (`at_risk`).
+`pace` is `null` or the candidate's pace: its `state` (`hot`, `cold` or
 `on_pace`) and each paced window (as in [`advise --json`](#quota-router-advise)). It is shown for any candidate
 with an `ok` reading, but only candidates that can run now are ordered by it. A hot start includes the
 optional `confidence_note` on its window even when a gate blocks the candidate.
+When a fallback could run but an earlier tier wins, its `outranked` reason names both tiers.
 
 Schema versions of the `plan` document: version 2 replaced version 1's `urgency.budget` (the weekly remainder
 plus 100 per counted free reset) with `urgency.at_risk` (the quota expiring unused by the highest-scoring
 deadline). Version 2's `deadline` and `per_hour` describe that highest-scoring deadline, where version 1 used
 the earliest one. Version 3 added `considered[].pace`, and pace may change which runnable candidate is chosen.
+Version 4 adds `considered[].tier` and ranks runnable candidates by tier before pace and urgency.
 
 Inside a project, `status` also prints the free-reset inventory, the pace line of each provider and each role's
 candidates with their current decision. `status --json` is unchanged.
@@ -526,7 +538,7 @@ from triggering the warning. The projection still uses the fitted slope. Cold an
 five-hour forecasts require the full configured span.
 
 **Thin data means no pace.** With too few readings, insufficient span, no usable slope or a missing,
-incompatible or unreadable history database, the plan follows the gates and urgency alone.
+incompatible or unreadable history database, the plan follows the gates, tiers, urgency and list order.
 
 ```toml
 [pace]

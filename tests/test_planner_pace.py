@@ -1,6 +1,7 @@
 """Pace in the planner: it only reorders candidates that pass every gate (AGENTS.md "Pace")."""
 
 import random
+from dataclasses import replace
 from datetime import timedelta
 
 from conftest import NOW
@@ -76,6 +77,29 @@ REPORTS = {"codex": rep("codex", CODEX_W), "gemini": rep("gemini", GEMINI_W)}
 def test_without_pace_urgency_decides():
     p = run(role(CODEX, GEMINI), REPORTS)
     assert p.candidate == CODEX
+
+
+def test_tier_beats_pace_urgency_and_list_order():
+    fallback = replace(CODEX, tier=3)
+    pace = {
+        key("codex", CODEX_W): wp("codex", CODEX_W, PaceState.COLD),
+        key("gemini", GEMINI_W): wp("gemini", GEMINI_W, PaceState.HOT),
+    }
+    p = run(role(fallback, GEMINI), REPORTS, pace)
+    assert p.candidate == GEMINI
+    skipped, chosen = p.considered
+    assert skipped.verdict is Verdict.OUTRANKED
+    assert skipped.reasons[0] == "can run now, but gemini/neon in tier 1 takes priority over tier 3"
+    assert skipped.pace.state is PaceState.COLD and "pace is hot" in chosen.reasons[0]
+
+
+def test_blocked_first_tier_falls_back_to_pace_within_next_runnable_tier():
+    sol, neon = replace(CODEX, tier=3), replace(GEMINI, tier=3)
+    pace = {key("gemini", GEMINI_W): wp("gemini", GEMINI_W, PaceState.COLD)}
+    p = run(role(CLAUDE, sol, neon), REPORTS, pace)
+    assert p.candidate == neon
+    assert [item.verdict for item in p.considered] == [Verdict.HOLD, Verdict.OUTRANKED, Verdict.RUN]
+    assert "pace ranks" in p.considered[1].reasons[0]
 
 
 def test_cold_runs_before_a_higher_urgency_without_pace():
@@ -326,8 +350,9 @@ def random_case(rng: random.Random):
 RUNNABLE = (Verdict.RUN, Verdict.OUTRANKED)
 
 
-def test_property_pace_only_reorders_candidates_that_pass_the_gates():
+def test_property_pace_and_tiers_only_reorder_candidates_that_pass_the_gates():
     rng = random.Random(12)
+    tiers = random.Random(23)
     decisions = set()
     reordered = 0
     for _ in range(3000):
@@ -352,6 +377,19 @@ def test_property_pace_only_reorders_candidates_that_pass_the_gates():
             reordered += on.candidate != off.candidate
         else:
             assert on.reasons == off.reasons and on.candidate is None
+
+        candidates = tuple(replace(c, tier=tiers.randint(1, 4)) for c in r.candidates)
+        tiered = plan(replace(r, candidates=candidates), reports, policies, free, running, NOW, exclude, pace=pace)
+        assert tiered.decision is off.decision and tiered.wait_until == off.wait_until
+        assert {i for i, c in enumerate(tiered.considered) if c.verdict in RUNNABLE} == runnable_off
+        for i, item in enumerate(on.considered):
+            if i not in runnable_off:
+                assert tiered.considered[i] == replace(item, candidate=candidates[i])
+        if runnable_off:
+            best_tier = min(candidates[i].tier for i in runnable_off)
+            assert tiered.candidate in {candidates[i] for i in runnable_off if candidates[i].tier == best_tier}
+        else:
+            assert tiered.candidate is None and tiered.reasons == off.reasons
     # The generator reaches every decision and pace really reorders some plans.
     assert decisions == set(Decision) and reordered > 30
 

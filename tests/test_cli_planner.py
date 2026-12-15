@@ -73,7 +73,8 @@ def plan_json(capsys, argv, paths, sensors=LIVE):
 def test_live_picture_coder_holds(capsys, paths, project):
     code, doc = plan_json(capsys, ["--role", "coder"], paths)
     assert code == cli.EXIT_NOT_OK == 3
-    assert doc["schema_version"] == 3 and doc["decision"] == "hold" and doc["provider"] is None
+    assert doc["schema_version"] == 4 and doc["decision"] == "hold" and doc["provider"] is None
+    assert [c["tier"] for c in doc["considered"]] == [1, 1, 1, 2]
     by_model = {c["model"]: c for c in doc["considered"]}
     assert by_model["gpt-6.2-sol"]["decision"] == "veto"
     assert by_model["gpt-6.2-astra"]["decision"] == "veto"
@@ -82,11 +83,11 @@ def test_live_picture_coder_holds(capsys, paths, project):
     assert by_model["opus"]["decision"] == "hold"
 
 
-def test_plan_json_schema_version_3_names_urgency_at_risk_and_pace(capsys, paths, project):
+def test_plan_json_schema_version_4_preserves_urgency_and_pace(capsys, paths, project):
     # Version 2 renamed version 1's urgency.budget to at_risk; version 3 added `pace` (null without history);
     # status --json stays at version 1.
     _, doc = plan_json(capsys, ["--role", "reviewer"], paths, {**LIVE, "claude": claude_ok})
-    assert doc["schema_version"] == 3
+    assert doc["schema_version"] == 4
     assert set(doc["considered"][0]["urgency"]) == {"per_hour", "at_risk", "deadline"}
     assert [c["pace"] for c in doc["considered"]] == [None] * len(doc["considered"])
     _, out = run(capsys, ["status", "--json"], paths, {**LIVE, "claude": claude_ok})
@@ -207,6 +208,7 @@ def test_plan_text_output(capsys, paths, project):
     code, out = run(capsys, ["--config", "config.toml", "plan", "--role", "coder"], paths)
     assert code == 3
     assert out.out.startswith("plan for role coder: HOLD\n  claude/opus: claude is stale: old")
+    assert "TIER  CANDIDATE" in out.out and "2     claude/opus" in out.out
     assert "gemini/gemini-4-neon [Gemini Models]  high    wait      2026-12-14 06:40 (3.5d)" in out.out
 
 
