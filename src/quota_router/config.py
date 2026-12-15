@@ -114,7 +114,7 @@ def expand_path(value: str | Path, source: str) -> str:
         if not raw.startswith("~"):
             return raw
         expanded = os.path.expanduser(raw)
-        if expanded == raw:  # expanduser leaves an unresolved home unchanged.
+        if expanded.startswith("~"):
             raise ValueError
         return expanded
     except RuntimeError, ValueError, OSError:

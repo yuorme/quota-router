@@ -1,7 +1,9 @@
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from quota_router import cli
 from quota_router.config import Config, ConfigError, expand_path, load_config, parse_config, resolve_binary
 
 
@@ -146,12 +148,15 @@ def test_relative_config_keeps_overrides_beside_literal_tilde(monkeypatch, tmp_p
     assert load_config("./~/config.toml").claude_probe is False
 
 
-def test_config_and_binary_expand_home_only_once(monkeypatch, tmp_path):
+def test_unresolved_home_rejects_default_config_before_reading_cwd(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", "~/nested")
-    home = Path("~/nested")
-    home.mkdir(parents=True)
-    (home / "config.toml").write_text('codex.binary = "~/tool"')
-    (home / "tool").touch(mode=0o755)
-    cfg = load_config("~/config.toml")
-    assert resolve_binary(cfg.codex_binary) == "~/nested/tool"
+    fixture = tmp_path / "~/nested/.config/quota-router/config.toml"
+    fixture.parent.mkdir(parents=True)
+    fixture.write_text("max_age_seconds = 123.0")
+
+    with patch.object(Path, "read_text", side_effect=AssertionError("unexpected config read")):
+        with pytest.raises(ConfigError, match=r"^default config: cannot expand home directory$"):
+            load_config()
+        assert cli.main(["status"], sensors={}) == 2
+    assert capsys.readouterr().err == "quota-router: config error: default config: cannot expand home directory\n"
