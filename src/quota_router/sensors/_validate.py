@@ -143,7 +143,7 @@ def optional(d: dict, key: str, path: str, reader):
 def percent(value: object, path: str) -> float:
     p = number(value, path)
     if not 0 <= p <= 100:
-        raise ParseError(f"{path}: percentage {p} outside 0-100")
+        raise ParseError(f"{path}: percentage outside 0-100")
     return p
 
 

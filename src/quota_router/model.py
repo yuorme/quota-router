@@ -115,7 +115,7 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
             fatal.append(f"duplicate window {_label(i, w)}")
         seen.add(key)
         if w.used_percent > 0 and w.resets_at is None and not _reset_optional(report.provider, w):
-            fatal.append(f"{_label(i, w)} is {w.used_percent:g}% used but has no reset time")
+            fatal.append(f"{_label(i, w)} has nonzero usage but has no reset time")
         age = (now - w.observed_at).total_seconds()
         if age < -CLOCK_SKEW_SECONDS:
             fatal.append(f"{_label(i, w)} observation is in the future")
