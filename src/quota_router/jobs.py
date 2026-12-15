@@ -213,7 +213,6 @@ def _load(path: Path) -> list[Job]:
 
 def read_jobs(path: Path) -> list[Job]:
     """Read the log, oldest first, under the lock so a half-written append is never seen."""
-    path = path.expanduser()
     if not path.exists():
         return []
     with locked(path):
@@ -273,7 +272,6 @@ def log_start(
     now: datetime,
     job_id: str | None = None,
 ) -> dict:
-    path = path.expanduser()
     record = {
         "event": "start",
         "id": job_id or new_job_id(now),
@@ -293,7 +291,6 @@ def log_start(
 
 
 def log_end(path: Path, job_id: str, *, report: ProviderReport, now: datetime, tokens: int | None) -> dict:
-    path = path.expanduser()
     with locked(path):
         job = {j.id: j for j in _load(path)}.get(job_id)
         if job is None:

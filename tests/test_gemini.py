@@ -106,10 +106,10 @@ def test_expired_reset_is_stale():
         ("empty_window_name.json", "groups[0].buckets[2].window: empty"),
         ("status_error.json", "status other than SUCCESS"),
         ("duplicate_bucket.json", "duplicate bucket id"),  # B8
-        ("used_without_reset.json", "5% used but has no reset time"),  # B8
+        ("used_without_reset.json", "has nonzero usage but has no reset time"),  # B8
         ("year_one.json", "time out of range"),  # B8
         ("huge_number.json", "number out of range"),  # B8
-        ("tiny_usage_without_reset.json", "used but has no reset time"),  # F7: no rounding to 0%
+        ("tiny_usage_without_reset.json", "has nonzero usage but has no reset time"),  # F7: no rounding to 0%
         ("duplicate_key.json", "duplicate key"),  # F5
         ("pool_missing_five_hour.json", "groups[0]: missing its five_hour bucket"),  # R3-1
         ("pool_empty.json", "groups[0]: missing its weekly, five_hour bucket"),  # R3-1

@@ -115,7 +115,7 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
             fatal.append(f"duplicate window {_label(i, w)}")
         seen.add(key)
         if w.used_percent > 0 and w.resets_at is None and not _reset_optional(report.provider, w):
-            fatal.append(f"{_label(i, w)} is {w.used_percent:g}% used but has no reset time")
+            fatal.append(f"{_label(i, w)} has nonzero usage but has no reset time")
         age = (now - w.observed_at).total_seconds()
         if age < -CLOCK_SKEW_SECONDS:
             fatal.append(f"{_label(i, w)} observation is in the future")
@@ -123,8 +123,12 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
             stale.append(f"{_label(i, w)} observed at {iso(w.observed_at)}, over {int(max_age_seconds)}s ago")
         if w.resets_at is not None and w.resets_at <= now:
             stale.append(f"{_label(i, w)} reset at {iso(w.resets_at)}, after it was observed")
-    if report.observed_at is not None and (now - report.observed_at).total_seconds() < -CLOCK_SKEW_SECONDS:
-        fatal.append("observation is in the future")
+    if report.observed_at is not None:
+        age = (now - report.observed_at).total_seconds()
+        if age < -CLOCK_SKEW_SECONDS:
+            fatal.append("observation is in the future")
+        elif not report.windows and age > max_age_seconds:
+            stale.append(f"observed at {iso(report.observed_at)}, over {int(max_age_seconds)}s ago")
     if fatal:
         return unknown(report.provider, report.source, "; ".join(fatal))
     prior = report.reason if report.status is Status.STALE else None

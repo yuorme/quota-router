@@ -40,7 +40,7 @@ class OverrideError(ValueError):
 
 
 def overrides_path_for(config_path: Path) -> Path:
-    return config_path.expanduser().parent / OVERRIDES_FILE
+    return config_path.parent / OVERRIDES_FILE
 
 
 def _table(raw: dict, *keys: str) -> dict:
@@ -116,7 +116,6 @@ def read_overrides(path: Path) -> dict[str, object]:
     from .sensors._proc import read_regular_file  # imported here: the sensors package imports config
     from .sensors._validate import ParseError, loads
 
-    path = path.expanduser()
     if not path.exists():
         return {}
     try:
@@ -155,7 +154,6 @@ def validate(raw: dict, values: dict[str, object], parse: Callable[[dict], objec
 def write_overrides(path: Path, values: dict[str, object]) -> None:
     from .sensors._proc import write_private_file
 
-    path = path.expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
     doc = {"version": OVERRIDES_VERSION, "values": dict(sorted(values.items()))}
     write_private_file(path, (json.dumps(doc, indent=2) + "\n").encode("utf-8"))
@@ -175,7 +173,6 @@ def set_override(
     result is never written. `then(old_values, new_values)` runs after the write, still under the lock, so what
     it reports (the response, the audit row) is exactly this update; its result is returned. Without `then`,
     returns (old, new) override values."""
-    path = path.expanduser()
     keys = editable_keys(raw)
     if key not in keys:
         raise OverrideError(f"{key}: not an editable key")

@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import pace as pacing
-from .config import Config
+from .config import Config, expand_path
 from .free_resets import (
     DEFAULT_FREE_RESETS_PATH,
     FreeReset,
@@ -64,7 +64,9 @@ class Paths:
 
     @classmethod
     def default(cls) -> Paths:
-        return cls(free_resets=DEFAULT_FREE_RESETS_PATH.expanduser(), jobs=default_jobs_path())
+        return cls(
+            free_resets=Path(expand_path(DEFAULT_FREE_RESETS_PATH, "free resets file")), jobs=default_jobs_path()
+        )
 
     @property
     def db(self) -> Path:
@@ -88,7 +90,7 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--role", required=True, help="role name from .quota-router.toml")
     p.add_argument("--exclude", action="append", default=[], metavar="MODEL", help="drop a model (repeatable)")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--project", type=Path, help=f"project config (default: nearest {PROJECT_FILE})")
+    p.add_argument("--project", help=f"project config (default: nearest {PROJECT_FILE})")
 
     log = sub.add_parser("log-job", help="record a job's start or end in the job log")
     log_sub = log.add_subparsers(dest="log_command", required=True)
@@ -117,7 +119,7 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
 
     adv = sub.add_parser("advise", help="each window's pace to its reset, and routing suggestions (advisory)")
     adv.add_argument("--json", action="store_true", help=f"the JSON document (schema_version {ADVISE_SCHEMA})")
-    adv.add_argument("--project", type=Path, help=f"project config (default: nearest {PROJECT_FILE})")
+    adv.add_argument("--project", help=f"project config (default: nearest {PROJECT_FILE})")
 
 
 def _until(dt: datetime | None, now: datetime) -> str:

@@ -112,7 +112,7 @@ def _shown(dt: datetime) -> str | None:
 class App:
     """Everything a request needs. `sensors`, `clock`, `paths` and `db_path` are seams for tests."""
 
-    config_path: Path | None
+    config_path: str | Path | None
     token: str
     demo: bool = False
     sensors: dict[str, Sensor] | None = None
@@ -161,7 +161,7 @@ class App:
             project = load_project(cfg.web_project)
             by_provider = {r.provider: r for r in reports}
             free = load_free_resets(self.paths.free_resets)
-            db = (self.db_path or store.default_db_path()).expanduser()
+            db = self.db_path or store.default_db_path()
             assessed, _ = pace.collect(db, reports, cfg.providers, free, cfg.pace, now)
             by_key = pace.pace_map(assessed)
             out = []

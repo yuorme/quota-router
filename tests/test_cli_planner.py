@@ -70,6 +70,24 @@ def plan_json(capsys, argv, paths, sensors=LIVE):
     return code, json.loads(out.out)
 
 
+def test_project_literal_tilde_uses_cwd(capsys, paths, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for model in ("home", "local"):
+        directory = tmp_path / ("~" if model == "local" else "home")
+        directory.mkdir()
+        (directory / "x.toml").write_text(
+            f'roles.coder.candidates = [{{ provider = "claude", model = "{model}", effort = "high" }}]'
+        )
+    code, out = run(
+        capsys,
+        ["plan", "--role", "coder", "--project", "./~/x.toml", "--json"],
+        paths,
+        {"claude": claude_ok},
+    )
+    assert code == 0, out.err
+    assert json.loads(out.out)["model"] == "local"
+
+
 def test_live_picture_coder_holds(capsys, paths, project):
     code, doc = plan_json(capsys, ["--role", "coder"], paths)
     assert code == cli.EXIT_NOT_OK == 3

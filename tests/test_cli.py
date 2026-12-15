@@ -122,6 +122,42 @@ def test_config_error_exits_2(capsys, tmp_path):
     assert "max_age_seconds must be a finite positive number" in out.err
 
 
+@pytest.mark.parametrize(
+    ("source", "command"),
+    [
+        ("--config", ["status"]),
+        ("XDG_STATE_HOME", ["status"]),
+        ("web.project", ["status"]),
+        ("claude.probe_state_file", ["status"]),
+        ("claude.binary", ["doctor", "--provider", "claude"]),
+        ("codex.binary", ["doctor", "--provider", "codex"]),
+        ("gemini.binary", ["doctor", "--provider", "gemini"]),
+        ("codex.binary", ["status", "--provider", "codex"]),
+        ("--project", ["status"]),
+        ("--dir", ["agent", "status", "--no-launchctl"]),
+    ],
+)
+@pytest.mark.parametrize("value", ["~qr-missing-user-7391/private", "~qr-bad\0user/private"])
+def test_invalid_user_path_exits_2(capsys, tmp_path, monkeypatch, source, command, value):
+    if source == "XDG_STATE_HOME":
+        # A real process environment cannot contain NUL.
+        monkeypatch.setattr("quota_router.config.os.environ", {source: value})
+        argv = command
+    elif source == "--config":
+        argv = [source, value, *command]
+    elif source.startswith("--"):
+        argv = [*command, source, value]
+    else:
+        cfg = tmp_path / "c.toml"
+        cfg.write_text(f"{source} = {json.dumps(value)}\n")
+        argv = ["--config", str(cfg), *command]
+    code, out = run(capsys, argv, ALL_OK)
+    assert code == 2
+    assert f"{source}: cannot expand home directory" in out.err
+    assert "Traceback" not in out.err
+    assert "~qr-" not in out.err
+
+
 def test_removed_claude_file_key_is_a_config_error(capsys, tmp_path):
     cfg = tmp_path / "c.toml"
     cfg.write_text('[claude]\nrate_limits_file = "~/.claude/rate-limits.json"\n')
@@ -274,3 +310,12 @@ def test_a_crashing_sensor_becomes_unknown(capsys):  # B8
     providers = json.loads(out.out)["providers"]
     assert [p["status"] for p in providers] == ["ok", "unknown", "ok"]
     assert providers[1]["reason"] == "sensor failed (OverflowError)"
+
+
+def test_bare_binary_with_nul_is_rejected_before_lookup(capsys, tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(r'codex.binary = "private-marker\u0000"')
+    code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "codex"], ALL_OK, resolve=pytest.fail)
+    assert code == 2
+    assert "codex.binary: cannot expand home directory" in out.err
+    assert "private-marker" not in out.err + out.out

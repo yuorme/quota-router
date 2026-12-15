@@ -147,7 +147,7 @@ def _private_file(path: Path) -> None:
 
 def connect(path: Path | None = None) -> sqlite3.Connection:
     """Open (creating if needed) and migrate the store. Autocommit mode: writes go through `transaction`."""
-    path = (path or default_db_path()).expanduser()
+    path = path or default_db_path()
     _private_file(path)
     conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
     try:

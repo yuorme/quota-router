@@ -33,7 +33,7 @@ def add_parsers(sub: argparse._SubParsersAction) -> None:
     ag_sub = ag.add_subparsers(dest="agent_command", required=True)
     for name in ("install", "uninstall", "status"):
         p = ag_sub.add_parser(name)
-        p.add_argument("--dir", type=Path, default=agent.LAUNCH_AGENTS_DIR, help=argparse.SUPPRESS)
+        p.add_argument("--dir", default=agent.LAUNCH_AGENTS_DIR, help=argparse.SUPPRESS)
         p.add_argument("--no-launchctl", action="store_true", help="only write or remove the plist files")
         if name == "install":
             p.add_argument("--port", type=int, help="port for the web agent (default [web] port)")
@@ -93,7 +93,7 @@ def cmd_record(cfg: Config, now: datetime | None, sensors: dict[str, Sensor] | N
     return EXIT_OK if all(r.status is Status.OK for r in reports) else EXIT_NOT_OK
 
 
-def cmd_web(args, config_path: Path | None, cfg: Config, sensors, paths) -> int:
+def cmd_web(args, config_path: str | Path | None, cfg: Config, sensors, paths) -> int:
     from .web.server import App, make_server, new_token, save_token
 
     port = args.port if args.port is not None else cfg.web_port
@@ -129,7 +129,7 @@ def cmd_web(args, config_path: Path | None, cfg: Config, sensors, paths) -> int:
     return EXIT_OK
 
 
-def cmd_agent(args, config_path: Path | None, cfg: Config) -> int:
+def cmd_agent(args, config_path: str | Path | None, cfg: Config) -> int:
     run = None if args.no_launchctl else agent.launchctl
     port = getattr(args, "port", None) or cfg.web_port
     items = agent.agents(args.dir, config_path=config_path, port=port)

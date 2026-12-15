@@ -105,9 +105,25 @@ class Config:
 MAX_KEEP_DAYS = 36500  # [web] keep_days: history older than this many days is pruned by `record`
 
 
+def expand_path(value: str | Path, source: str) -> str:
+    """Expand before Path can normalize a literal ./~/ prefix into a home reference."""
+    raw = os.fspath(value)
+    try:
+        if "\0" in raw:
+            raise ValueError
+        if not raw.startswith("~"):
+            return raw
+        expanded = os.path.expanduser(raw)
+        if expanded.startswith("~"):
+            raise ValueError
+        return expanded
+    except RuntimeError, ValueError, OSError:
+        raise ConfigError(f"{source}: cannot expand home directory") from None
+
+
 def default_state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or "~/.local/state"
-    return Path(base).expanduser() / "quota-router"
+    base = os.environ.get("XDG_STATE_HOME")
+    return Path(expand_path(base or "~/.local/state", "XDG_STATE_HOME" if base else "HOME")) / "quota-router"
 
 
 # Where the vendors' installers put their binaries when they are not on PATH.
@@ -117,13 +133,13 @@ _FALLBACK_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
 def resolve_binary(name: str) -> str | None:
     """Return an absolute path for `name`, or None. Absolute or relative paths are checked as given."""
     if os.sep in name:
-        path = Path(name).expanduser()
+        path = Path(name)  # Config parsing already expanded the binary path.
         return str(path) if path.is_file() and os.access(path, os.X_OK) else None
     found = shutil.which(name)
     if found:
         return found
     for d in _FALLBACK_DIRS:
-        candidate = Path(d).expanduser() / name
+        candidate = Path(expand_path(d, "HOME")) / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
@@ -176,12 +192,16 @@ def parse_config(data: dict) -> Config:
     if "max_age_seconds" in data:
         kwargs["max_age_seconds"] = _positive(data["max_age_seconds"], "max_age_seconds")
     kwargs.update(_claude_section(sections["claude"]))
-    for name in ("codex", "gemini"):
-        if "binary" in sections[name]:
-            kwargs[f"{name}_binary"] = _text(sections[name]["binary"], f"{name}.binary")
-        if "timeout_seconds" in sections[name]:
+    for name, section in sections.items():
+        if "binary" in section:
+            key = f"{name}.binary"
+            binary = _text(section["binary"], key)
+            if "\0" in binary or (os.sep in binary and binary.startswith("~")):
+                binary = expand_path(binary, key)
+            kwargs[f"{name}_binary"] = binary
+        if "timeout_seconds" in section:
             key = f"{name}.timeout_seconds"
-            kwargs[f"{name}_timeout_seconds"] = _positive(sections[name]["timeout_seconds"], key)
+            kwargs[f"{name}_timeout_seconds"] = _positive(section["timeout_seconds"], key)
     if "providers" in data:
         try:
             kwargs["providers"] = parse_providers(data["providers"])
@@ -245,7 +265,7 @@ def _web_section(section: object) -> dict[str, object]:
                 raise ConfigError(f"web.allowed_hosts[{i}] must be a host name (optionally :port), got {host!r}")
         kwargs["web_allowed_hosts"] = tuple(h.lower() for h in hosts)
     if "project" in section:
-        kwargs["web_project"] = Path(_text(section["project"], "web.project")).expanduser()
+        kwargs["web_project"] = Path(expand_path(_text(section["project"], "web.project"), "web.project"))
     if "keep_days" in section:
         days = section["keep_days"]
         if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_KEEP_DAYS:
@@ -282,19 +302,17 @@ def _prices(table: object) -> dict[str, Price]:
 def _claude_section(section: dict) -> dict[str, object]:
     kwargs: dict[str, object] = {}
     if "probe_state_file" in section:
-        kwargs["claude_probe_state_file"] = Path(
-            _text(section["probe_state_file"], "claude.probe_state_file")
-        ).expanduser()
+        key = "claude.probe_state_file"
+        kwargs["claude_probe_state_file"] = Path(expand_path(_text(section["probe_state_file"], key), key))
     if "probe" in section:
         if not isinstance(section["probe"], bool):
             raise ConfigError(f"claude.probe must be true or false, got {section['probe']!r}")
         kwargs["claude_probe"] = section["probe"]
-    for key in ("probe_model", "binary"):
-        if key in section:
-            kwargs[f"claude_{key}"] = _text(section[key], f"claude.{key}")
-    for key in ("probe_min_interval_seconds", "timeout_seconds"):
-        if key in section:
-            kwargs[f"claude_{key}"] = _positive(section[key], f"claude.{key}")
+    if "probe_model" in section:
+        kwargs["claude_probe_model"] = _text(section["probe_model"], "claude.probe_model")
+    if "probe_min_interval_seconds" in section:
+        key = "claude.probe_min_interval_seconds"
+        kwargs["claude_probe_min_interval_seconds"] = _positive(section["probe_min_interval_seconds"], key)
     return kwargs
 
 
@@ -309,12 +327,14 @@ class Layers:
     config: Config
 
 
-def load_layers(path: Path | None = None) -> Layers:
+def load_layers(path: str | Path | None = None) -> Layers:
     """Load config.toml, then overrides.json beside it. A missing default config file means defaults; a missing
     explicit one is an error. A missing overrides file means no overrides; an invalid one is an error naming the
     file and the key."""
     explicit = path is not None
-    path = (path or DEFAULT_CONFIG_PATH).expanduser()
+    path = Path(
+        expand_path(path if explicit else DEFAULT_CONFIG_PATH, "--config" if explicit else "default config")
+    )
     data: dict = {}
     if path.exists():
         try:
@@ -338,6 +358,6 @@ def load_layers(path: Path | None = None) -> Layers:
     return Layers(config_path=path, overrides_path=opath, raw=data, overrides=dict(values), config=cfg)
 
 
-def load_config(path: Path | None = None) -> Config:
+def load_config(path: str | Path | None = None) -> Config:
     """The effective config: config.toml with overrides.json applied (see load_layers)."""
     return load_layers(path).config

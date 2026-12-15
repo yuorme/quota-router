@@ -73,7 +73,7 @@ def test_expired_reset_is_stale():
         ("limit_id_mismatch.jsonl", "limitId: does not match its bucket key"),  # B5
         ("bad_balance.jsonl", "balance: not a decimal number"),  # B8
         ("negative_count.jsonl", "availableCount: negative"),  # B8
-        ("used_without_reset.jsonl", "8% used but has no reset time"),  # B8
+        ("used_without_reset.jsonl", "has nonzero usage but has no reset time"),  # B8
         ("huge_number.jsonl", "number out of range"),  # B8
         ("garbage_prefix.jsonl", "not JSON"),  # B6
         ("init_without_result.jsonl", "initialize reply has no result"),  # B6
@@ -108,6 +108,16 @@ def test_runner_error_is_unknown_even_with_a_reply():  # B6 (was expected ok)
 def test_nonzero_exit_after_reply_is_unknown():  # B6
     r = parse(run("live_stdout.jsonl", returncode=7))
     assert r.status is Status.UNKNOWN and "exited 7" in r.reason
+
+
+def test_reasons_omit_rejected_percentages():
+    raw = fixture_bytes("codex", "used_without_reset.jsonl")
+    for value, constraint in [(b"9876543", "usedPercent: percentage outside 0-100"), (b"37", "has no reset time")]:
+        reply = raw.replace(b'"usedPercent": 8', b'"usedPercent": ' + value)
+        report = parse(RunResult(0, reply, b""))
+        assert report.status is Status.UNKNOWN
+        assert constraint in report.reason
+        assert value.decode() not in report.reason
 
 
 def test_reasons_never_carry_vendor_text():  # B10

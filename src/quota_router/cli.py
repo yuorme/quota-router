@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import __version__, commands, commands_web
-from .config import ConfigError, load_config
+from .config import ConfigError, expand_path, load_config
 from .doctor import format_checks, run_doctor
 from .model import ProviderReport, Status, status_document
 from .sensors import PROVIDERS, Sensor, collect_at
@@ -35,7 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="quota-router", description="Read AI coding plans' vendor-reported usage limits."
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--config", type=Path, help="config file (default ~/.config/quota-router/config.toml)")
+    parser.add_argument("--config", help="config file (default ~/.config/quota-router/config.toml)")
     sub = parser.add_subparsers(dest="command", required=True)
     status = sub.add_parser("status", help="print each provider's usage windows")
     status.add_argument("--json", action="store_true", help="emit the JSON document (schema_version 1)")
@@ -43,7 +43,7 @@ def _build_parser() -> argparse.ArgumentParser:
     status.add_argument(
         "--refresh", action="store_true", help="run a fresh Claude probe (when [claude] probe is enabled)"
     )
-    status.add_argument("--project", type=Path, help="project config for the role table (default: nearest)")
+    status.add_argument("--project", help="project config for the role table (default: nearest)")
     doctor = sub.add_parser("doctor", help="check each sensor's prerequisites")
     doctor.add_argument("--provider", action="append", choices=PROVIDERS)
     commands.add_parsers(sub)
@@ -111,11 +111,9 @@ def main(
     args = _build_parser().parse_args(argv)
     try:
         cfg = load_config(args.config)
-    except ConfigError as e:
-        print(f"quota-router: config error: {e}", file=sys.stderr)
-        return EXIT_USAGE
-    paths = paths or commands.Paths.default()
-    try:
+        paths = paths or commands.Paths.default()
+        if getattr(args, "project", None) is not None:
+            args.project = Path(expand_path(args.project, "--project"))
         if args.command == "record":
             return commands_web.cmd_record(cfg, now, sensors, db_path)
         if args.command == "web":
@@ -125,6 +123,9 @@ def main(
         if args.command == "ledger":
             return commands_web.cmd_ledger(args, cfg, now, db_path)
         return _dispatch(args, cfg, now, sensors, resolve, paths)
+    except ConfigError as e:
+        print(f"quota-router: config error: {e}", file=sys.stderr)
+        return EXIT_USAGE
     except (commands.UsageError, *commands.PLANNER_ERRORS) as e:
         print(f"quota-router: {e}", file=sys.stderr)
         return EXIT_USAGE
