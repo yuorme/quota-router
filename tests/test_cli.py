@@ -310,3 +310,12 @@ def test_a_crashing_sensor_becomes_unknown(capsys):  # B8
     providers = json.loads(out.out)["providers"]
     assert [p["status"] for p in providers] == ["ok", "unknown", "ok"]
     assert providers[1]["reason"] == "sensor failed (OverflowError)"
+
+
+def test_bare_binary_with_nul_is_rejected_before_lookup(capsys, tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(r'codex.binary = "private-marker\u0000"')
+    code, out = run(capsys, ["--config", str(cfg), "doctor", "--provider", "codex"], ALL_OK, resolve=pytest.fail)
+    assert code == 2
+    assert "codex.binary: cannot expand home directory" in out.err
+    assert "private-marker" not in out.err + out.out

@@ -144,3 +144,14 @@ def test_relative_config_keeps_overrides_beside_literal_tilde(monkeypatch, tmp_p
     (tmp_path / "~" / "config.toml").touch()
     (tmp_path / "~" / "overrides.json").write_text('{"version": 1, "values": {"claude.probe": false}}')
     assert load_config("./~/config.toml").claude_probe is False
+
+
+def test_config_and_binary_expand_home_only_once(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", "~/nested")
+    home = Path("~/nested")
+    home.mkdir(parents=True)
+    (home / "config.toml").write_text('codex.binary = "~/tool"')
+    (home / "tool").touch(mode=0o755)
+    cfg = load_config("~/config.toml")
+    assert resolve_binary(cfg.codex_binary) == "~/nested/tool"

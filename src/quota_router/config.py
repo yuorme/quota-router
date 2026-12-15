@@ -133,7 +133,7 @@ _FALLBACK_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
 def resolve_binary(name: str) -> str | None:
     """Return an absolute path for `name`, or None. Absolute or relative paths are checked as given."""
     if os.sep in name:
-        path = Path(expand_path(name, "binary"))
+        path = Path(name)  # Config parsing already expanded the binary path.
         return str(path) if path.is_file() and os.access(path, os.X_OK) else None
     found = shutil.which(name)
     if found:
@@ -196,7 +196,7 @@ def parse_config(data: dict) -> Config:
         if "binary" in section:
             key = f"{name}.binary"
             binary = _text(section["binary"], key)
-            if os.sep in binary and binary.startswith("~"):
+            if "\0" in binary or (os.sep in binary and binary.startswith("~")):
                 binary = expand_path(binary, key)
             kwargs[f"{name}_binary"] = binary
         if "timeout_seconds" in section:
