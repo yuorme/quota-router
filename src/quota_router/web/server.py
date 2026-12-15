@@ -232,9 +232,7 @@ class App:
             reports, at = collect_at(cfg, None, None, self.sensors, clock=self.clock)
             with self.db() as conn:
                 store.record(conn, reports, at)
-            # A concurrent record may have observed a provider later while this batch was still running.
-            reports, recorded = self.recorded_reports(cfg, at)
-            return self.status_document(cfg, reports, recorded, at)
+            return self.status_document(cfg, reports, {r.provider: at for r in reports}, at)
         finally:
             with self.refresh_lock:
                 self.refresh_done.set()

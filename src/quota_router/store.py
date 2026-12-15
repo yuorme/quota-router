@@ -316,15 +316,15 @@ class Recorded:
 
 
 def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict[str, Recorded]:
-    """Each provider's newest observation (callers re-finalize it against now). Reports without an
-    observation, including failures, use the batch time set by record(). Unreadable rows become unknown."""
+    """Each provider's most recently recorded report, as recorded (callers re-finalize it against now).
+    An unreadable row becomes an `unknown` report rather than an error."""
     if not providers:
         return {}
     # One statement, so one SQLite snapshot: a `record` batch committed meanwhile can't be half-seen. Each
-    # provider's newest row is one step down the (provider, observed_at) index, never a scan of the table.
+    # provider's newest row is one step down the (provider, recorded_at) index, never a scan of the table.
     one = (
         "SELECT * FROM (SELECT provider, report_json, recorded_at FROM snapshots WHERE provider = ?"
-        " ORDER BY observed_at DESC, id DESC LIMIT 1)"
+        " ORDER BY recorded_at DESC, id DESC LIMIT 1)"
     )
     rows = conn.execute(" UNION ALL ".join([one] * len(providers)), providers).fetchall()
     out = {}
@@ -351,13 +351,13 @@ class Point:
 def latest_window_keys(
     conn: sqlite3.Connection, providers: tuple[str, ...]
 ) -> dict[str, frozenset[tuple[str | None, str]]]:
-    """The (group, name) of every window in each provider's latest snapshot, by (observed_at, id), whatever its
+    """The (group, name) of every window in each provider's latest snapshot, by (recorded_at, id), whatever its
     status: an unknown or credits-only latest report has none. Providers never recorded are absent."""
     if not providers:
         return {}
     one = (
         "SELECT * FROM (SELECT id, provider FROM snapshots WHERE provider = ?"
-        " ORDER BY observed_at DESC, id DESC LIMIT 1)"
+        " ORDER BY recorded_at DESC, id DESC LIMIT 1)"
     )
     rows = conn.execute(
         f"SELECT l.provider, w.grp, w.name FROM ({' UNION ALL '.join([one] * len(providers))}) AS l"
