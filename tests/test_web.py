@@ -362,6 +362,19 @@ def test_status_before_any_record(client):
     assert {p["decision"] for p in doc["plans"]} == {"hold"}
 
 
+def test_status_ages_credits_only_from_observation_time(client):
+    report = ProviderReport("codex", Status.OK, "s", observed_at=NOW, credits=Credits(True, False, "5"))
+    with store.opened(client.app.db_path) as conn:
+        store.record(conn, [report], NOW + timedelta(seconds=10))
+
+    client.app.clock.now = NOW + timedelta(seconds=MAX_AGE)
+    assert by_name(client.get("/api/status")[2], "codex")["status"] == "ok"
+    client.app.clock.now += timedelta(seconds=1)
+    stale = by_name(client.get("/api/status")[2], "codex")
+    assert stale["status"] == "stale"
+    assert stale["credits"]["balance"] == "5"
+
+
 def test_status_can_serialize_recorded_float_window_minutes(client):
     with store.opened(client.app.db_path) as conn:
         store.record(conn, [claude_ok(None, NOW)], NOW)

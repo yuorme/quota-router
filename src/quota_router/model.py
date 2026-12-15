@@ -123,8 +123,12 @@ def finalize(report: ProviderReport, now: datetime, max_age_seconds: float) -> P
             stale.append(f"{_label(i, w)} observed at {iso(w.observed_at)}, over {int(max_age_seconds)}s ago")
         if w.resets_at is not None and w.resets_at <= now:
             stale.append(f"{_label(i, w)} reset at {iso(w.resets_at)}, after it was observed")
-    if report.observed_at is not None and (now - report.observed_at).total_seconds() < -CLOCK_SKEW_SECONDS:
-        fatal.append("observation is in the future")
+    if report.observed_at is not None:
+        age = (now - report.observed_at).total_seconds()
+        if age < -CLOCK_SKEW_SECONDS:
+            fatal.append("observation is in the future")
+        elif not report.windows and age > max_age_seconds:
+            stale.append(f"observed at {iso(report.observed_at)}, over {int(max_age_seconds)}s ago")
     if fatal:
         return unknown(report.provider, report.source, "; ".join(fatal))
     prior = report.reason if report.status is Status.STALE else None
