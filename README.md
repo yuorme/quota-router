@@ -384,6 +384,10 @@ are read after it, so a reading that expired or a job that started while the sen
 Reasons follow the threat model: windows are named by position and normalized name (`windows[0] weekly`), never
 by vendor group names, unrecognized window names or bucket ids (`status` shows those in its table).
 
+The credit veto, `stop_at`, orchestrator floor and hot and cold pace boundaries count values within
+`1e-9` percentage points as equal. This covers floating-point rounding and can block a job slightly early.
+For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor for a 66.6% reserve.
+
 1. Drop excluded models. Then, for each remaining candidate, in this order:
    - **hold** if the provider's report is not `ok` (`unknown` or `stale`); if the reading names any pool and the
      candidate names none; if it has no windows (in the candidate's `group`); if any window's reset time has

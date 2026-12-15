@@ -21,6 +21,13 @@ PROVIDER_NAMES = ("claude", "codex", "gemini")
 DEFAULT_STOP_AT = {"five_hour": 95.0, "weekly": 99.0, "seven_day": 99.0}
 DEFAULT_STOP_AT_OTHER = 100.0  # any window the vendor names differently
 
+EPS = 1e-9  # percentage points
+
+
+def reached(used: float, threshold: float) -> bool:
+    """Count float roundoff at an inclusive boundary as a tie so gates can only block earlier."""
+    return used >= threshold - EPS
+
 
 class PolicyError(ValueError):
     pass

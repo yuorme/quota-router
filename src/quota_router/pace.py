@@ -37,7 +37,7 @@ from ._checks import finite_number
 from .config import PaceSettings
 from .free_resets import FreeReset
 from .model import ProviderReport, Status, Window
-from .policy import ProviderPolicy
+from .policy import ProviderPolicy, reached
 from .store import Point
 
 # The planner's WEEKLY_NAMES (a test keeps them equal; the planner imports this module, not the reverse).
@@ -137,7 +137,7 @@ def _supports_hot_start(w: Window, fit: history.Fit, now: datetime, threshold: f
         return False
     start = fit.reset - WEEK
     elapsed_fraction = (now - start) / WEEK
-    return start <= fit.first.at and w.used_percent >= threshold * elapsed_fraction
+    return start <= fit.first.at and reached(w.used_percent, threshold * elapsed_fraction)
 
 
 def _assess_window(
@@ -176,7 +176,7 @@ def _assess_window(
     projected = max(projected, w.used_percent)
     target, counted = target_for(report.provider, w, policy, free_resets, now)
     hot_threshold = target + settings.margin_points
-    hot = projected >= hot_threshold
+    hot = reached(projected, hot_threshold)
     min_hours = settings.min_hours_five_hour if w.name == FIVE_HOUR else settings.min_hours_weekly
     confidence_note = None
     if f.basis_hours < min_hours:
@@ -186,12 +186,12 @@ def _assess_window(
     early = unused = None
     if hot:
         state = PaceState.HOT
-        # projected > target > used here unless used is already at the target, so the slope is positive.
-        reach = 0.0 if w.used_percent >= target else (target - w.used_percent) / f.slope
+        # Use the same tolerance for a flat fit that already counts as hot.
+        reach = 0.0 if reached(w.used_percent, target) else (target - w.used_percent) / f.slope
         early = max(0.0, hours_left - reach)
-    elif projected <= target - settings.margin_points:
+    elif reached(target - settings.margin_points, projected):
         state = PaceState.COLD
-        unused = target - projected  # >= margin >= 0: projected >= used
+        unused = target - projected
     else:
         state = PaceState.ON_PACE
     pace = WindowPace(

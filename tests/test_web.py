@@ -362,6 +362,16 @@ def test_status_before_any_record(client):
     assert {p["decision"] for p in doc["plans"]} == {"hold"}
 
 
+def test_status_can_serialize_recorded_float_window_minutes(client):
+    with store.opened(client.app.db_path) as conn:
+        store.record(conn, [claude_ok(None, NOW)], NOW)
+        with store.transaction(conn):
+            conn.execute(
+                "UPDATE snapshots SET report_json = json_set(report_json, '$.windows[0].window_minutes', 300.0)"
+            )
+    assert client.get("/api/status")[0] == 200
+
+
 def test_refresh_records_and_status_reads_the_store(env, client):
     status, _, doc = client.request("POST", "/api/refresh")
     assert status == 200
