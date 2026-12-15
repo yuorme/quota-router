@@ -1624,11 +1624,14 @@ def test_history_omits_projection_when_endpoints_serialize_to_same_second(tmp_pa
     assert "reaches 80% at its reset" not in out["caption"]
 
 
-def test_older_range_and_status_replies_cannot_rewind_history(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("first", "latest", "span"), [("5h", "24h", 86400), ("30d", "5h", 18000)])
+def test_older_range_and_status_replies_cannot_rewind_history(
+    tmp_path: Path, first: str, latest: str, span: int
+) -> None:
     out = run_chart_page(
         tmp_path,
-        """
-        const short = rangeButton("5h"), day = rangeButton("24h");
+        f'const first = rangeButton("{first}"), latest = rangeButton("{latest}");\n'
+        + """
         const history = (at) => ({now: at, series: [{provider: "codex", window: "weekly", points: [[at, 25]]}]});
         routes["GET /api/history"] = () => history(NOW);
         await loadPage();
@@ -1637,10 +1640,10 @@ def test_older_range_and_status_replies_cannot_rewind_history(tmp_path: Path) ->
         poll();
         await flush();
         routes["GET /api/history"] = () => delayedRange.promise;
-        await short.fire("click");
+        await first.fire("click");
         const fresh = "2026-12-10T22:00:00Z";
         routes["GET /api/history"] = () => history(fresh);
-        await day.fire("click");
+        await latest.fire("click");
         await flush();
         delayedRange.release(history(NOW));
         delayedStatus.release({now: NOW, providers: [], plans: []});
@@ -1651,7 +1654,7 @@ def test_older_range_and_status_replies_cannot_rewind_history(tmp_path: Path) ->
         """,
     )
     assert out["last"] == 1796940000
-    assert out["limits"] == [-86400, 7 * 86400]
+    assert out["limits"] == [-span, 7 * 86400]
 
 
 def test_poll_preserves_keyboard_focus_on_quota_chip(tmp_path: Path) -> None:
