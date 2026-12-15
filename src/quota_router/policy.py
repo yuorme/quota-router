@@ -11,8 +11,9 @@ max_concurrent = 2                                 # running jobs (from the job 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from decimal import Decimal
 
-from ._checks import finite_number
+from ._checks import finite_threshold
 
 # Kept in step with sensors.PROVIDERS (a test checks it); config can't import the sensors package.
 PROVIDER_NAMES = ("claude", "codex", "gemini")
@@ -29,26 +30,28 @@ class PolicyError(ValueError):
 @dataclass(frozen=True)
 class Floor:
     window: str
-    reserve: float  # 0 <= reserve < 100; jobs may not start once the window is at or above 100 - reserve
+    reserve: float | Decimal  # 0 <= reserve < 100; jobs may not start once the window is at or above 100 - reserve
 
 
 @dataclass(frozen=True)
 class ProviderPolicy:
-    stop_at: dict[str, float] = field(default_factory=dict)
+    stop_at: dict[str, float | Decimal] = field(default_factory=dict)
     orchestrator: bool = False
     orchestrator_floor: Floor | None = None
     allow_credits: bool = False
     max_concurrent: int | None = None
 
-    def stop_for(self, window: str) -> float:
+    def stop_for(self, window: str) -> float | Decimal:
         if window in self.stop_at:
             return self.stop_at[window]
         return DEFAULT_STOP_AT.get(window, DEFAULT_STOP_AT_OTHER)
 
 
-def _number(value: object, key: str, *, low: float, high: float | None = None, low_ok: bool = False) -> float:
+def _number(
+    value: object, key: str, *, low: int, high: int | None = None, low_ok: bool = False
+) -> float | Decimal:
     """A finite number above `low` (or equal to it with `low_ok`) and at most `high`, or below it."""
-    number = finite_number(value)
+    number = finite_threshold(value)
     if number is None or number < low or (number == low and not low_ok):
         bound = f"at least {low:g}" if low_ok else f"above {low:g}"
         raise PolicyError(f"{key} must be a finite number {bound}, got {value!r}")
@@ -77,7 +80,7 @@ def _policy(name: str, data: object) -> ProviderPolicy:
     for key in data:
         if key not in allowed:
             raise PolicyError(f"unknown key {prefix}.{key}")
-    stop_at: dict[str, float] = {}
+    stop_at: dict[str, float | Decimal] = {}
     if "stop_at" in data:
         table = data["stop_at"]
         if not isinstance(table, dict):

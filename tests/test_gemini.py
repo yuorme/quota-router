@@ -6,9 +6,10 @@ import pytest
 
 from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router import store
+from quota_router.config import load_config
 from quota_router.model import Status
 from quota_router.planner import Decision, plan
-from quota_router.policy import Floor, ProviderPolicy
+from quota_router.policy import ProviderPolicy
 from quota_router.project import Candidate, Role
 from quota_router.sensors import gemini
 from quota_router.sensors._proc import RunResult
@@ -65,6 +66,12 @@ def test_exact_five_hour_stop_waits_for_reset(remaining, stop):
 @pytest.mark.parametrize(
     ("remaining", "stop", "reserve", "decision"),
     [
+        ("0.057359827946175415", 95, "5.7359827946175415", Decision.WAIT),
+        ("0.48756640087646694", "51.243359912353306", 0, Decision.WAIT),
+        ("0.666", 95, "66.6", Decision.WAIT),
+        ("0.8", 20, 0, Decision.WAIT),
+        ("0.9875", "1.25", 0, Decision.WAIT),
+        ("1e-324", 95, 0, Decision.WAIT),
         (0.05123456789012345, 95, 5.123456789012345, Decision.WAIT),
         (0.35000000000000003, 65, 0, Decision.RUN),
         (6e-17, 95, 0, Decision.WAIT),
@@ -75,19 +82,27 @@ def test_exact_five_hour_stop_waits_for_reset(remaining, stop):
 def test_fraction_gates_live_and_recorded(tmp_path, remaining, stop, reserve, decision):
     candidate = Candidate("gemini", "neon", "high", group="Gemini Models")
     role = Role("r", (candidate,), allow_wait=True)
-    policy = ProviderPolicy(
-        stop_at={"weekly": 100, "five_hour": stop},
-        orchestrator=True,
-        orchestrator_floor=Floor("five_hour", reserve),
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"""[providers.gemini]
+orchestrator = true
+stop_at = {{ weekly = 100, five_hour = {stop} }}
+orchestrator_floor = {{ window = "five_hour", reserve = {reserve} }}
+"""
+    )
+    # Inject literal JSON numbers without a float round trip in the test itself.
+    raw = fixture_bytes("gemini", "live.json").replace(
+        b'"remaining_fraction": 1,', f'"remaining_fraction": {remaining},'.encode(), 1
     )
     with localcontext(prec=2):
-        live = parse_bytes(idle_json(five_remaining=remaining, five_reset="2026-12-10T21:00:00Z"))
+        policies = load_config(path).providers
+        live = parse_bytes(raw)
         assert live.status is Status.OK, live.reason
         with store.opened(tmp_path / "quota.db") as conn:
             store.record(conn, [live], NOW)
             saved = store.latest_reports(conn, ("gemini",))["gemini"].report
         for reading in (live, saved):
-            p = plan(role, {"gemini": reading}, {"gemini": policy}, [], {}, NOW)
+            p = plan(role, {"gemini": reading}, policies, [], {}, NOW)
             assert p.decision is decision
 
 

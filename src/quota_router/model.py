@@ -17,10 +17,10 @@ SCHEMA_VERSION = 1
 PERCENT_CONTEXT = Context(prec=700)
 
 
-def decimal_percent(value: float, *, fraction: bool = False, remaining: bool = False) -> Decimal:
+def decimal_percent(value: float | Decimal, *, fraction: bool = False, remaining: bool = False) -> Decimal:
     """Scale and complement validated inputs in decimal so equality survives percentage arithmetic."""
     with localcontext(PERCENT_CONTEXT):
-        percent = Decimal(str(value))
+        percent = value if isinstance(value, Decimal) else Decimal(str(value))
         if fraction:
             percent *= 100
         return 100 - percent if remaining else percent

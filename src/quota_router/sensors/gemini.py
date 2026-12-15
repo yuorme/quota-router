@@ -28,7 +28,7 @@ from datetime import datetime
 
 from ..model import ProviderReport, Status, Window, decimal_percent, finalize, unknown
 from ._proc import RunResult, run_command
-from ._validate import ParseError, fail_closed, iso_datetime, loads, number, obj, optional, req, string
+from ._validate import ParseError, fail_closed, fraction, iso_datetime, loads, obj, optional, req, string
 
 PROVIDER = "gemini"
 SOURCE = "agy usage --json"
@@ -37,7 +37,7 @@ NAMES = {"weekly": ("weekly", 10080), "5h": ("five_hour", 300)}
 
 @fail_closed(PROVIDER, SOURCE)
 def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> ProviderReport:
-    data = obj(loads(raw), "output")
+    data = obj(loads(raw, decimal_floats=True), "output")
     try:
         status = string(req(data, "status", "output"), "output.status")
         if status != "SUCCESS":
@@ -70,9 +70,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                 window = string(req(bucket, "window", bpath), f"{bpath}.window")
                 if not window:
                     raise ParseError(f"{bpath}.window: empty")
-                remaining = number(req(bucket, "remaining_fraction", bpath), f"{bpath}.remaining_fraction")
-                if not 0 <= remaining <= 1:
-                    raise ParseError(f"{bpath}.remaining_fraction: outside 0-1")
+                remaining = fraction(req(bucket, "remaining_fraction", bpath), f"{bpath}.remaining_fraction")
                 wname, minutes = NAMES.get(window, (window, None))
                 raw_windows.add(window)
                 used = decimal_percent(remaining, fraction=True, remaining=True)

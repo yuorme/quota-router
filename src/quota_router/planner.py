@@ -223,7 +223,7 @@ def evaluate(
     for w in windows:
         stop = policy.stop_for(w.name)
         if w.usage >= decimal_percent(stop):
-            blocking.append((w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
+            blocking.append((w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {_pct(float(stop))}"))
     if floor is not None:
         limit = decimal_percent(floor.reserve, remaining=True)
         for w in windows:

@@ -44,9 +44,10 @@ import os
 import shutil
 import tomllib
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from ._checks import finite_number
+from ._checks import finite_number, finite_threshold
 from .overrides import OverrideError, overrides_path_for, read_overrides, validate
 from .policy import PolicyError, ProviderPolicy, parse_providers
 
@@ -71,7 +72,7 @@ class PaceSettings:
     """`[pace]`: the advisory forecast (pace.py). It never gates; see README "Pace"."""
 
     enabled: bool = True
-    margin_points: float = 15.0  # hot at target + margin or above, cold at target - margin or below
+    margin_points: float | Decimal = 15.0  # hot at target + margin or above, cold at target - margin or below
     min_hours_weekly: float = 12.0  # normal span for weekly and seven_day, except hot starts
     min_hours_five_hour: float = 1.0
 
@@ -208,7 +209,7 @@ def _pace(section: object) -> PaceSettings:
             raise ConfigError(f"pace.enabled must be true or false, got {section['enabled']!r}")
         kwargs["enabled"] = section["enabled"]
     if "margin_points" in section:
-        margin = finite_number(section["margin_points"])
+        margin = finite_threshold(section["margin_points"])
         if margin is None or margin < 0:
             got = section["margin_points"]
             raise ConfigError(f"pace.margin_points must be a finite number of at least 0, got {got!r}")
@@ -318,8 +319,8 @@ def load_layers(path: Path | None = None) -> Layers:
     data: dict = {}
     if path.exists():
         try:
-            data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            data = tomllib.loads(path.read_text(encoding="utf-8"), parse_float=Decimal)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, InvalidOperation) as e:
             raise ConfigError(f"{path}: {e}") from e
     elif explicit:
         raise ConfigError(f"{path}: not found")

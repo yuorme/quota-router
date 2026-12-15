@@ -124,6 +124,14 @@ def test_flat_usage_at_decimal_margin(target, state):
     assert p.state is state
 
 
+def test_growth_exactly_at_decimal_cold_boundary():
+    pts = readings(0.2, 2, 3, window="five_hour")
+    rep = report(0.2, 3, window="five_hour")
+    policies = {"claude": ProviderPolicy(stop_at={"five_hour": 0.6})}
+    p = assess_one(pts, rep, policies, settings=PaceSettings(margin_points=0.1)).pace
+    assert (p.projected, p.state, p.points_unused) == (0.5, PaceState.COLD, 0.1)
+
+
 def test_margin_zero_is_inclusive_on_both_sides():
     # With no margin a projection is hot at or above the target and cold at or below it: never on pace.
     p = assess_one(readings(60, 72, 96), report(60, 96), settings=PaceSettings(margin_points=0)).pace

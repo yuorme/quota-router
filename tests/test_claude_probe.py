@@ -10,9 +10,9 @@ from unittest.mock import patch
 import pytest
 
 from conftest import MAX_AGE, fixture_bytes
-from quota_router import sensors
+from quota_router import sensors, store
 from quota_router.cli import format_table
-from quota_router.config import Config
+from quota_router.config import Config, load_config
 from quota_router.model import Status
 from quota_router.planner import Decision, plan
 from quota_router.policy import Floor, ProviderPolicy
@@ -572,6 +572,49 @@ def test_status_rounds_decimal_ties_half_up(utilization, display):
     event = live_event({**HEALTHY, "five_hour": {"utilization": utilization, "resetsAt": at(1)}})
     report, _ = claude_probe.parse_stream(live_stream(event), now=NOW, max_age_seconds=MAX_AGE)
     assert display in format_table([report], NOW)
+
+
+@pytest.mark.parametrize(
+    ("fraction", "stop", "reserve"),
+    [
+        ("0.91246451595178014", "95", "8.753548404821986"),
+        ("0.17528418843630273", "17.528418843630273", "0"),
+        ("0.7000000000000005", "70.00000000000005", "0"),
+        ("0.334", "95", "66.6"),
+        ("0.2", "20", "0"),
+        ("0.0125", "1.25", "0"),
+        ("0.99999999999999999", "95", "0"),
+    ],
+)
+def test_literal_thresholds_live_cached_and_recorded(tmp_path, fraction, stop, reserve):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f"""[providers.claude]
+orchestrator = true
+stop_at = {{ five_hour = {stop} }}
+orchestrator_floor = {{ window = "five_hour", reserve = {reserve} }}
+"""
+    )
+    role = Role("r", (Candidate("claude", "opus", "high"),), allow_wait=True)
+    raw = LIVE.replace(b'"utilization": 0.89', f'"utilization": {fraction}'.encode())
+    run = FakeRunner(RunResult(0, raw, b""))
+    with localcontext(prec=2):
+        policies = load_config(path).providers
+        live = probe(tmp_path, run)
+        cached = probe(tmp_path, run)
+        assert len(run.calls) == 1 and cached.source == claude_probe.CACHE_SOURCE
+        with store.opened(tmp_path / "quota.db") as conn:
+            store.record(conn, [live], NOW)
+            saved = store.latest_reports(conn, ("claude",))["claude"].report
+        for reading in (live, cached, saved):
+            p = plan(role, {"claude": reading}, policies, [], {}, NOW)
+            assert p.decision is Decision.WAIT
+
+
+def test_display_just_below_half_tie():
+    raw = LIVE.replace(b'"utilization": 0.89', b'"utilization": 0.0024999999999999999')
+    report, _ = claude_probe.parse_stream(raw, now=NOW, max_age_seconds=MAX_AGE)
+    assert "0.2%" in format_table([report], NOW)
 
 
 def claude_plan(report, now=NOW):

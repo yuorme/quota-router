@@ -208,9 +208,9 @@ def effective_value(key: str, cfg: object) -> object:
     if field == "max_concurrent":
         return policy.max_concurrent
     if field == "stop_at":
-        return policy.stop_for(parts[3])
+        return float(policy.stop_for(parts[3]))
     if field == "orchestrator_floor":
-        return policy.orchestrator_floor.reserve if policy.orchestrator_floor else None
+        return float(policy.orchestrator_floor.reserve) if policy.orchestrator_floor else None
     raise KeyError(key)
 
 

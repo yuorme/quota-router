@@ -24,6 +24,7 @@ Pace is advisory (AGENTS.md "Pace"): the planner may reorder candidates that alr
 
 from __future__ import annotations
 
+import math
 import sqlite3
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -34,7 +35,6 @@ from enum import StrEnum
 from pathlib import Path
 
 from . import history, store
-from ._checks import finite_number
 from .config import PaceSettings
 from .free_resets import FreeReset
 from .model import PERCENT_CONTEXT, ProviderReport, Status, Window, decimal_percent
@@ -172,14 +172,18 @@ def _assess_window(
         return none(f"{len(points)} recorded reading(s) since the last reset; pace needs {need}")
     f = history.fit(points, now, min_span=timedelta(0))  # pace checks the span below
     hours_left = (w.resets_at - now).total_seconds() / 3600
-    growth = None if f is None else finite_number(f.slope * hours_left)
-    if f is None or growth is None:
+    if f is None:
         return none("no usable slope")
     target, counted = target_for(report.provider, w, policy, free_resets, now)
     with localcontext(PERCENT_CONTEXT):
         # A falling fit projects the live reading. Keep both sides of the inclusive comparisons
         # in decimal, even when the live reading or target falls between two floats.
-        projected = w.usage + decimal_percent(max(0.0, growth))
+        # Multiply before dividing so a fractional number of hours cannot move an exact tie.
+        micros_left = (w.resets_at - now) // timedelta(microseconds=1)
+        growth = decimal_percent(max(0.0, f.slope)) * micros_left / 3_600_000_000
+        projected = w.usage + growth
+        if not math.isfinite(float(projected)):
+            return none("no usable slope")
         margin = decimal_percent(settings.margin_points)
         hot_threshold = target + margin
         hot = projected >= hot_threshold

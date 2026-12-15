@@ -287,10 +287,10 @@ def _time(value: object) -> datetime | None:
 
 
 def _stored_percent(value: object) -> Decimal | None:
-    if not isinstance(value, str):  # direct percentages and older snapshots
+    if not isinstance(value, str | Decimal):  # integer or already-decoded float
         return None
     try:
-        used = Decimal(value)
+        used = value if isinstance(value, Decimal) else Decimal(value)
     except InvalidOperation:
         raise ValueError("invalid stored percentage") from None
     if not used.is_finite() or not 0 <= used <= 100:
@@ -350,7 +350,7 @@ def latest_reports(conn: sqlite3.Connection, providers: tuple[str, ...]) -> dict
     for row in rows:
         provider = row["provider"]
         try:
-            report = report_from_dict(loads(row["report_json"]))
+            report = report_from_dict(loads(row["report_json"], decimal_floats=True))
         except ValueError, KeyError, TypeError, AttributeError:
             report = unknown(provider, "store", "recorded snapshot is unreadable")
         out[provider] = Recorded(report, parse_db_time(row["recorded_at"]))
