@@ -36,7 +36,7 @@ from . import history, store
 from ._checks import finite_number
 from .config import PaceSettings
 from .free_resets import FreeReset
-from .model import ProviderReport, Status, Window
+from .model import ProviderReport, Status, Window, decimal_percent
 from .policy import ProviderPolicy
 from .store import Point
 
@@ -113,14 +113,14 @@ def target_for(
 ) -> tuple[float, int]:
     """The usable ceiling of a window and the number of free resets counted in it. Free resets count only for
     weekly windows, exactly as `planner.urgency` counts them (expiring after now and before the reset)."""
-    target = policy.stop_for(w.name)
+    target = decimal_percent(policy.stop_for(w.name))
     floor = policy.orchestrator_floor
     if floor is not None and floor.window == w.name:
-        target = min(target, 100.0 - floor.reserve)
+        target = min(target, decimal_percent(floor.reserve, remaining=True))
     counted = 0
     if w.name in WEEKLY_NAMES and w.resets_at is not None:
         counted = sum(1 for r in free_resets if r.provider == provider and now < r.expires_at < w.resets_at)
-    return target + 100.0 * counted, counted
+    return float(target + 100 * counted), counted
 
 
 def same_reset(points: list[Point], resets_at: datetime) -> list[Point]:

@@ -15,7 +15,7 @@ from enum import StrEnum
 
 from . import pace as pacing
 from .free_resets import FreeReset
-from .model import NORMALIZED_NAMES, ProviderReport, Status, Window, iso
+from .model import NORMALIZED_NAMES, ProviderReport, Status, Window, decimal_percent, iso
 from .pace import PaceKey, PaceState, WindowPace
 from .policy import ProviderPolicy
 from .project import Candidate, Role
@@ -222,17 +222,17 @@ def evaluate(
     blocking: list[tuple[Window, str]] = []
     for w in windows:
         stop = policy.stop_for(w.name)
-        if w.used_percent >= stop:
+        if decimal_percent(w.used_percent) >= decimal_percent(stop):
             blocking.append((w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
     if floor is not None:
-        limit = 100 - floor.reserve
+        limit = decimal_percent(floor.reserve, remaining=True)
         for w in windows:
-            if w.name == floor.window and w.used_percent >= limit:
+            if w.name == floor.window and decimal_percent(w.used_percent) >= limit:
                 blocking.append(
                     (
                         w,
                         f"{_label(report, w)} at {_pct(w.used_percent)} reached the orchestrator floor "
-                        f"({_pct(limit)})",
+                        f"({_pct(float(limit))})",
                     )
                 )
     reasons = [f"{text} until {iso(w.resets_at)}" if w.resets_at else text for w, text in blocking]

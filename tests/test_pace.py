@@ -120,6 +120,13 @@ def test_margin_zero_is_inclusive_on_both_sides():
     assert p.state is PaceState.HOT
 
 
+def test_projection_exactly_at_decimal_floor_is_hot_with_zero_margin():
+    policy = ProviderPolicy(orchestrator=True, orchestrator_floor=Floor("seven_day", 66.6))
+    p = assess_one(*exact(30.4, 3), {"claude": policy}, settings=PaceSettings(margin_points=0)).pace
+    assert p.projected == p.target == 33.4
+    assert p.state is PaceState.HOT
+
+
 def test_projection_is_unclamped_and_from_the_live_reading():
     # History says 60% at day 3, but the live reading is 70%: projected = 70 + slope * 96.
     p = assess_one(readings(60, 72, 96), report(70, 96)).pace

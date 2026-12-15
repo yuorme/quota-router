@@ -537,6 +537,12 @@ def at(hours: float) -> int:
     return int((NOW + timedelta(hours=hours)).timestamp())
 
 
+def test_decimal_utilization_preserves_exact_percent():
+    event = live_event({**HEALTHY, "five_hour": {"utilization": 0.29, "resetsAt": at(1)}})
+    report, _ = claude_probe.parse_stream(live_stream(event), now=NOW, max_age_seconds=MAX_AGE)
+    assert next(w.used_percent for w in report.windows if w.name == "five_hour") == 29
+
+
 def claude_plan(report, now=NOW):
     return plan(Role("r", (Candidate("claude", "opus", "high"),)), {"claude": report}, {}, [], {}, now)
 

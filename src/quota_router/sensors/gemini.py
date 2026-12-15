@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from ..model import ProviderReport, Status, Window, finalize, unknown
+from ..model import ProviderReport, Status, Window, decimal_percent, finalize, unknown
 from ._proc import RunResult, run_command
 from ._validate import ParseError, fail_closed, iso_datetime, loads, number, obj, optional, req, string
 
@@ -78,7 +78,7 @@ def parse_usage(raw: bytes, *, now: datetime, max_age_seconds: float) -> Provide
                 windows.append(
                     Window(
                         name=wname,
-                        used_percent=(1 - remaining) * 100,  # vendor precision; displays round
+                        used_percent=float(decimal_percent(remaining, fraction=True, remaining=True)),
                         resets_at=optional(bucket, "reset_time", bpath, iso_datetime),
                         source=SOURCE,
                         observed_at=now,

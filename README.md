@@ -390,8 +390,9 @@ by vendor group names, unrecognized window names or bucket ids (`status` shows t
    - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
      only when the vendor says included usage is allowed.
    - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
-     or above `100 - reserve`. With several blocking windows, the latest of their resets (the first time every
-     one has cleared). A blocking window with no reset time is a **hold**.
+     or above `100 - reserve`. Fraction conversions and reserve subtraction use decimal arithmetic. For example,
+     80% remaining reaches a 20% stop, and 33.4% used reaches the floor for a 66.6% reserve. With several
+     blocking windows, wait for the latest reset. A blocking window with no reset time is a **hold**.
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.

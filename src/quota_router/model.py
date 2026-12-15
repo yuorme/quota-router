@@ -8,9 +8,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import StrEnum
 
 SCHEMA_VERSION = 1
+
+
+def decimal_percent(value: float, *, fraction: bool = False, remaining: bool = False) -> Decimal:
+    """Scale and complement validated inputs in decimal so equality survives percentage arithmetic."""
+    percent = Decimal(str(value))
+    if fraction:
+        percent *= 100
+    return 100 - percent if remaining else percent
 
 
 class Status(StrEnum):

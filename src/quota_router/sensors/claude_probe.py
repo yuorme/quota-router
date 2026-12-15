@@ -37,7 +37,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, finalize, unknown
+from ..model import CLOCK_SKEW_SECONDS, ProviderReport, Status, Window, decimal_percent, finalize, unknown
 from ._proc import Runner, RunResult, read_regular_file, run_command, write_private_file
 from ._validate import ParseError, boolean, epoch_seconds, fail_closed, loads, number, obj, optional, req, string
 
@@ -115,7 +115,7 @@ def parse_event(
         windows.append(
             Window(
                 name=name,
-                used_percent=utilization * 100,  # vendor precision; displays round
+                used_percent=float(decimal_percent(utilization, fraction=True)),
                 resets_at=epoch_seconds(req(w, "resetsAt", wpath), f"{wpath}.resetsAt"),
                 source=source,
                 observed_at=observed_at,

@@ -5,6 +5,9 @@ import pytest
 
 from conftest import MAX_AGE, NOW, fixture_bytes
 from quota_router.model import Status
+from quota_router.planner import Decision, plan
+from quota_router.policy import ProviderPolicy
+from quota_router.project import Candidate, Role
 from quota_router.sensors import gemini
 from quota_router.sensors._proc import RunResult
 
@@ -41,6 +44,20 @@ def idle_json(*, five_remaining=None, five_reset=None, weekly_reset=True) -> byt
 
 def parse_bytes(raw: bytes):
     return gemini.parse_usage(raw, now=NOW, max_age_seconds=MAX_AGE)
+
+
+@pytest.mark.parametrize(("remaining", "stop"), [(0.8, 20), (0.9875, 1.25)])
+def test_exact_five_hour_stop_waits_for_reset(remaining, stop):
+    report = parse_bytes(idle_json(five_remaining=remaining, five_reset="2026-12-10T21:00:00Z"))
+    assert report.status is Status.OK, report.reason
+    candidate = Candidate("gemini", "neon", "high", group="Gemini Models")
+    five = next(w for w in report.windows if w.group == candidate.group and w.name == "five_hour")
+    assert five.used_percent == stop
+    # The fixture's weekly usage already exceeds the default stop.
+    policy = ProviderPolicy(stop_at={"weekly": 100, "five_hour": stop})
+    p = plan(Role("r", (candidate,), allow_wait=True), {"gemini": report}, {"gemini": policy}, [], {}, NOW)
+    assert p.decision is Decision.WAIT
+    assert p.wait_until == datetime(2026, 12, 10, 21, tzinfo=UTC)
 
 
 def test_idle_five_hour_bucket_without_reset_keeps_the_reading_ok():  # issue #15
