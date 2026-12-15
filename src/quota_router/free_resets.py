@@ -20,6 +20,7 @@ from pathlib import Path
 
 from ._checks import utc
 from ._lock import locked
+from .config import expand_path
 from .model import iso
 from .policy import PROVIDER_NAMES
 from .sensors._proc import write_private_file
@@ -91,7 +92,7 @@ def parse_free_resets(data: dict) -> list[FreeReset]:
 
 def load_free_resets(path: Path) -> list[FreeReset]:
     """A missing file is an empty inventory; a malformed one is an error."""
-    path = path.expanduser()
+    path = expand_path(path, "free resets file")
     if not path.exists():
         return []
     try:
@@ -131,7 +132,7 @@ def dump_free_resets(resets: list[FreeReset]) -> str:
 
 def save_free_resets(path: Path, resets: list[FreeReset]) -> None:
     """Write atomically and privately (mode 0600), so a crash never leaves a half-written inventory."""
-    path = path.expanduser()
+    path = expand_path(path, "free resets file")
     path.parent.mkdir(parents=True, exist_ok=True)
     write_private_file(path, dump_free_resets(resets).encode("utf-8"))
 
@@ -139,7 +140,7 @@ def save_free_resets(path: Path, resets: list[FreeReset]) -> None:
 def add_free_reset(path: Path, entry: FreeReset, then: Callable[[FreeReset], object] | None = None) -> object:
     """Load, add and save under the inventory lock, so concurrent edits never drop an entry. `then(entry)` runs
     after the save, still under the lock (the audit row); its result is returned."""
-    path = path.expanduser()
+    path = expand_path(path, "free resets file")
     with locked(path):
         save_free_resets(path, [*load_free_resets(path), entry])
         return then(entry) if then is not None else None
@@ -150,7 +151,7 @@ def use_free_reset(
 ) -> FreeReset:
     """Remove the provider's soonest-expiring unexpired reset under the inventory lock; return it. `then(used)`
     runs after the save, still under the lock."""
-    path = path.expanduser()
+    path = expand_path(path, "free resets file")
     with locked(path):
         used, remaining = take_soonest(load_free_resets(path), provider, now)
         save_free_resets(path, remaining)

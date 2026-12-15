@@ -122,13 +122,40 @@ def test_config_error_exits_2(capsys, tmp_path):
     assert "max_age_seconds must be a finite positive number" in out.err
 
 
-@pytest.mark.parametrize(("section", "key"), [("web", "project"), ("claude", "probe_state_file")])
-def test_unresolvable_home_exits_2_with_field_name(capsys, tmp_path, section, key):
-    cfg = tmp_path / "c.toml"
-    cfg.write_text(f'[{section}]\n{key} = "~quota-router-nonexistent-user/path"\n')
-    code, out = run(capsys, ["--config", str(cfg), "status"], ALL_OK)
+@pytest.mark.parametrize(
+    ("source", "command"),
+    [
+        ("--config", ["status"]),
+        ("XDG_STATE_HOME", ["status"]),
+        ("web.project", ["status"]),
+        ("claude.probe_state_file", ["status"]),
+        ("claude.binary", ["doctor", "--provider", "claude"]),
+        ("codex.binary", ["doctor", "--provider", "codex"]),
+        ("gemini.binary", ["doctor", "--provider", "gemini"]),
+        ("codex.binary", ["status", "--provider", "codex"]),
+        ("--project", ["status"]),
+        ("--dir", ["agent", "status", "--no-launchctl"]),
+    ],
+)
+@pytest.mark.parametrize("value", ["~qr-missing-user-7391/private", "~qr-bad\0user/private"])
+def test_invalid_user_path_exits_2(capsys, tmp_path, monkeypatch, source, command, value):
+    if source == "XDG_STATE_HOME":
+        # A real process environment cannot contain NUL.
+        monkeypatch.setattr("quota_router.config.os.environ", {source: value})
+        argv = command
+    elif source == "--config":
+        argv = [source, value, *command]
+    elif source.startswith("--"):
+        argv = [*command, source, value]
+    else:
+        cfg = tmp_path / "c.toml"
+        cfg.write_text(f"{source} = {json.dumps(value)}\n")
+        argv = ["--config", str(cfg), *command]
+    code, out = run(capsys, argv, ALL_OK)
     assert code == 2
-    assert f"{section}.{key}: cannot expand home directory" in out.err
+    assert f"{source}: cannot expand home directory" in out.err
+    assert "Traceback" not in out.err
+    assert "~qr-" not in out.err
 
 
 def test_removed_claude_file_key_is_a_config_error(capsys, tmp_path):

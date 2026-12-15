@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from .config import default_state_dir
+from .config import default_state_dir, expand_path
 from .sensors._proc import run_command
 
 LAUNCH_AGENTS_DIR = Path("~/Library/LaunchAgents")
@@ -43,7 +43,7 @@ class Agent:
 def _base_args(config_path: Path | None) -> list[str]:
     args = [sys.executable, "-m", "quota_router"]
     if config_path is not None:
-        args += ["--config", str(config_path.expanduser().resolve())]
+        args += ["--config", str(expand_path(config_path, "--config").resolve())]
     return args
 
 
@@ -74,7 +74,7 @@ def agents(directory: Path, *, config_path: Path | None, port: int, state_dir: P
         "StandardErrorPath": str(logs / "web.log"),
         "EnvironmentVariables": env,
     }
-    directory = directory.expanduser()
+    directory = expand_path(directory, "--dir")
     return [
         Agent(RECORD_LABEL, directory / f"{RECORD_LABEL}.plist", record),
         Agent(WEB_LABEL, directory / f"{WEB_LABEL}.plist", web),

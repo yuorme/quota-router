@@ -47,7 +47,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ._checks import finite_number
-from .overrides import OverrideError, overrides_path_for, read_overrides, validate
 from .policy import PolicyError, ProviderPolicy, parse_providers
 
 DEFAULT_CONFIG_PATH = Path("~/.config/quota-router/config.toml")
@@ -105,9 +104,19 @@ class Config:
 MAX_KEEP_DAYS = 36500  # [web] keep_days: history older than this many days is pruned by `record`
 
 
+def expand_path(value: str | Path, source: str) -> Path:
+    """Expand a user path without including the input or OS error in diagnostics."""
+    try:
+        if "\0" in str(value):
+            raise ValueError
+        return Path(value).expanduser()
+    except RuntimeError, ValueError, OSError:
+        raise ConfigError(f"{source}: cannot expand home directory") from None
+
+
 def default_state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or "~/.local/state"
-    return Path(base).expanduser() / "quota-router"
+    base = os.environ.get("XDG_STATE_HOME")
+    return expand_path(base or "~/.local/state", "XDG_STATE_HOME" if base else "HOME") / "quota-router"
 
 
 # Where the vendors' installers put their binaries when they are not on PATH.
@@ -117,13 +126,13 @@ _FALLBACK_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
 def resolve_binary(name: str) -> str | None:
     """Return an absolute path for `name`, or None. Absolute or relative paths are checked as given."""
     if os.sep in name:
-        path = Path(name).expanduser()
+        path = expand_path(name, "binary")
         return str(path) if path.is_file() and os.access(path, os.X_OK) else None
     found = shutil.which(name)
     if found:
         return found
     for d in _FALLBACK_DIRS:
-        candidate = Path(d).expanduser() / name
+        candidate = expand_path(d, "HOME") / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     return None
@@ -141,14 +150,6 @@ def _text(value: object, key: str) -> str:
     if not isinstance(value, str) or not value:
         raise ConfigError(f"{key} must be a non-empty string, got {value!r}")
     return value
-
-
-def _path(value: object, key: str) -> Path:
-    path = Path(_text(value, key))
-    try:
-        return path.expanduser()
-    except RuntimeError as e:
-        raise ConfigError(f"{key}: cannot expand home directory") from e
 
 
 def parse_config(data: dict) -> Config:
@@ -184,12 +185,16 @@ def parse_config(data: dict) -> Config:
     if "max_age_seconds" in data:
         kwargs["max_age_seconds"] = _positive(data["max_age_seconds"], "max_age_seconds")
     kwargs.update(_claude_section(sections["claude"]))
-    for name in ("codex", "gemini"):
-        if "binary" in sections[name]:
-            kwargs[f"{name}_binary"] = _text(sections[name]["binary"], f"{name}.binary")
-        if "timeout_seconds" in sections[name]:
+    for name, section in sections.items():
+        if "binary" in section:
+            key = f"{name}.binary"
+            binary = _text(section["binary"], key)
+            expanded = expand_path(binary, key)
+            # Preserve ./vendor so it cannot become a PATH lookup.
+            kwargs[f"{name}_binary"] = str(expanded) if binary.startswith("~") else binary
+        if "timeout_seconds" in section:
             key = f"{name}.timeout_seconds"
-            kwargs[f"{name}_timeout_seconds"] = _positive(sections[name]["timeout_seconds"], key)
+            kwargs[f"{name}_timeout_seconds"] = _positive(section["timeout_seconds"], key)
     if "providers" in data:
         try:
             kwargs["providers"] = parse_providers(data["providers"])
@@ -253,7 +258,7 @@ def _web_section(section: object) -> dict[str, object]:
                 raise ConfigError(f"web.allowed_hosts[{i}] must be a host name (optionally :port), got {host!r}")
         kwargs["web_allowed_hosts"] = tuple(h.lower() for h in hosts)
     if "project" in section:
-        kwargs["web_project"] = _path(section["project"], "web.project")
+        kwargs["web_project"] = expand_path(_text(section["project"], "web.project"), "web.project")
     if "keep_days" in section:
         days = section["keep_days"]
         if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_KEEP_DAYS:
@@ -290,17 +295,18 @@ def _prices(table: object) -> dict[str, Price]:
 def _claude_section(section: dict) -> dict[str, object]:
     kwargs: dict[str, object] = {}
     if "probe_state_file" in section:
-        kwargs["claude_probe_state_file"] = _path(section["probe_state_file"], "claude.probe_state_file")
+        kwargs["claude_probe_state_file"] = expand_path(
+            _text(section["probe_state_file"], "claude.probe_state_file"), "claude.probe_state_file"
+        )
     if "probe" in section:
         if not isinstance(section["probe"], bool):
             raise ConfigError(f"claude.probe must be true or false, got {section['probe']!r}")
         kwargs["claude_probe"] = section["probe"]
-    for key in ("probe_model", "binary"):
-        if key in section:
-            kwargs[f"claude_{key}"] = _text(section[key], f"claude.{key}")
-    for key in ("probe_min_interval_seconds", "timeout_seconds"):
-        if key in section:
-            kwargs[f"claude_{key}"] = _positive(section[key], f"claude.{key}")
+    if "probe_model" in section:
+        kwargs["claude_probe_model"] = _text(section["probe_model"], "claude.probe_model")
+    if "probe_min_interval_seconds" in section:
+        key = "claude.probe_min_interval_seconds"
+        kwargs["claude_probe_min_interval_seconds"] = _positive(section["probe_min_interval_seconds"], key)
     return kwargs
 
 
@@ -319,8 +325,10 @@ def load_layers(path: Path | None = None) -> Layers:
     """Load config.toml, then overrides.json beside it. A missing default config file means defaults; a missing
     explicit one is an error. A missing overrides file means no overrides; an invalid one is an error naming the
     file and the key."""
+    from .overrides import OverrideError, overrides_path_for, read_overrides, validate
+
     explicit = path is not None
-    path = (path or DEFAULT_CONFIG_PATH).expanduser()
+    path = expand_path(path or DEFAULT_CONFIG_PATH, "--config" if explicit else "default config")
     data: dict = {}
     if path.exists():
         try:

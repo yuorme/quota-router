@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from . import pace as pacing
-from .config import Config
+from .config import Config, expand_path
 from .free_resets import (
     DEFAULT_FREE_RESETS_PATH,
     FreeReset,
@@ -64,7 +64,7 @@ class Paths:
 
     @classmethod
     def default(cls) -> Paths:
-        return cls(free_resets=DEFAULT_FREE_RESETS_PATH.expanduser(), jobs=default_jobs_path())
+        return cls(free_resets=expand_path(DEFAULT_FREE_RESETS_PATH, "free resets file"), jobs=default_jobs_path())
 
     @property
     def db(self) -> Path:

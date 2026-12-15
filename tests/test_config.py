@@ -97,3 +97,19 @@ def test_claude_probe_keys(tmp_path, monkeypatch):
 def test_invalid_claude_probe_config(data, needle):
     with pytest.raises(ConfigError, match=needle):
         parse_config(data)
+
+
+def test_binary_preserves_relative_path_and_expands_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg = parse_config({"codex": {"binary": "./codex"}, "claude": {"binary": "~/bin/claude"}})
+    assert cfg.codex_binary == "./codex"
+    assert cfg.claude_binary == str(tmp_path / "bin/claude")
+
+
+def test_config_expansion_os_error_is_redacted(monkeypatch):
+    def fail(path):
+        raise OSError("private error")
+
+    monkeypatch.setattr(Path, "expanduser", fail)
+    with pytest.raises(ConfigError, match=r"^--config: cannot expand home directory$"):
+        load_config(Path("~/private"))
