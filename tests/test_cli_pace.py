@@ -80,7 +80,7 @@ def test_plan_ranks_a_cold_pool_first_from_recorded_history(capsys, paths, tmp_p
     assert not paths.db.exists()  # plan never creates the history database
     record(paths, codex, 10, 24, 144)
     code, doc = plan_doc(capsys, paths)
-    assert code == 0 and doc["schema_version"] == 3 and doc["model"] == "sol"
+    assert code == 0 and doc["schema_version"] == 4 and doc["model"] == "sol"
     opus, sol = doc["considered"]
     assert opus["decision"] == "outranked" and opus["pace"] is None
     assert opus["reasons"] == ["can run now, but pace ranks codex/sol (cold) before it (no pace)"]
@@ -238,7 +238,7 @@ def test_hot_start_confidence_in_suggestions_and_gated_plan(capsys, paths, tmp_p
     sensors["claude"] = lambda c, n: claude(99, 155)
     code, out = run(capsys, ["plan", "--role", "reviewer", "--json"], paths, sensors)
     doc = json.loads(out.out)
-    assert code == 0 and doc["schema_version"] == 3
+    assert code == 0 and doc["schema_version"] == 4
     gated = doc["considered"][0]
     assert gated["decision"] == "wait" and "stop_at" in gated["reasons"][0]
     assert gated["pace"]["windows"][0]["confidence_note"] == qualifier

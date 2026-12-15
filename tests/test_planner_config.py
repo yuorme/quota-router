@@ -125,6 +125,14 @@ def test_project_role_defaults():
         {"roles": {"r": {"candidates": [{"provider": "codex", "model": "m", "effort": "high"}]}}}, Path("p")
     ).roles["r"]
     assert (role.exclude_authors, role.allow_wait, role.description) == (False, False, None)
+    assert role.candidates[0].tier == 1
+
+
+@pytest.mark.parametrize("tier", [0, -1, True, False, 1.0, "2", None])
+def test_invalid_candidate_tier(tier):
+    candidate = {"provider": "claude", "model": "opus", "effort": "high", "tier": tier}
+    with pytest.raises(ProjectError, match=r"roles\.r\.candidates\[0\]\.tier must be a positive integer"):
+        parse_project({"roles": {"r": {"candidates": [candidate]}}}, Path("p"))
 
 
 @pytest.mark.parametrize(
