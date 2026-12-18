@@ -165,7 +165,7 @@ def _daily_schedule(value: dict, key: str) -> DailySchedule:
             raise PolicyError(f"unknown key {key}.{k} (known: per_day, max)")
     if "per_day" not in value:
         raise PolicyError(f"{key} is missing per_day")
-    per_day = _number(value["per_day"], f"{key}.per_day", low=0)
+    per_day = _number(value["per_day"], f"{key}.per_day", low=0, high=100, high_ok=True)
     max_limit = (
         _number(value["max"], f"{key}.max", low=0, high=100, high_ok=True)
         if "max" in value

@@ -1115,7 +1115,7 @@ def test_busy_refresh_waits_for_the_running_refresh_without_retrying(tmp_path: P
     assert out["afterFailure"] == out["done"]
     assert out["waits"] == ["/api/status?after_refresh=1"]
     assert out["posts"] == 1
-    assert out["reads"] == ["/api/history", "/api/resets"]
+    assert out["reads"] == ["/api/history", "/api/resets", "/api/settings"]
 
 
 def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None:
@@ -1769,6 +1769,7 @@ def test_daily_schedule_in_now_settings_and_audit(tmp_path: Path) -> None:
         const setBox = byId("settings-list");
         const input = setBox.querySelector("input");
         out.inputVal = input.value;
+        out.placeholder = input.getAttribute("placeholder");
         out.scheduleNote =
           setBox.querySelectorAll("span").find((e) => e.classList.contains("setting-schedule"))?.textContent
           ?? null;
@@ -1781,8 +1782,8 @@ def test_daily_schedule_in_now_settings_and_audit(tmp_path: Path) -> None:
     assert out["tickLeft"] == "26%"
     assert out["stopText"] == " · stop 26% (13%/day, day 2 of 7)"
     assert "at stop_at" in out["badges"]
-    assert out["inputVal"] == "26"
-    assert out["scheduleNote"] == "schedule: 13%/day, day 2 of 7, max 99%"
+    assert out["inputVal"] == "" and out["placeholder"] == "26"
+    assert out["scheduleNote"] == "schedule: 26% today (13%/day, day 2 of 7, max 99%)"
     assert out["patch"] == ["providers.claude.stop_at.seven_day", 50]
 
     # Pure JS checks: stopAt with unknown effective schedule returns null, and auditWhat formats schedule diffs.
@@ -1808,3 +1809,98 @@ def test_daily_schedule_in_now_settings_and_audit(tmp_path: Path) -> None:
     )
     assert pure["unknownStop"] is None
     assert pure["audit"] == "settings · Claude 7D stop threshold: 26% (13%/day, day 2 of 7) → 50"
+
+
+def test_daily_schedule_follows_refresh_poll_and_external_override(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        let day = null, fixed = null;
+        const schedule = () => ({
+          per_day: 13, max: 99, day, effective: day && day * 13,
+          label: day ? `13%/day, day ${day} of 7` : "13%/day, max 99%",
+        });
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{
+          provider: "claude", status: day ? "ok" : "unknown",
+          windows: day ? [{name: "seven_day", used_percent: 30, resets_at: "2026-12-16T07:00:00Z",
+            stop_at_schedule: fixed ? undefined : schedule()}] : [],
+        }]});
+        routes["GET /api/settings"] = () => ({settings: [{
+          key: "providers.claude.stop_at.seven_day", type: "percent", source: fixed ? "override" : "config",
+          value: fixed ?? schedule().effective, schedule: fixed ? undefined : schedule(),
+        }]});
+        routes["GET /api/history"] = () => ({now: NOW, series: day ? [
+          {provider: "claude", window: "seven_day", points: [[NOW, 30]]},
+        ] : []});
+        routes["POST /api/refresh"] = () => { day = 2; return {}; };
+        await loadPage();
+        const settings = byId("settings-list");
+        out.initial = settings.textContent;
+        const read = () => ({
+          settings: settings.textContent,
+          now: byId("now-providers").querySelectorAll("span").find(e => e.classList.contains("bar-stop"))
+            ?.getAttribute("title"),
+          guide: canvas(usagePlot()).labels.find(l => l.startsWith("stop ")),
+          caption: byId("history-caption").textContent,
+        });
+        await byId("refresh-btn").fire("click");
+        out.refreshed = read();
+        day = 3;
+        poll();
+        await flush();
+        out.polled = read();
+        fixed = 45;
+        poll();
+        await flush();
+        out.fixed = read();
+        // A separate Settings failure must not replace the status limit with the default chart guide.
+        fixed = null;
+        routes["GET /api/settings"] = () => ({httpStatus: 503, error: "unavailable"});
+        day = 4;
+        poll();
+        await flush();
+        out.noSettings = read();
+        """,
+    )
+    assert "day unknown" in out["initial"]
+    for view, day, limit in [(out["refreshed"], 2, 26), (out["polled"], 3, 39)]:
+        assert f"{limit}% today (13%/day, day {day} of 7" in view["settings"]
+        assert view["now"] == f"stop_at {limit}% (13%/day, day {day} of 7)"
+        assert view["guide"] == f"stop Claude 7D {limit}%"
+        assert f"(stop at {limit}%)" in view["caption"]
+    assert out["noSettings"]["guide"] == "stop Claude 7D 52%"
+    assert "(stop at 52%)" in out["noSettings"]["caption"]
+    assert "schedule" not in out["fixed"]["settings"]
+    assert out["fixed"]["now"] == "stop_at 45%"
+    assert out["fixed"]["guide"] == "stop Claude 7D 45%"
+    assert "(stop at 45%)" in out["fixed"]["caption"]
+
+
+def test_entering_todays_limit_saves_a_fixed_override(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const key = "providers.claude.stop_at.seven_day";
+        let row = {key, value: 26, source: "config", type: "percent",
+          schedule: {effective: 26, label: "13%/day, day 2 of 7", max: 99}};
+        routes["GET /api/settings"] = () => ({settings: [row]});
+        routes["PATCH /api/settings"] = (init) => {
+          out.patch = JSON.parse(init.body);
+          row = {...out.patch, source: "override", type: "percent"};
+          return row;
+        };
+        await loadPage();
+        const box = byId("settings-list");
+        const input = box.querySelector("input");
+        // Browsers fire change only if the committed value differs from the initial value.
+        const initial = input.value;
+        input.value = "26";
+        if (input.value !== initial) await input.fire("change");
+        await flush();
+        out.source = box.textContent;
+        out.value = box.querySelector("input").value;
+        """,
+    )
+    assert out["patch"] == {"key": "providers.claude.stop_at.seven_day", "value": 26}
+    assert "Reset to config" in out["source"] and "schedule" not in out["source"]
+    assert out["value"] == "26"

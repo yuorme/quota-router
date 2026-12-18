@@ -43,7 +43,7 @@ from ..free_resets import (
 from ..model import SCHEMA_VERSION, ProviderReport, finalize, iso, report_to_dict, unknown
 from ..overrides import OverrideError, schedule_dict, set_override, settings, validate
 from ..planner import plan_to_dict
-from ..policy import PROVIDER_NAMES, DailySchedule
+from ..policy import PROVIDER_NAMES, SCHEDULE_PROVIDER, SCHEDULE_WINDOW, DailySchedule
 from ..project import load_project
 from ..sensors import Sensor, collect_at
 from ..sensors._proc import write_private_file
@@ -346,7 +346,11 @@ class App:
         if not has:
             return None, None
         now = self.clock()
-        reports, _ = self.recorded_reports(cfg, now)
+        try:
+            reports, _ = self.recorded_reports(cfg, now)
+        except Exception:
+            # History only enriches the display and audit. The override file is independent of it.
+            return None, None
         return {r.provider: r for r in reports}, now
 
     def get_settings(self, query: dict) -> dict:
@@ -366,7 +370,9 @@ class App:
         raw, path = layers.raw, str(layers.overrides_path)
         if key not in {s["key"] for s in settings(raw, layers.overrides, layers.config)}:
             raise ApiError(400, f"{key}: not an editable key")
-        reports, now = self._schedule_context(layers.config, raw)
+        reports, now = None, None
+        if key == f"providers.{SCHEDULE_PROVIDER}.stop_at.{SCHEDULE_WINDOW}":
+            reports, now = self._schedule_context(layers.config, raw)
 
         def setting(values: dict) -> dict:
             cfg = validate(raw, values, parse_config, path) if values else parse_config(raw)

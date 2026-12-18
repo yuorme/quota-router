@@ -325,7 +325,7 @@ max_concurrent = 2                             # running jobs, from the job log
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above it blocks new jobs until it resets (or until the next day boundary for a daily schedule); above 100 disables the gate (only useful with `allow_credits`). A window you set here must be in the reading, or the provider holds; defaults apply only to windows present. `providers.claude.stop_at.seven_day` also accepts a daily schedule `{ per_day = N, max = M }` (`per_day > 0`, `0 < max <= 100`, default `max = 99`); anywhere else the table form is a configuration error |
+| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above its current limit blocks new jobs. A fixed limit above 100 disables the gate (only useful with `allow_credits`). A window you set here must be in the reading, or the provider holds. Defaults apply only to windows present. `providers.claude.stop_at.seven_day` also accepts a daily schedule `{ per_day = N, max = M }` (`0 < per_day <= 100`, `0 < max <= 100`, default `max = 99`). The table form is a configuration error anywhere else |
 | `orchestrator` | `false` | marks the provider the orchestrator runs on; at most one provider |
 | `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve`; `0 <= reserve < 100` |
 | `allow_credits` | `false` | `true` lifts the credit veto |
@@ -347,6 +347,9 @@ Worked example (`per_day = 13, max = 99`):
 | 5 | 96h – <120h | 65% | day 6 boundary (`window_start + 5d`) |
 | 6 | 120h – <144h | 78% | day 7 boundary (`window_start + 6d`) |
 | 7 | 144h – <168h | 91% | `resets_at` |
+
+At 80% usage on day 2, the planner reports “limit rises to 39% at …” and sets `wait_until` to the start of
+day 3. Recheck then. At the same usage, the candidate still waits because 80% exceeds 39%.
 
 If `per_day × day` reaches `max` before day 7 (for example `per_day = 20, max = 99` on day 5), the limit does not
 rise on later days, so `wait_until` is `resets_at`. A missing, stale or past `resets_at` holds as usual — never
@@ -424,12 +427,11 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
      `is_using_overage = true`).
    - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
      only when the vendor says included usage is allowed.
-   - **wait** until a window clears: any window at or above its `stop_at` (today's effective limit for a daily-step
-     schedule), or the `orchestrator_floor` window at or above `100 - reserve`. Fixed stops and floors clear at
-     `resets_at`; a daily-step schedule clears at the next day boundary when its limit rises, or at `resets_at` on
-     day 7 or once capped at `max`. With several blocking windows, `wait_until` is the latest of their clear times
-     (the first time every one has cleared). A blocking window with no reset time — or a scheduled window with no
-     reset time at all — is a **hold**.
+   - **wait** when any window reaches its `stop_at` (today's effective limit for a daily schedule) or the
+     `orchestrator_floor` window reaches `100 - reserve`. Recheck fixed stops and floors at `resets_at`.
+     Recheck a daily schedule when its limit next rises, or at `resets_at` on day 7 or once capped at `max`.
+     With several blocking windows, `wait_until` is the latest of their next check times. A blocking window
+     without a reset time, or any scheduled window without a reset time, causes a **hold**.
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
@@ -462,7 +464,7 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
 3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
    the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
    vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
-   `allow_wait = true` turns a `wait` into a **hold** whose reason gives the earliest start.
+   `allow_wait = true` turns a `wait` into a **hold** whose reason says when to re-plan.
 
 **Worked example.** Suppose Codex, Gemini and Claude all have tier 1, in that order, with no pace data.
 Codex's weekly window is 55% used and resets in 45 hours, so its deadline scores 45 / 45 = 1.0 point per hour.

@@ -55,15 +55,17 @@ function settingRow(s, commit, bothWeekKeys) {
     });
     control.append(el("label", { class: "check", attrs: { for: id } }, input));
   } else {
+    // A scheduled limit is a hint. Typing that same number must still commit a fixed override.
+    const initial = s.schedule ? "" : s.value ?? "";
     const inputAttrs = {
       type: "number",
       id,
-      value: s.value ?? "",
+      value: initial,
       min: "0",
       step: s.type === "int" ? "1" : "any",
       inputmode: s.type === "int" ? "numeric" : "decimal",
     };
-    if (s.schedule?.label) inputAttrs.placeholder = s.schedule.label;
+    if (s.schedule) inputAttrs.placeholder = s.schedule.effective ?? s.schedule.label;
     const input = el("input", {
       attrs: inputAttrs,
       on: {
@@ -71,7 +73,7 @@ function settingRow(s, commit, bothWeekKeys) {
           const parsed = parseNumber(ev.target.value.trim(), s.type);
           if (parsed.error) {
             toast(`${label}: ${parsed.error}`, true);
-            ev.target.value = s.value ?? "";
+            ev.target.value = initial;
             return;
           }
           save(parsed.value, ev.target);
@@ -86,7 +88,7 @@ function settingRow(s, commit, bothWeekKeys) {
   if (s.schedule) {
     const sc = s.schedule;
     const note = sc.effective !== null && sc.effective !== undefined
-      ? `schedule: ${sc.label}, max ${sc.max}%`
+      ? `schedule: ${sc.effective}% today (${sc.label}, max ${sc.max}%)`
       : `schedule: ${sc.label} (day unknown)`;
     meta.append(el("span", { class: "setting-schedule", text: note }));
   }

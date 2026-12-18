@@ -31,34 +31,26 @@ export function settingValue(settings, key) {
   return s ? s.value : undefined;
 }
 
-export function stopAt(settings, provider, window) {
-  const s = settingEntry(settings, `providers.${provider}.stop_at.${window}`);
-  if (s?.schedule) {
-    const eff = s.schedule.effective;
-    return typeof eff === "number" && Number.isFinite(eff) ? eff : null;
-  }
-  const v = s ? s.value : undefined;
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  return Object.hasOwn(DEFAULT_STOP, window) ? DEFAULT_STOP[window] : 100;
+export function statusWindow(status, provider, name) {
+  const report = status?.providers?.find((p) => p.provider === provider);
+  return report?.windows?.find((w) => w.name === name);
 }
 
 export function stopInfo(settings, provider, window, w = null) {
-  if (w?.stop_at_schedule) {
-    const eff = w.stop_at_schedule.effective;
-    return {
-      stop: typeof eff === "number" && Number.isFinite(eff) ? eff : null,
-      schedule: w.stop_at_schedule,
-    };
-  }
   const s = settingEntry(settings, `providers.${provider}.stop_at.${window}`);
-  if (s?.schedule) {
-    const eff = s.schedule.effective;
-    return {
-      stop: typeof eff === "number" && Number.isFinite(eff) ? eff : null,
-      schedule: s.schedule,
-    };
+  // A window without a schedule can mean a fixed override replaced it since the last render.
+  const schedule = w ? w.stop_at_schedule : s?.schedule;
+  if (schedule) {
+    const eff = schedule.effective;
+    return { stop: Number.isFinite(eff) ? eff : null, schedule };
   }
-  return { stop: stopAt(settings, provider, window), schedule: null };
+  if (s?.schedule) return { stop: null, schedule: null };
+  const fallback = Object.hasOwn(DEFAULT_STOP, window) ? DEFAULT_STOP[window] : 100;
+  return { stop: Number.isFinite(s?.value) ? s.value : fallback, schedule: null };
+}
+
+export function stopAt(settings, provider, window, status) {
+  return stopInfo(settings, provider, window, statusWindow(status, provider, window)).stop;
 }
 
 function allowCredits(settings, provider) {

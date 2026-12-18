@@ -669,8 +669,8 @@ def test_daily_schedule_wait_until_boundary_versus_reset():
     p2 = run_plan(role(CLAUDE), {"claude": rep("claude", w2)}, SCHED_POLICIES)
     assert (p2.decision, p2.wait_until) == (Decision.WAIT, day3_boundary)
     assert p2.considered[0].reasons == (
-        "windows[0] seven_day at 30% >= stop_at 26% (13%/day, day 2 of 7) "
-        f"until {day3_boundary.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+        "windows[0] seven_day at 30% >= stop_at 26% (13%/day, day 2 of 7), "
+        f"limit rises to 39% at {day3_boundary.strftime('%Y-%m-%dT%H:%M:%SZ')}",
     )
 
     # Day 7 (resets in 12h): next boundary is the reset itself.
@@ -682,6 +682,14 @@ def test_daily_schedule_wait_until_boundary_versus_reset():
         "windows[0] seven_day at 95% >= stop_at 91% (13%/day, day 7 of 7) "
         f"until {resets_day7.strftime('%Y-%m-%dT%H:%M:%SZ')}",
     )
+
+
+def test_daily_schedule_next_check_is_not_a_promised_start():
+    reports = {"claude": rep("claude", win("seven_day", 80, 5 * 24 + 12))}
+    p = run_plan(role(CLAUDE, allow_wait=False), reports, SCHED_POLICIES)
+    assert (p.decision, p.next_check_at) == (Decision.HOLD, h(12))
+    assert "earliest start" not in " ".join(p.reasons)
+    assert "limit rises to 39% at 2026-12-11T07:03:24Z" in p.reasons[1]
 
 
 def test_daily_schedule_combines_wait_until_with_other_blocking_window():

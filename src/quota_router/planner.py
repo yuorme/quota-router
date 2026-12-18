@@ -279,22 +279,24 @@ def evaluate(
             continue
         if reached(w.used_percent, eff.limit):
             detail = f"{_pct(eff.limit)} ({eff.schedule.describe(eff.day)})" if eff.schedule else _pct(eff.limit)
-            blocking.append(
-                (w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {detail}", eff.wait_until)
-            )
+            reason = f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {detail}"
+            if eff.schedule and eff.wait_until != w.resets_at:
+                next_limit = eff.schedule.limit_for_day(eff.day + 1)
+                reason += f", limit rises to {_pct(next_limit)} at {iso(eff.wait_until)}"
+            elif eff.wait_until:
+                reason += f" until {iso(eff.wait_until)}"
+            blocking.append((w, reason, eff.wait_until))
     if floor is not None:
         limit = 100 - floor.reserve
         for w in windows:
             if w.name == floor.window and reached(w.used_percent, limit):
-                blocking.append(
-                    (
-                        w,
-                        f"{_label(report, w)} at {_pct(w.used_percent)} reached the orchestrator floor "
-                        f"({_pct(limit)})",
-                        w.resets_at,
-                    )
+                reason = (
+                    f"{_label(report, w)} at {_pct(w.used_percent)} reached the orchestrator floor ({_pct(limit)})"
                 )
-    reasons = [f"{text} until {iso(until)}" if until else text for _, text, until in blocking]
+                if w.resets_at:
+                    reason += f" until {iso(w.resets_at)}"
+                blocking.append((w, reason, w.resets_at))
+    reasons = [text for _, text, _ in blocking]
     for w, _, until in blocking:
         if until is None:
             label = _label(report, w)
@@ -308,7 +310,7 @@ def evaluate(
         reasons.append(f"{running} of {policy.max_concurrent} jobs running; re-plan when one ends")
         return done(Verdict.WAIT, reasons)
     if blocking:
-        # Every blocking window must clear (reset, or reach its next daily boundary) before a job may start.
+        # Recheck after every blocker has reset or stepped up. A higher limit can still block.
         return done(Verdict.WAIT, reasons, max(until for _, _, until in blocking))
     return done(Verdict.RUN, [])
 
@@ -385,7 +387,12 @@ def plan(
         times = [item.wait_until for item in waits]
         until = None if any(t is None for t in times) else min(times)
         if not role.allow_wait:
-            when = f"earliest start {iso(until)}" if until else "re-plan when a running job ends"
+            if until is None:
+                when = "re-plan when a running job ends"
+            elif any(item.stop_schedules and item.wait_until == until for item in waits):
+                when = f"re-plan at {iso(until)}"
+            else:
+                when = f"earliest start {iso(until)}"
             return finish(
                 Decision.HOLD,
                 None,

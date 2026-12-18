@@ -1112,7 +1112,8 @@ def test_json_object_bodies_are_accepted(client):
     assert client.request("POST", "/api/refresh", raw=b" {} ", ctype="application/json; charset=utf-8")[0] == 200
 
 
-def test_daily_schedule_in_status_settings_and_override(env, client):
+@pytest.fixture
+def daily_schedule(env):
     cfg_path = env / "config.toml"
     cfg_path.write_text(
         cfg_path.read_text().replace(
@@ -1120,6 +1121,31 @@ def test_daily_schedule_in_status_settings_and_override(env, client):
         )
     )
 
+
+def test_daily_schedule_settings_survive_unreadable_history(env, client, daily_schedule):
+    db = client.app.db_path
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_bytes(b"not a SQLite database")
+    key = "providers.claude.stop_at.seven_day"
+    status, _, doc = client.get("/api/settings")
+    assert status == 200
+    scheduled = next(s for s in doc["settings"] if s["key"] == key)
+    assert scheduled["value"] is None and scheduled["schedule"]["day"] is None
+
+    status, _, fixed = client.request("PATCH", "/api/settings", {"key": key, "value": 26})
+    assert status == 200 and fixed["value"] == 26 and fixed["audit_error"]
+    assert "schedule" not in fixed
+    other = "providers.codex.allow_credits"
+    status, _, saved = client.request("PATCH", "/api/settings", {"key": other, "value": True})
+    assert status == 200 and saved["audit_error"]
+    assert json.loads((env / "overrides.json").read_text())["values"] == {key: 26, other: True}
+
+    status, _, cleared = client.request("PATCH", "/api/settings", {"key": key, "value": None})
+    assert status == 200 and cleared["audit_error"]
+    assert cleared["source"] == "config" and cleared["schedule"]["effective"] is None
+
+
+def test_daily_schedule_in_status_settings_and_override(client, daily_schedule):
     # Before any recorded snapshot: schedule is reported with unknown effective limit / day.
     status, _, doc = client.get("/api/settings")
     assert status == 200

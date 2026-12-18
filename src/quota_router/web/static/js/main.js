@@ -4,7 +4,7 @@ import { api } from "./api.js";
 import { localDateTime, localTime, reportError, syncClock, toast } from "./fmt.js";
 import { initHistory, renderHistory } from "./history.js";
 import { initLedger, renderLedger } from "./ledger.js";
-import { renderNow, tickCountdowns } from "./now.js";
+import { renderNow, statusWindow, tickCountdowns } from "./now.js";
 import { initResets, renderResets } from "./resets.js";
 import { makeCommit, renderAudit, renderSettings } from "./settings.js";
 
@@ -41,16 +41,20 @@ async function loadStatus() {
   const mine = ++statusSeq;
   // A read that starts before a refresh's POST completes can't show what that refresh records.
   const settles = refreshPhase !== "collecting";
+  let status;
   try {
-    const status = await api.status(refreshPhase === "waiting");
-    if (mine !== statusSeq) return;
-    applyStatus(status, settles);
-    return true;
+    status = await api.status(refreshPhase === "waiting");
   } catch (e) {
     if (mine !== statusSeq) return;
     document.getElementById("updated").textContent = "Status unavailable";
     reportError(e, "Status");
   }
+  // Wait for any collection first. Settings also work when the history database is unavailable.
+  if (mine !== statusSeq) return;
+  await loadSettings(mine, status);
+  if (mine !== statusSeq || !status) return;
+  applyStatus(status, settles);
+  return true;
 }
 
 // A saved setting or free-reset change alters what the planner decides: stop showing the old decisions at once
@@ -91,14 +95,27 @@ async function loadAudit() {
   }
 }
 
-async function loadSettings() {
+async function loadSettings(mine, status) {
   try {
-    state.settings = await api.settings();
-    renderSettings(state.settings, commit);
-    // stop_at and allow_credits shape the Now badges and the chart guides.
-    drawNow();
-    if (state.history) renderHistory(state.history, state.settings, state.status);
+    const data = await api.settings();
+    if (mine !== statusSeq) return;
+    // Resolve the scheduled row from the same snapshot as Now, even across a day boundary.
+    for (const row of data.settings ?? []) {
+      if (!row.schedule) continue;
+      const [, provider, , name] = row.key.split(".");
+      const schedule = statusWindow(status, provider, name)?.stop_at_schedule;
+      if (schedule) {
+        row.schedule = schedule;
+        row.value = schedule.effective;
+      }
+    }
+    // Leave an edit in progress alone on unchanged polls. A rejected edit needs its input reset.
+    if (!status || JSON.stringify(data) !== JSON.stringify(state.settings)) renderSettings(data, commit);
+    state.settings = data;
   } catch (e) {
+    if (mine !== statusSeq) return;
+    state.settings = null;
+    document.getElementById("settings-list").textContent = "Settings unavailable";
     reportError(e, "Settings");
   }
 }
@@ -112,7 +129,7 @@ async function loadLedger() {
   }
 }
 
-const commit = makeCommit((saved) => Promise.all([loadSettings(), loadAudit(), saved ? planInputsChanged() : null]));
+const commit = makeCommit((saved) => Promise.all([loadAudit(), saved ? planInputsChanged() : loadSettings(statusSeq)]));
 
 async function refresh() {
   const btn = document.getElementById("refresh-btn");
@@ -161,7 +178,7 @@ function start() {
   initLedger(() => Promise.all([loadLedger(), loadAudit()]));
 
   // Status first: it sets the clock the countdowns use.
-  loadStatus().then(() => Promise.all([loadSettings(), loadHistory(), loadResets(), loadAudit(), loadLedger()]));
+  loadStatus().then(() => Promise.all([loadHistory(), loadResets(), loadAudit(), loadLedger()]));
 
   setInterval(() => {
     if (document.visibilityState === "visible") tickCountdowns();
@@ -170,8 +187,7 @@ function start() {
   setInterval(() => {
     // Refresh reloads these sections itself. A poll would supersede its pending status response.
     if (document.visibilityState !== "visible" || refreshPhase) return;
-    loadStatus();
-    loadHistory();
+    loadStatus().then(loadHistory);
     loadResets();
   }, 120000);
   document.addEventListener("visibilitychange", () => {

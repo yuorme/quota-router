@@ -612,7 +612,8 @@ def test_status_and_plan_json_show_daily_schedule_and_override_replaces_it(capsy
     code, doc = plan_json(capsys, ["--role", "c"], paths, {"claude": claude_day2(30.0)})
     assert code == 4 and doc["decision"] == "wait"
     assert doc["wait_until"] == "2026-12-11T07:03:24Z"  # day 3 boundary (+12h), before reset (+5d 12h)
-    assert "stop_at 26% (13%/day, day 2 of 7) until 2026-12-11T07:03:24Z" in doc["considered"][0]["reasons"][0]
+    reason = doc["considered"][0]["reasons"][0]
+    assert "stop_at 26% (13%/day, day 2 of 7), limit rises to 39% at 2026-12-11T07:03:24Z" in reason
 
     # Override replaces the schedule with a fixed 50% limit.
     (tmp_path / "overrides.json").write_text(

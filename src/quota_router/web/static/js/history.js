@@ -247,7 +247,7 @@ function overlayPlugin(list, settings, domain, upcoming) {
           const guides = stopLabels(
             list
               .map((s) => ({
-                stop: stopAt(settings, s.provider, s.window),
+                stop: stopAt(settings, s.provider, s.window, current.status),
                 name: `${providerName(s.provider)} ${windowLabel(s.window)}`,
               }))
               .filter((g) => g.stop !== null),
@@ -451,7 +451,7 @@ function caption(list, upcoming, range, settings) {
   if (!list.length) parts.push("No readings in this range yet");
   for (const s of list) {
     const last = s.points.at(-1);
-    const stop = stopAt(settings, s.provider, s.window);
+    const stop = stopAt(settings, s.provider, s.window, current.status);
     parts.push(`${seriesName(s)} last read ${pct(last[1])} at ${localDateTime(last[0])}` +
       (stop !== null && stop <= 100 ? ` (stop at ${stop}%)` : ""));
     if (s.projection) {

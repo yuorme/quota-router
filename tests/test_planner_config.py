@@ -97,8 +97,8 @@ def test_claude_seven_day_daily_schedule_parses():
     default_max = parse_providers({"claude": {"stop_at": {"seven_day": {"per_day": 13}}}})["claude"]
     assert default_max.stop_at["seven_day"] == DailySchedule(per_day=13.0, max=99.0)
 
-    at_100 = parse_providers({"claude": {"stop_at": {"seven_day": {"per_day": 15, "max": 100}}}})["claude"]
-    assert at_100.stop_at["seven_day"] == DailySchedule(per_day=15.0, max=100.0)
+    at_100 = parse_providers({"claude": {"stop_at": {"seven_day": {"per_day": 100, "max": 100}}}})["claude"]
+    assert at_100.stop_at["seven_day"] == DailySchedule(per_day=100.0, max=100.0)
     assert at_100.stop_for("seven_day") == 100.0
 
 
@@ -126,6 +126,8 @@ def test_claude_seven_day_daily_schedule_parses():
         ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "extra": 1}}}}, "unknown key.*extra"),
         ({"claude": {"stop_at": {"seven_day": {"per_day": 0, "max": 99}}}}, "per_day.*above 0"),
         ({"claude": {"stop_at": {"seven_day": {"per_day": -5, "max": 99}}}}, "per_day.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 100.1}}}}, "per_day.*at most 100"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 1000, "max": 99}}}}, "per_day.*at most 100"),
         ({"claude": {"stop_at": {"seven_day": {"per_day": True, "max": 99}}}}, "per_day.*above 0"),
         ({"claude": {"stop_at": {"seven_day": {"per_day": float("nan"), "max": 99}}}}, "per_day.*finite"),
         ({"claude": {"stop_at": {"seven_day": {"per_day": float("inf"), "max": 99}}}}, "per_day.*finite"),
