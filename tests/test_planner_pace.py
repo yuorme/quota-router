@@ -9,7 +9,7 @@ from quota_router.free_resets import FreeReset
 from quota_router.model import ProviderReport, Status, Window
 from quota_router.pace import PaceState, WindowPace
 from quota_router.planner import Decision, Verdict, candidate_pace, pace_rank, plan, plan_to_dict
-from quota_router.policy import Floor, ProviderPolicy
+from quota_router.policy import DailySchedule, Floor, ProviderPolicy, reached
 from quota_router.project import Candidate, Role
 
 
@@ -300,9 +300,13 @@ def random_case(rng: random.Random):
         windows = []
         for name in rng.sample([WEEKLY[provider], "five_hour"], k=rng.randint(0, 2)):
             # Mostly healthy windows, so plans often have several candidates that can run; edges included.
-            edge = [0, 79.9, 80, 94.9, 95, 98.9, 99, 99.9, 100]
-            used = rng.choice(edge) if rng.random() < 0.3 else round(rng.uniform(0, 90), 2)
-            reset = rng.choice([None, -1, 0, 0.5]) if rng.random() < 0.15 else rng.choice([3, 45, 120, 160])
+            edge = [0, 13, 26, 39, 52, 65, 78, 79.9, 80, 91, 94.9, 95, 98.9, 99, 99.9, 100]
+            used = rng.choice(edge) if rng.random() < 0.35 else round(rng.uniform(0, 90), 2)
+            reset = (
+                rng.choice([None, -1, 0, 0.5])
+                if rng.random() < 0.15
+                else rng.choice([3, 12, 24, 45, 48, 72, 120, 144, 160, 168, 170])
+            )
             windows.append(win(name, used, reset, group))
         if status is Status.UNKNOWN:
             windows = []
@@ -332,8 +336,12 @@ def random_case(rng: random.Random):
         if rng.random() < 0.5:
             with_floor = provider == "claude" and rng.random() < 0.5
             floor = Floor("five_hour", rng.choice([0, 20, 50])) if with_floor else None
+            stop_choices = [{}, {"five_hour": 90}, {WEEKLY[provider]: 98}]
+            if provider == "claude":
+                sched = DailySchedule(rng.choice([10.0, 13.0, 15.0, 20.0]), rng.choice([50.0, 80.0, 99.0, 100.0]))
+                stop_choices.extend([{"seven_day": sched}, {"five_hour": 90, "seven_day": sched}])
             policies[provider] = ProviderPolicy(
-                stop_at=rng.choice([{}, {"five_hour": 90}, {WEEKLY[provider]: 98}]),
+                stop_at=rng.choice(stop_choices),
                 orchestrator=floor is not None,
                 orchestrator_floor=floor,
                 allow_credits=rng.random() < 0.2,
@@ -392,6 +400,50 @@ def test_property_pace_and_tiers_only_reorder_candidates_that_pass_the_gates():
             assert tiered.candidate is None and tiered.reasons == off.reasons
     # The generator reaches every decision and pace really reorders some plans.
     assert decisions == set(Decision) and reordered > 30
+
+
+def test_property_daily_schedule_never_turns_a_blocked_candidate_into_run():
+    """Replacing a fixed cap `max` with DailySchedule(per_day, max) only tightens or equals the gate (since
+    min(max, per_day * day) <= max and missing resets_at holds). So a candidate blocked under fixed `max` can
+    never become runnable under the schedule, and any scheduled wait_until stays in (NOW, max_reset]."""
+    rng = random.Random(49)
+    tightened = 0
+    for _ in range(3000):
+        r, reports, policies, free, running, exclude, pace = random_case(rng)
+        per_day = rng.choice([5.0, 13.0, 14.5, 20.0, 50.0, 100.0])
+        cap = rng.choice([40.0, 80.0, 99.0, 100.0])
+        base_claude = policies.get("claude", ProviderPolicy())
+        fixed_stop = {k: v for k, v in base_claude.stop_at.items() if k != "seven_day"}
+        fixed_policies = {**policies, "claude": replace(base_claude, stop_at={**fixed_stop, "seven_day": cap})}
+        sched = DailySchedule(per_day=per_day, max=cap)
+        sched_policies = {**policies, "claude": replace(base_claude, stop_at={**fixed_stop, "seven_day": sched})}
+
+        fixed_plan = plan(r, reports, fixed_policies, free, running, NOW, exclude, pace=pace)
+        sched_plan = plan(r, reports, sched_policies, free, running, NOW, exclude, pace=pace)
+
+        for a, b in zip(fixed_plan.considered, sched_plan.considered, strict=True):
+            assert a.candidate == b.candidate
+            if a.candidate.provider != "claude":
+                # Non-Claude candidates keep identical gate verdicts (RUN/OUTRANKED may swap if Claude drops).
+                assert (a.verdict in RUNNABLE) == (b.verdict in RUNNABLE)
+                continue
+            if a.verdict not in RUNNABLE:
+                assert b.verdict not in RUNNABLE, f"schedule unblocked {a} -> {b}"
+            elif b.verdict not in RUNNABLE:
+                tightened += 1
+            if b.verdict in RUNNABLE:
+                # Whenever Claude runs under a schedule, the reading is OK, seven_day has a future reset, and
+                # usage is strictly below today's effective limit (with EPS).
+                rep_c = reports["claude"]
+                assert rep_c.status is Status.OK
+                w7 = next(w for w in rep_c.windows if w.name == "seven_day")
+                assert w7.resets_at is not None and w7.resets_at > NOW
+                eff_limit, _ = sched.effective_at(w7.resets_at, NOW)
+                assert not reached(w7.used_percent, eff_limit)
+            if b.verdict is Verdict.WAIT and b.wait_until is not None:
+                resets = [w.resets_at for w in reports["claude"].windows if w.resets_at is not None]
+                assert NOW < b.wait_until <= max(resets)
+    assert tightened > 50
 
 
 # advise suggestions (commands.suggest) from plans computed with pace ---------------------------------------------

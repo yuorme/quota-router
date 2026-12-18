@@ -6,7 +6,7 @@ from conftest import NOW
 from quota_router.free_resets import FreeReset
 from quota_router.model import Credits, ProviderReport, Status, Window, unknown
 from quota_router.planner import Decision, Verdict, plan, plan_to_dict, urgency
-from quota_router.policy import Floor, ProviderPolicy
+from quota_router.policy import DailySchedule, Floor, ProviderPolicy
 from quota_router.project import Candidate, ProjectError, Role
 
 
@@ -598,3 +598,151 @@ def test_reasons_carry_no_vendor_text():
     for p in (vetoed, held, run_plan(role(cands[1]), {"codex": two_pools})):
         text = " ".join([*p.reasons, *(r for item in p.considered for r in item.reasons)])
         assert "Pool" not in text and "odd_window" not in text, text
+
+
+# Daily-step stop_at schedule (issue #49) ----------------------------------------------------------------------
+
+
+SCHEDULE = DailySchedule(per_day=13.0, max=99.0)
+SCHED_POLICIES = {"claude": ProviderPolicy(stop_at={"seven_day": SCHEDULE})}
+
+
+@pytest.mark.parametrize(
+    ("elapsed", "expected_day", "expected_limit"),
+    [
+        (timedelta(hours=-2), 1, 13.0),  # resets_at > 7d away: clamped to day 1
+        (timedelta(0), 1, 13.0),  # exact start of day 1
+        (timedelta(hours=23, minutes=59, seconds=59), 1, 13.0),  # 1s before day 2 boundary
+        (timedelta(days=1), 2, 26.0),  # exact day 2 boundary
+        (timedelta(days=2), 3, 39.0),
+        (timedelta(days=3), 4, 52.0),
+        (timedelta(days=4), 5, 65.0),
+        (timedelta(days=5), 6, 78.0),
+        (timedelta(days=6), 7, 91.0),  # exact day 7 boundary
+        (timedelta(days=6, hours=23, minutes=59, seconds=59), 7, 91.0),  # 1s before reset
+    ],
+)
+def test_daily_schedule_day_boundaries(elapsed, expected_day, expected_limit):
+    resets_at = NOW + timedelta(days=7) - elapsed
+    limit, day = SCHEDULE.effective_at(resets_at, NOW)
+    assert (day, limit) == (expected_day, expected_limit)
+
+    below = Window("seven_day", expected_limit - 0.01, resets_at, "test", NOW)
+    assert run_plan(role(CLAUDE), {"claude": rep("claude", below)}, SCHED_POLICIES).decision is Decision.RUN
+
+    at_limit = Window("seven_day", expected_limit, resets_at, "test", NOW)
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", at_limit)}, SCHED_POLICIES)
+    assert p.decision is Decision.WAIT
+    assert f"stop_at {int(expected_limit)}% (13%/day, day {expected_day} of 7)" in p.reasons[0]
+
+
+def test_daily_schedule_cap():
+    sched = DailySchedule(per_day=20.0, max=99.0)
+    policies = {"claude": ProviderPolicy(stop_at={"seven_day": sched})}
+    # Day 4: 80%; Day 5..7: capped at 99%.
+    for day, expected in [(1, 20.0), (4, 80.0), (5, 99.0), (6, 99.0), (7, 99.0)]:
+        resets_at = NOW + timedelta(days=7) - timedelta(days=day - 1, hours=1)
+        assert sched.effective_at(resets_at, NOW) == (expected, day)
+    # Day 5 at 98.9% runs, at 99% waits until resets_at (cap reached: limit does not rise on day 6).
+    resets_at = NOW + timedelta(days=2, hours=23)  # elapsed = 4d 1h -> day 5
+    w_ok = Window("seven_day", 98.9, resets_at, "test", NOW)
+    assert run_plan(role(CLAUDE), {"claude": rep("claude", w_ok)}, policies).decision is Decision.RUN
+    w_hit = Window("seven_day", 99.0, resets_at, "test", NOW)
+    p = run_plan(role(CLAUDE), {"claude": rep("claude", w_hit)}, policies)
+    assert (p.decision, p.wait_until) == (Decision.WAIT, resets_at)
+
+
+def test_daily_schedule_uses_reached_tolerance():
+    # Day 2 (effective limit 26%): within EPS waits, safely below runs.
+    resets_at = NOW + timedelta(days=5, hours=12)  # elapsed 1d 12h -> day 2
+    near = Window("seven_day", 26.0 - 5e-10, resets_at, "test", NOW)
+    assert run_plan(role(CLAUDE), {"claude": rep("claude", near)}, SCHED_POLICIES).decision is Decision.WAIT
+    below = Window("seven_day", 26.0 - 1e-6, resets_at, "test", NOW)
+    assert run_plan(role(CLAUDE), {"claude": rep("claude", below)}, SCHED_POLICIES).decision is Decision.RUN
+
+
+def test_daily_schedule_wait_until_boundary_versus_reset():
+    # Day 2 (resets in 5d 12h): window_start = NOW - 1d 12h, next day boundary (day 3) = NOW + 12h.
+    resets_day2 = NOW + timedelta(days=5, hours=12)
+    day3_boundary = NOW + timedelta(hours=12)
+    w2 = Window("seven_day", 30.0, resets_day2, "test", NOW)
+    p2 = run_plan(role(CLAUDE), {"claude": rep("claude", w2)}, SCHED_POLICIES)
+    assert (p2.decision, p2.wait_until) == (Decision.WAIT, day3_boundary)
+    assert p2.considered[0].reasons == (
+        "windows[0] seven_day at 30% >= stop_at 26% (13%/day, day 2 of 7) "
+        f"until {day3_boundary.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+    )
+
+    # Day 7 (resets in 12h): next boundary is the reset itself.
+    resets_day7 = NOW + timedelta(hours=12)
+    w7 = Window("seven_day", 95.0, resets_day7, "test", NOW)
+    p7 = run_plan(role(CLAUDE), {"claude": rep("claude", w7)}, SCHED_POLICIES)
+    assert (p7.decision, p7.wait_until) == (Decision.WAIT, resets_day7)
+    assert p7.considered[0].reasons == (
+        "windows[0] seven_day at 95% >= stop_at 91% (13%/day, day 7 of 7) "
+        f"until {resets_day7.strftime('%Y-%m-%dT%H:%M:%SZ')}",
+    )
+
+
+def test_daily_schedule_combines_wait_until_with_other_blocking_window():
+    # Day 2 next boundary is +10h; five_hour resets at +2h -> max is +10h.
+    resets_day2 = NOW + timedelta(days=5, hours=10)
+    r1 = rep("claude", win("five_hour", 96, 2), Window("seven_day", 30, resets_day2, "test", NOW))
+    p1 = run_plan(role(CLAUDE), {"claude": r1}, SCHED_POLICIES)
+    assert (p1.decision, p1.wait_until) == (Decision.WAIT, NOW + timedelta(hours=10))
+
+    # Day 2 next boundary is +1h; five_hour resets at +4h -> max is +4h.
+    resets_soon_boundary = NOW + timedelta(days=5, hours=1)
+    r2 = rep("claude", win("five_hour", 96, 4), Window("seven_day", 30, resets_soon_boundary, "test", NOW))
+    p2 = run_plan(role(CLAUDE), {"claude": r2}, SCHED_POLICIES)
+    assert (p2.decision, p2.wait_until) == (Decision.WAIT, NOW + timedelta(hours=4))
+
+
+def test_daily_schedule_fails_closed_on_missing_stale_or_past_reset():
+    # Missing resets_at even at 0% usage must HOLD, never fail open.
+    no_reset = Window("seven_day", 0.0, None, "test", NOW)
+    p_missing = run_plan(role(CLAUDE), {"claude": rep("claude", no_reset)}, SCHED_POLICIES)
+    assert p_missing.decision is Decision.HOLD
+    assert "no reset time reported for windows[0] seven_day" in p_missing.reasons[0]
+
+    # Past resets_at keeps existing HOLD.
+    past = Window("seven_day", 5.0, NOW - timedelta(seconds=1), "test", NOW)
+    p_past = run_plan(role(CLAUDE), {"claude": rep("claude", past)}, SCHED_POLICIES)
+    assert p_past.decision is Decision.HOLD and "the reading predates it" in p_past.reasons[0]
+
+    # Stale reading keeps existing HOLD.
+    stale = rep("claude", win("seven_day", 5.0, 120), status=Status.STALE)
+    p_stale = run_plan(role(CLAUDE), {"claude": stale}, SCHED_POLICIES)
+    assert p_stale.decision is Decision.HOLD and "claude is stale" in p_stale.reasons[0]
+
+
+def test_plan_to_dict_includes_schedule_only_when_configured():
+    resets_day2 = NOW + timedelta(days=5, hours=12)
+    w = Window("seven_day", 10.0, resets_day2, "test", NOW)
+    p_sched = run_plan(role(CLAUDE), {"claude": rep("claude", w)}, SCHED_POLICIES)
+    doc_sched = plan_to_dict(p_sched)
+    assert doc_sched["considered"][0]["stop_at"] == {
+        "seven_day": {
+            "effective": 26.0,
+            "per_day": 13.0,
+            "max": 99.0,
+            "day": 2,
+            "days": 7,
+            "label": "13%/day, day 2 of 7",
+        }
+    }
+    # Stale reading still exposes the schedule with unknown effective/day.
+    p_stale = run_plan(role(CLAUDE), {"claude": rep("claude", w, status=Status.STALE)}, SCHED_POLICIES)
+    assert plan_to_dict(p_stale)["considered"][0]["stop_at"]["seven_day"] == {
+        "effective": None,
+        "per_day": 13.0,
+        "max": 99.0,
+        "day": None,
+        "days": 7,
+        "label": "13%/day, max 99%",
+    }
+    # Plain-number stop_at omits `stop_at` completely (byte-for-byte unchanged).
+    p_plain = run_plan(
+        role(CLAUDE), {"claude": rep("claude", w)}, {"claude": ProviderPolicy(stop_at={"seven_day": 35})}
+    )
+    assert "stop_at" not in plan_to_dict(p_plain)["considered"][0]

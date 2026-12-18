@@ -9,7 +9,7 @@ reorders candidates that already pass every gate (AGENTS.md "Pace").
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 
@@ -17,7 +17,7 @@ from . import pace as pacing
 from .free_resets import FreeReset
 from .model import NORMALIZED_NAMES, ProviderReport, Status, Window, iso
 from .pace import PaceKey, PaceState, WindowPace
-from .policy import ProviderPolicy, reached
+from .policy import WEEK_DAYS, DailySchedule, ProviderPolicy, fmt_pct, reached
 from .project import Candidate, Role
 
 WEEKLY_NAMES = ("weekly", "seven_day")
@@ -72,6 +72,21 @@ class CandidatePace:
 
 
 @dataclass(frozen=True)
+class ActiveSchedule:
+    """One configured daily stop_at schedule and its resolved limit/day at decision time (if known)."""
+
+    window: str
+    per_day: float
+    max: float
+    effective: float | None = None
+    day: int | None = None
+
+    @property
+    def label(self) -> str:
+        return DailySchedule(self.per_day, self.max).describe(self.day)
+
+
+@dataclass(frozen=True)
 class Considered:
     candidate: Candidate
     verdict: Verdict
@@ -79,6 +94,7 @@ class Considered:
     wait_until: datetime | None = None
     urgency: Urgency | None = None
     pace: CandidatePace | None = None
+    stop_schedules: tuple[ActiveSchedule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -104,7 +120,7 @@ def _label(report: ProviderReport, w: Window) -> str:
 
 
 def _pct(value: float) -> str:
-    return f"{value:.2f}".rstrip("0").rstrip(".") + "%"
+    return fmt_pct(value)
 
 
 def report_groups(report: ProviderReport) -> list[str]:
@@ -176,6 +192,31 @@ def urgency(
     return best
 
 
+def _configured_schedules(policy: ProviderPolicy) -> tuple[ActiveSchedule, ...]:
+    return tuple(
+        ActiveSchedule(window=name, per_day=entry.per_day, max=entry.max)
+        for name, entry in policy.stop_at.items()
+        if isinstance(entry, DailySchedule)
+    )
+
+
+def _resolved_schedules(
+    policy: ProviderPolicy, windows: list[Window], now: datetime
+) -> tuple[ActiveSchedule, ...]:
+    by_name = {w.name: w for w in windows}
+    out: list[ActiveSchedule] = []
+    for name, entry in policy.stop_at.items():
+        if not isinstance(entry, DailySchedule):
+            continue
+        w = by_name.get(name)
+        if w is not None and w.resets_at is not None and w.resets_at > now:
+            limit, day = entry.effective_at(w.resets_at, now)
+            out.append(ActiveSchedule(window=name, per_day=entry.per_day, max=entry.max, effective=limit, day=day))
+        else:
+            out.append(ActiveSchedule(window=name, per_day=entry.per_day, max=entry.max))
+    return tuple(out)
+
+
 def evaluate(
     candidate: Candidate,
     report: ProviderReport | None,
@@ -185,9 +226,10 @@ def evaluate(
 ) -> Considered:
     """Rule 1 for one candidate: hold, veto, wait, or (provisionally) run."""
     c = candidate
+    schedules = _configured_schedules(policy)
 
     def done(verdict: Verdict, reasons: list[str], until: datetime | None = None) -> Considered:
-        return Considered(c, verdict, tuple(reasons), until)
+        return Considered(c, verdict, tuple(reasons), until, stop_schedules=schedules)
 
     if report is None:
         return done(Verdict.HOLD, [f"{c.provider}: no reading"])
@@ -216,6 +258,8 @@ def evaluate(
     if configured:
         return done(Verdict.HOLD, [f"configured window {name} is not in the reading" for name in configured])
 
+    schedules = _resolved_schedules(policy, windows, now)
+
     if not policy.allow_credits:
         draws = credit_draw(report, windows)
         if draws:
@@ -224,11 +268,20 @@ def evaluate(
         if missing:
             return done(Verdict.HOLD, [f"vendor did not report {key} = true" for key in missing])
 
-    blocking: list[tuple[Window, str]] = []
+    blocking: list[tuple[Window, str, datetime | None]] = []
+    unknown_reset: list[str] = []
     for w in windows:
-        stop = policy.stop_for(w.name)
-        if reached(w.used_percent, stop):
-            blocking.append((w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {_pct(stop)}"))
+        eff = policy.effective_stop(w.name, w.resets_at, now)
+        if eff.limit is None:
+            label = _label(report, w)
+            if label not in unknown_reset:
+                unknown_reset.append(label)
+            continue
+        if reached(w.used_percent, eff.limit):
+            detail = f"{_pct(eff.limit)} ({eff.schedule.describe(eff.day)})" if eff.schedule else _pct(eff.limit)
+            blocking.append(
+                (w, f"{_label(report, w)} at {_pct(w.used_percent)} >= stop_at {detail}", eff.wait_until)
+            )
     if floor is not None:
         limit = 100 - floor.reserve
         for w in windows:
@@ -238,10 +291,15 @@ def evaluate(
                         w,
                         f"{_label(report, w)} at {_pct(w.used_percent)} reached the orchestrator floor "
                         f"({_pct(limit)})",
+                        w.resets_at,
                     )
                 )
-    reasons = [f"{text} until {iso(w.resets_at)}" if w.resets_at else text for w, text in blocking]
-    unknown_reset = [_label(report, w) for w, _ in blocking if w.resets_at is None]
+    reasons = [f"{text} until {iso(until)}" if until else text for _, text, until in blocking]
+    for w, _, until in blocking:
+        if until is None:
+            label = _label(report, w)
+            if label not in unknown_reset:
+                unknown_reset.append(label)
     if unknown_reset:
         return done(Verdict.HOLD, [*reasons, f"no reset time reported for {', '.join(unknown_reset)}"])
     full = policy.max_concurrent is not None and running >= policy.max_concurrent
@@ -250,8 +308,8 @@ def evaluate(
         reasons.append(f"{running} of {policy.max_concurrent} jobs running; re-plan when one ends")
         return done(Verdict.WAIT, reasons)
     if blocking:
-        # Every blocking window must reset before a job may start.
-        return done(Verdict.WAIT, reasons, max(w.resets_at for w, _ in blocking))
+        # Every blocking window must clear (reset, or reach its next daily boundary) before a job may start.
+        return done(Verdict.WAIT, reasons, max(until for _, _, until in blocking))
     return done(Verdict.RUN, [])
 
 
@@ -285,10 +343,10 @@ def plan(
         cp = candidate_pace(report, c, pace)
         if result.verdict is Verdict.RUN:
             u = urgency(relevant_windows(reports[c.provider], c), free_resets, c.provider, now)
-            result = Considered(c, Verdict.RUN, (), None, u, cp)
+            result = replace(result, urgency=u, pace=cp)
             runnable.append(len(considered))
         elif cp is not None:
-            result = Considered(c, result.verdict, result.reasons, result.wait_until, result.urgency, cp)
+            result = replace(result, pace=cp)
         considered.append(result)
 
     def finish(decision: Decision, chosen: Candidate | None, until: datetime | None, reasons: list[str]) -> Plan:
@@ -306,11 +364,9 @@ def plan(
         for pos in others:
             item = considered[pos]
             reasons = (_outranked_reason(item, best), *_pace_reasons(item))
-            considered[pos] = Considered(item.candidate, Verdict.OUTRANKED, reasons, None, item.urgency, item.pace)
+            considered[pos] = replace(item, verdict=Verdict.OUTRANKED, reasons=reasons)
         chosen = [_chosen_reason(best), *_pace_reasons(best)]
-        considered[best_pos] = Considered(
-            best.candidate, Verdict.RUN, tuple(chosen), None, best.urgency, best.pace
-        )
+        considered[best_pos] = replace(best, verdict=Verdict.RUN, reasons=tuple(chosen))
         return finish(Decision.RUN, best.candidate, None, chosen)
 
     if all(item.verdict is Verdict.EXCLUDED for item in considered):
@@ -397,7 +453,7 @@ def _outranked_reason(item: Considered, best: Considered) -> str:
 def considered_to_dict(item: Considered) -> dict:
     c = item.candidate
     u = item.urgency
-    return {
+    doc = {
         "provider": c.provider,
         "model": c.model,
         "effort": c.effort,
@@ -416,6 +472,19 @@ def considered_to_dict(item: Considered) -> dict:
             "windows": [pacing.window_pace_to_dict(p) for _, p in item.pace.windows],
         },
     }
+    if item.stop_schedules:
+        doc["stop_at"] = {
+            s.window: {
+                "effective": s.effective,
+                "per_day": s.per_day,
+                "max": s.max,
+                "day": s.day,
+                "days": WEEK_DAYS,
+                "label": s.label,
+            }
+            for s in item.stop_schedules
+        }
+    return doc
 
 
 def plan_to_dict(p: Plan) -> dict:
