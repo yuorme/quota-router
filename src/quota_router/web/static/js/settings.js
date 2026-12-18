@@ -55,21 +55,25 @@ function settingRow(s, commit, bothWeekKeys) {
     });
     control.append(el("label", { class: "check", attrs: { for: id } }, input));
   } else {
+    // A scheduled limit is a hint. Typing that same number must still commit a fixed override.
+    const initial = s.schedule ? "" : s.value ?? "";
+    const inputAttrs = {
+      type: "number",
+      id,
+      value: initial,
+      min: "0",
+      step: s.type === "int" ? "1" : "any",
+      inputmode: s.type === "int" ? "numeric" : "decimal",
+    };
+    if (s.schedule) inputAttrs.placeholder = s.schedule.effective ?? s.schedule.label;
     const input = el("input", {
-      attrs: {
-        type: "number",
-        id,
-        value: s.value ?? "",
-        min: "0",
-        step: s.type === "int" ? "1" : "any",
-        inputmode: s.type === "int" ? "numeric" : "decimal",
-      },
+      attrs: inputAttrs,
       on: {
         change: (ev) => {
           const parsed = parseNumber(ev.target.value.trim(), s.type);
           if (parsed.error) {
             toast(`${label}: ${parsed.error}`, true);
-            ev.target.value = s.value ?? "";
+            ev.target.value = ev.target.getAttribute("value");
             return;
           }
           save(parsed.value, ev.target);
@@ -81,6 +85,13 @@ function settingRow(s, commit, bothWeekKeys) {
     control.append(el("span", { class: "setting-unit", text: s.type === "percent" ? "%" : "", attrs: { "aria-hidden": "true" } }));
   }
   const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: displayKey }));
+  if (s.schedule) {
+    const sc = s.schedule;
+    const note = sc.effective !== null && sc.effective !== undefined
+      ? `schedule: ${sc.effective}% today (${sc.label}, max ${sc.max}%)`
+      : `schedule: ${sc.label} (day unknown)`;
+    meta.append(el("span", { class: "setting-schedule", text: note }));
+  }
   if (s.source === "override") {
     meta.append(
       el("button", {
@@ -93,11 +104,18 @@ function settingRow(s, commit, bothWeekKeys) {
   }
   return el(
     "div",
-    { class: "setting" },
+    { class: "setting", attrs: { "data-setting": s.key } },
     el("label", { class: "setting-label", text: label, attrs: { for: id } }),
     control,
     meta,
   );
+}
+
+function editing(row) {
+  const input = row.querySelector("input");
+  const reset = row.querySelector("button");
+  if (input === document.activeElement || reset === document.activeElement || input.disabled || reset?.disabled) return true;
+  return input.getAttribute("type") === "number" && input.value !== input.getAttribute("value");
 }
 
 export function renderSettings(data, commit) {
@@ -116,7 +134,10 @@ export function renderSettings(data, commit) {
     return (ia < 0 ? 98 : ia) - (ib < 0 ? 98 : ib);
   });
   const box = document.getElementById("settings-list");
-  box.replaceChildren();
+  // Keep active controls attached so a poll cannot blur them or discard a draft.
+  const rowsByKey = new Map([...box.querySelectorAll("[data-setting]")].map((row) => [row.getAttribute("data-setting"), row]));
+  const editingForm = [...rowsByKey.values()].some(editing);
+  if (!editingForm) box.replaceChildren();
   for (const g of names) {
     const head = el("h3", { class: "settings-group" });
     if (g !== "general") head.append(swatch(g));
@@ -124,9 +145,16 @@ export function renderSettings(data, commit) {
     const rows = groups.get(g);
     const keys = new Set(rows.map((s) => s.key));
     const bothWeekKeys = keys.has(`providers.${g}.stop_at.weekly`) && keys.has(`providers.${g}.stop_at.seven_day`);
-    box.append(head, ...rows.map((s) => settingRow(s, commit, bothWeekKeys)));
+    if (!editingForm) box.append(head);
+    for (const s of rows) {
+      const old = rowsByKey.get(s.key);
+      if (editingForm && (!old || editing(old))) continue;
+      const row = settingRow(s, commit, bothWeekKeys);
+      if (editingForm) old.replaceChildren(...row.childNodes);
+      else box.append(row);
+    }
   }
-  if (!names.length) box.append(el("p", { class: "empty", text: "No editable settings." }));
+  if (!editingForm && !names.length) box.append(el("p", { class: "empty", text: "No editable settings." }));
 }
 
 export function renderAudit(data) {
@@ -149,7 +177,7 @@ export function renderAudit(data) {
 // `after(saved)` reloads what the change touches; `saved` is false when the PATCH failed (nothing changed).
 export function makeCommit(after) {
   return async (key, value, control, displayKey) => {
-    if (control) control.disabled = true;
+    control.disabled = true;
     let saved = false;
     try {
       const response = await api.patchSetting(key, value);
@@ -167,10 +195,14 @@ export function makeCommit(after) {
         reportError(e);
       }
     }
-    try {
-      await after(saved);
-    } finally {
-      if (control) control.disabled = false;
+    // Restore a rejected edit immediately, even if the next GET fails or another poll supersedes it.
+    if (control.getAttribute("type") === "number") {
+      if (saved) control.setAttribute("value", control.value);
+      else control.value = control.getAttribute("value");
+    } else if (control.getAttribute("type") === "checkbox" && !saved) {
+      control.checked = !control.checked;
     }
+    control.disabled = false;
+    after(saved);
   };
 }

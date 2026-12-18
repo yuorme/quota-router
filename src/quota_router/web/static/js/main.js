@@ -9,15 +9,16 @@ import { initResets, renderResets } from "./resets.js";
 import { makeCommit, renderAudit, renderSettings } from "./settings.js";
 
 // `updating`: plan inputs changed (a setting, a free reset, a refresh) and a fresh status hasn't arrived yet.
-const state = { status: null, settings: null, history: null, range: "7d", updating: false };
+const state = { status: null, history: null, range: "7d", updating: false };
 // Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
 let statusSeq = 0;
 let historySeq = 0;
+let settingsSeq = 0;
 // Status reads triggered by edits must also wait for another tab's refresh.
 let refreshPhase = null;
 
 function drawNow() {
-  if (state.status) renderNow(state.status, state.settings, state.updating);
+  if (state.status) renderNow(state.status, state.updating);
 }
 
 function setUpdated() {
@@ -32,7 +33,7 @@ function applyStatus(status, settles = true) {
   state.status = status;
   if (settles) state.updating = false;
   syncClock(status.now);
-  if (state.history) renderHistory(state.history, state.settings, status);
+  if (state.history) renderHistory(state.history, status);
   setUpdated();
   drawNow();
 }
@@ -41,16 +42,19 @@ async function loadStatus() {
   const mine = ++statusSeq;
   // A read that starts before a refresh's POST completes can't show what that refresh records.
   const settles = refreshPhase !== "collecting";
+  let status;
   try {
-    const status = await api.status(refreshPhase === "waiting");
-    if (mine !== statusSeq) return;
-    applyStatus(status, settles);
-    return true;
+    status = await api.status(refreshPhase === "waiting");
   } catch (e) {
     if (mine !== statusSeq) return;
     document.getElementById("updated").textContent = "Status unavailable";
     reportError(e, "Status");
   }
+  if (mine !== statusSeq) return;
+  if (status) applyStatus(status, settles);
+  // Start after any in-progress collection, but never wait for the form to render.
+  loadSettings();
+  return Boolean(status);
 }
 
 // A saved setting or free-reset change alters what the planner decides: stop showing the old decisions at once
@@ -69,7 +73,7 @@ async function loadHistory() {
     if (mine !== historySeq) return;
     syncClock(history.now);
     state.history = { ...history, range };
-    renderHistory(state.history, state.settings, state.status);
+    renderHistory(state.history, state.status);
   } catch (e) {
     if (mine === historySeq) reportError(e, "History");
   }
@@ -92,14 +96,12 @@ async function loadAudit() {
 }
 
 async function loadSettings() {
+  const mine = ++settingsSeq;
   try {
-    state.settings = await api.settings();
-    renderSettings(state.settings, commit);
-    // stop_at and allow_credits shape the Now badges and the chart guides.
-    drawNow();
-    if (state.history) renderHistory(state.history, state.settings, state.status);
+    const data = await api.settings();
+    if (mine === settingsSeq) renderSettings(data, commit);
   } catch (e) {
-    reportError(e, "Settings");
+    if (mine === settingsSeq) reportError(e, "Settings");
   }
 }
 
@@ -112,7 +114,12 @@ async function loadLedger() {
   }
 }
 
-const commit = makeCommit((saved) => Promise.all([loadSettings(), loadAudit(), saved ? planInputsChanged() : null]));
+const commit = makeCommit((saved) => {
+  ++settingsSeq; // Discard any form read started before the PATCH completed.
+  loadAudit();
+  if (saved) planInputsChanged();
+  else loadSettings();
+});
 
 async function refresh() {
   const btn = document.getElementById("refresh-btn");
@@ -161,7 +168,7 @@ function start() {
   initLedger(() => Promise.all([loadLedger(), loadAudit()]));
 
   // Status first: it sets the clock the countdowns use.
-  loadStatus().then(() => Promise.all([loadSettings(), loadHistory(), loadResets(), loadAudit(), loadLedger()]));
+  loadStatus().then(() => Promise.all([loadHistory(), loadResets(), loadAudit(), loadLedger()]));
 
   setInterval(() => {
     if (document.visibilityState === "visible") tickCountdowns();
@@ -170,8 +177,7 @@ function start() {
   setInterval(() => {
     // Refresh reloads these sections itself. A poll would supersede its pending status response.
     if (document.visibilityState !== "visible" || refreshPhase) return;
-    loadStatus();
-    loadHistory();
+    loadStatus().then(loadHistory);
     loadResets();
   }, 120000);
   document.addEventListener("visibilitychange", () => {

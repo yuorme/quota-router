@@ -111,8 +111,9 @@ def target_for(
     free_resets: Sequence[FreeReset],
     now: datetime,
 ) -> tuple[float, int]:
-    """The usable ceiling of a window and the number of free resets counted in it. Free resets count only for
-    weekly windows, exactly as `planner.urgency` counts them (expiring after now and before the reset)."""
+    """The usable ceiling of a window and the number of free resets counted in it. For a daily-step stop_at
+    schedule, `policy.stop_for()` returns the end-of-window limit min(max, per_day * 7). Free resets count only
+    for weekly windows, exactly as `planner.urgency` counts them (expiring after now and before the reset)."""
     target = policy.stop_for(w.name)
     floor = policy.orchestrator_floor
     if floor is not None and floor.window == w.name:

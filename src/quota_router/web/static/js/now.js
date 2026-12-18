@@ -20,21 +20,8 @@ import {
   windowLabel,
 } from "./fmt.js";
 
-const DEFAULT_STOP = { five_hour: 95, weekly: 99, seven_day: 99 };
-
-export function settingValue(settings, key) {
-  const s = settings?.settings?.find((x) => x.key === key);
-  return s ? s.value : undefined;
-}
-
-export function stopAt(settings, provider, window) {
-  const v = settingValue(settings, `providers.${provider}.stop_at.${window}`);
-  if (typeof v === "number" && Number.isFinite(v)) return v;
-  return Object.hasOwn(DEFAULT_STOP, window) ? DEFAULT_STOP[window] : 100;
-}
-
-function allowCredits(settings, provider) {
-  return settingValue(settings, `providers.${provider}.allow_credits`) === true;
+export function stopAt(w) {
+  return Number.isFinite(w?.stop_at) ? w.stop_at : null;
 }
 
 function creditVetoReasons(p) {
@@ -49,9 +36,10 @@ function creditVetoReasons(p) {
   return reasons;
 }
 
-function windowRow(p, w, settings) {
+function windowRow(p, w) {
   const used = Number(w.used_percent);
-  const stop = stopAt(settings, p.provider, w.name);
+  const stop = stopAt(w);
+  const schedule = w.stop_at_schedule;
   const fill = el("span", { class: "bar-fill" });
   fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
   const bar = el(
@@ -68,25 +56,38 @@ function windowRow(p, w, settings) {
     },
     fill,
   );
-  if (stop <= 100) {
-    const tick = el("span", { class: "bar-stop", attrs: { title: `stop_at ${pct(stop)}` } });
+  if (stop !== null && stop <= 100) {
+    const title = schedule ? `stop_at ${pct(stop)} (${schedule.label})` : `stop_at ${pct(stop)}`;
+    const tick = el("span", { class: "bar-stop", attrs: { title } });
     tick.style.left = `${stop}%`;
     bar.append(tick);
   }
   const resetText = w.resets_at
     ? `resets ${countdown(w.resets_at)} · ${localTime(w.resets_at)}`
     : "no reset time reported";
+  const resetEl = el("span", { class: "window-reset", attrs: { "data-reset": w.resets_at ?? "" }, text: resetText });
+  const sub = schedule
+    ? el(
+        "span",
+        { class: "window-meta" },
+        resetEl,
+        el("span", {
+          class: "window-stop",
+          text: ` · stop ${stop !== null ? `${pct(stop)} (${schedule.label})` : schedule.label}`,
+        }),
+      )
+    : resetEl;
   return el(
     "div",
     { class: "window-row" },
     el("span", { class: "window-label", text: windowLabel(w.name) }),
     bar,
     el("span", { class: "window-pct num", text: pct(used) }),
-    el("span", { class: "window-reset", attrs: { "data-reset": w.resets_at ?? "" }, text: resetText }),
+    sub,
   );
 }
 
-function providerBlock(p, settings) {
+function providerBlock(p) {
   const head = el(
     "div",
     { class: "provider-head" },
@@ -99,18 +100,18 @@ function providerBlock(p, settings) {
   }
   const veto = creditVetoReasons(p);
   if (veto.length) {
-    if (allowCredits(settings, p.provider)) {
+    if (p.allow_credits === true) {
       head.append(el("span", { class: "badge", text: "on credits", attrs: { title: veto.join("; ") } }));
     } else {
       head.append(el("span", { class: "badge badge-critical", text: "veto", attrs: { title: veto.join("; ") } }));
     }
-  } else if ((p.windows ?? []).some((w) => Number(w.used_percent) >= stopAt(settings, p.provider, w.name))) {
+  } else if ((p.windows ?? []).some((w) => w.stop_at_reached === true)) {
     head.append(badge("at stop_at", "warn"));
   }
 
   const block = el("article", { class: "provider", attrs: { "aria-label": providerName(p.provider) } }, head);
   if (p.reason) block.append(el("p", { class: "provider-reason", text: providerReasonLabel(p.reason) }));
-  if (veto.length && !allowCredits(settings, p.provider)) {
+  if (veto.length && p.allow_credits !== true) {
     block.append(el("p", { class: "provider-reason", text: `Veto: ${veto.join("; ")}.` }));
   }
   if (p.credits) {
@@ -141,7 +142,7 @@ function providerBlock(p, settings) {
     if (showPools && g.name) {
       block.append(el("p", { class: "pool-name" }, swatch(p.provider, g.name), groupName(p.provider, g.name)));
     }
-    for (const w of g.windows) block.append(windowRow(p, w, settings));
+    for (const w of g.windows) block.append(windowRow(p, w));
   }
   if (p.observed_at) {
     block.append(el("p", { class: "small muted", text: `Read ${localDateTime(p.observed_at)} · ${p.source ?? ""}` }));
@@ -203,9 +204,9 @@ function planItem(plan, updating) {
 }
 
 // `updating`: plan inputs changed and a fresh status is on its way, so plans show "updating…", not a decision.
-export function renderNow(status, settings, updating = false) {
+export function renderNow(status, updating = false) {
   const box = document.getElementById("now-providers");
-  box.replaceChildren(...(status.providers ?? []).map((p) => providerBlock(p, settings)));
+  box.replaceChildren(...(status.providers ?? []).map(providerBlock));
   if (!(status.providers ?? []).length) box.append(el("p", { class: "empty", text: "No readings recorded yet." }));
 
   const plansEl = document.getElementById("plans");

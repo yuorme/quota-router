@@ -114,13 +114,18 @@ def test_demo_dir_has_exactly_the_listed_fixtures() -> None:
 def test_status_fixture_shape() -> None:
     status = load("status.json")
     assert status["schema_version"] == 1
+    settings = {s["key"]: s["value"] for s in load("settings.json")["settings"]}
     assert {p["provider"] for p in status["providers"]} == {"claude", "codex", "gemini"}
     for p in status["providers"]:
         assert p["status"] in {"ok", "stale", "unknown"}
+        prefix = f"providers.{p['provider']}"
+        assert p["allow_credits"] is settings[f"{prefix}.allow_credits"]
         if p["provider"] == "claude":
             assert {w["observed_at"] for w in p["windows"]} == {p["observed_at"]}
         for w in p["windows"]:
             assert 0 <= w["used_percent"] <= 100
+            assert w["stop_at"] == settings[f"{prefix}.stop_at.{w['name']}"]
+            assert w["stop_at_reached"] is (w["used_percent"] >= w["stop_at"])
             assert w["resets_at"] is None or ISO_Z.match(w["resets_at"])
     for plan in status["plans"]:
         assert plan["decision"] in {"run", "wait", "hold", "veto"}
@@ -527,7 +532,7 @@ def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
           fmt.providerClass("gemini", "Claude and GPT models"), fmt.providerClass("gemini"),
           fmt.providerClass("claude", "Claude and GPT models"), fmt.providerClass("x"),
           fmt.providerClass("constructor"), fmt.providerClass("gemini", "constructor")];
-        out.unknownStop = stopAt(null, "gemini", "constructor");
+        out.unknownStop = stopAt({name: "constructor"});
         globalThis.document = {documentElement: {}};
         globalThis.getComputedStyle = () => ({getPropertyValue: (name) => name});
         out.colorTokens = [fmt.providerColor("constructor"), fmt.providerColor("gemini", "constructor")];
@@ -549,7 +554,7 @@ def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
         "constructor",
     ]
     assert out["classes"] == ["p-gemini", "p-agy-claude", "p-gemini", "p-claude", "p-other", "p-other", "p-gemini"]
-    assert out["unknownStop"] == 100
+    assert out["unknownStop"] is None
     assert out["colorTokens"] == ["--c-other", "--c-gemini"]
     css = (STATIC / "app.css").read_text(encoding="utf-8")
     assert css.count("--c-agy-claude:") == 2  # light and dark
@@ -1115,7 +1120,7 @@ def test_busy_refresh_waits_for_the_running_refresh_without_retrying(tmp_path: P
     assert out["afterFailure"] == out["done"]
     assert out["waits"] == ["/api/status?after_refresh=1"]
     assert out["posts"] == 1
-    assert out["reads"] == ["/api/history", "/api/resets"]
+    assert out["reads"] == ["/api/history", "/api/resets", "/api/settings"]
 
 
 def test_poll_during_refresh_cannot_restore_the_old_plan(tmp_path: Path) -> None:
@@ -1711,3 +1716,310 @@ def test_settings_validation_and_colliding_7d_labels(tmp_path: Path) -> None:
     assert out["meta"][:2] == ["Codex 7D stop threshold (weekly)", "Codex 7D stop threshold (seven_day)"]
     assert out["resets"][:2] == [f"Reset {name} to config" for name in out["meta"][:2]]
     assert out["patch"] == ["providers.codex.stop_at.seven_day", None]
+
+
+def test_daily_schedule_in_now_settings_and_audit(tmp_path: Path) -> None:
+    schedule = {
+        "per_day": 13.0,
+        "max": 99.0,
+        "pace_target": 91.0,
+        "effective": 26.0,
+        "day": 2,
+        "days": 7,
+        "label": "13%/day, day 2 of 7",
+    }
+    out = run_page(
+        tmp_path,
+        f"""
+        const sched = {json.dumps(schedule)};
+        routes["GET /api/status"] = () => ({{
+          now: NOW,
+          schema_version: 1,
+          providers: [{{
+            provider: "claude",
+            status: "ok",
+            windows: [{{
+              name: "seven_day",
+              group: null,
+              used_percent: 30,
+              resets_at: "2026-12-16T07:00:00Z",
+              stop_at: 26,
+              stop_at_reached: true,
+              stop_at_schedule: sched,
+            }}],
+            details: {{}},
+          }}],
+          plans: [],
+        }});
+        routes["GET /api/settings"] = () => ({{
+          settings: [{{
+            key: "providers.claude.stop_at.seven_day",
+            value: 26,
+            source: "config",
+            type: "percent",
+            schedule: sched,
+          }}],
+        }});
+        routes["PATCH /api/settings"] = (init) => {{
+          const {{key, value}} = JSON.parse(init.body);
+          out.patch = [key, value];
+          return {{key, value, source: "override", type: "percent"}};
+        }};
+        await loadPage();
+        const nowBox = byId("now-providers");
+        const nowSpans = nowBox.querySelectorAll("span");
+        const tick = nowSpans.find((e) => e.classList.contains("bar-stop"));
+        out.tick = tick?.getAttribute("title") ?? null;
+        out.tickLeft = tick?.style.left ?? null;
+        out.stopText = nowSpans.find((e) => e.classList.contains("window-stop"))?.textContent ?? null;
+        out.badges = nowSpans.filter((e) => e.classList.contains("badge")).map((e) => e.textContent);
+        const setBox = byId("settings-list");
+        const input = setBox.querySelector("input");
+        out.inputVal = input.value;
+        out.placeholder = input.getAttribute("placeholder");
+        out.scheduleNote =
+          setBox.querySelectorAll("span").find((e) => e.classList.contains("setting-schedule"))?.textContent
+          ?? null;
+        input.value = "50";
+        await input.fire("change");
+        await flush();
+        """,
+    )
+    assert out["tick"] == "stop_at 26% (13%/day, day 2 of 7)"
+    assert out["tickLeft"] == "26%"
+    assert out["stopText"] == " · stop 26% (13%/day, day 2 of 7)"
+    assert "at stop_at" in out["badges"]
+    assert out["inputVal"] == "" and out["placeholder"] == "26"
+    assert out["scheduleNote"] == "schedule: 26% today (13%/day, day 2 of 7, max 99%)"
+    assert out["patch"] == ["providers.claude.stop_at.seven_day", 50]
+
+    # Pure JS checks: stopAt with unknown effective schedule returns null, and auditWhat formats schedule diffs.
+    pure = run_node(
+        tmp_path,
+        f"""
+        const {{ stopAt }} = await import("{(JS / "now.js").as_uri()}");
+        out.unknownStop = stopAt({{stop_at: null, stop_at_schedule: {{effective: null}}}});
+        out.audit = audit.auditWhat({{
+          action: "settings.set",
+          target: "providers.claude.stop_at.seven_day",
+          old_json: JSON.stringify({{value: 26, source: "config", schedule: {json.dumps(schedule)}}}),
+          new_json: JSON.stringify({{value: 50, source: "override"}}),
+        }});
+        """,
+    )
+    assert pure["unknownStop"] is None
+    assert pure["audit"] == "settings · Claude 7D stop threshold: 26% (13%/day, day 2 of 7) → 50"
+
+
+def test_daily_schedule_follows_refresh_poll_and_external_override(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        let day = null, fixed = null;
+        const schedule = () => ({
+          per_day: 13, max: 99, day, effective: day && day * 13,
+          label: day ? `13%/day, day ${day} of 7` : "13%/day, max 99%",
+        });
+        routes["GET /api/status"] = () => ({now: NOW, providers: [{
+          provider: "claude", status: day ? "ok" : "unknown",
+          windows: day ? [{name: "seven_day", used_percent: 30, resets_at: "2026-12-16T07:00:00Z",
+            stop_at: fixed ?? schedule().effective, stop_at_reached: 30 >= (fixed ?? schedule().effective),
+            stop_at_schedule: fixed ? undefined : schedule()}] : [],
+        }]});
+        routes["GET /api/settings"] = () => ({settings: [{
+          key: "providers.claude.stop_at.seven_day", type: "percent", source: fixed ? "override" : "config",
+          value: fixed ?? schedule().effective, schedule: fixed ? undefined : schedule(),
+        }]});
+        routes["GET /api/history"] = () => ({now: NOW, series: day ? [
+          {provider: "claude", window: "seven_day", points: [[NOW, 30]]},
+        ] : []});
+        routes["POST /api/refresh"] = () => { day = 2; return {}; };
+        await loadPage();
+        const settings = byId("settings-list");
+        out.initial = settings.textContent;
+        const read = () => ({
+          settings: settings.textContent,
+          now: byId("now-providers").querySelectorAll("span").find(e => e.classList.contains("bar-stop"))
+            ?.getAttribute("title"),
+          guide: canvas(usagePlot()).labels.find(l => l.startsWith("stop ")),
+          caption: byId("history-caption").textContent,
+        });
+        await byId("refresh-btn").fire("click");
+        out.refreshed = read();
+        day = 3;
+        poll();
+        await flush();
+        out.polled = read();
+        fixed = 45;
+        poll();
+        await flush();
+        out.fixed = read();
+        // A separate Settings failure must not replace the status limit with the default chart guide.
+        fixed = null;
+        routes["GET /api/settings"] = () => ({httpStatus: 503, error: "unavailable"});
+        day = 4;
+        poll();
+        await flush();
+        out.noSettings = read();
+        """,
+    )
+    assert "day unknown" in out["initial"]
+    for view, day, limit in [(out["refreshed"], 2, 26), (out["polled"], 3, 39)]:
+        assert f"{limit}% today (13%/day, day {day} of 7" in view["settings"]
+        assert view["now"] == f"stop_at {limit}% (13%/day, day {day} of 7)"
+        assert view["guide"] == f"stop Claude 7D {limit}%"
+        assert f"(stop at {limit}%)" in view["caption"]
+    assert out["noSettings"]["guide"] == "stop Claude 7D 52%"
+    assert "(stop at 52%)" in out["noSettings"]["caption"]
+    assert "schedule" not in out["fixed"]["settings"]
+    assert out["fixed"]["now"] == "stop_at 45%"
+    assert out["fixed"]["guide"] == "stop Claude 7D 45%"
+    assert "(stop at 45%)" in out["fixed"]["caption"]
+
+
+def test_entering_todays_limit_saves_a_fixed_override(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const key = "providers.claude.stop_at.seven_day";
+        let row = {key, value: 26, source: "config", type: "percent",
+          schedule: {effective: 26, label: "13%/day, day 2 of 7", max: 99}};
+        routes["GET /api/settings"] = () => ({settings: [row]});
+        routes["PATCH /api/settings"] = (init) => {
+          out.patch = JSON.parse(init.body);
+          row = {...out.patch, source: "override", type: "percent"};
+          return row;
+        };
+        await loadPage();
+        const box = byId("settings-list");
+        const input = box.querySelector("input");
+        // Browsers fire change only if the committed value differs from the initial value.
+        const initial = input.value;
+        input.value = "26";
+        if (input.value !== initial) await input.fire("change");
+        await flush();
+        out.source = box.textContent;
+        out.value = box.querySelector("input").value;
+        """,
+    )
+    assert out["patch"] == {"key": "providers.claude.stop_at.seven_day", "value": 26}
+    assert "Reset to config" in out["source"] and "schedule" not in out["source"]
+    assert out["value"] == "26"
+
+
+def test_stops_and_badges_follow_status_during_failed_slow_or_conflicting_settings(tmp_path: Path) -> None:
+    out = run_chart_page(
+        tmp_path,
+        """
+        let limit = 45, used = 55;
+        const settings = value => ({settings: [
+          {key: "providers.claude.stop_at.seven_day", type: "percent", value, source: "override"},
+          {key: "providers.codex.allow_credits", type: "bool", value: false, source: "config"},
+        ]});
+        routes["GET /api/settings"] = () => settings(45);
+        routes["GET /api/status"] = () => ({now: NOW, providers: [
+          {provider: "claude", status: "ok", windows: [
+            {name: "seven_day", used_percent: used, stop_at: limit, stop_at_reached: used >= limit},
+          ]},
+          {provider: "codex", status: "ok", allow_credits: true, windows: [
+            {name: "weekly", used_percent: 100, stop_at: 99, stop_at_reached: true},
+          ]},
+        ]});
+        routes["GET /api/history"] = () => ({now: NOW, series: [
+          {provider: "claude", window: "seven_day", points: [[NOW, used]]},
+        ]});
+        const read = () => {
+          const now = byId("now-providers");
+          return {
+            stop: now.querySelectorAll("span").find(e => e.classList.contains("bar-stop")).getAttribute("title"),
+            warn: now.textContent.includes("at stop_at"),
+            credits: now.textContent.includes("on credits"),
+            guide: canvas(usagePlot()).labels.find(l => l.startsWith("stop ")),
+            last: usagePlot().data[1].at(-1),
+            caption: byId("history-caption").textContent,
+          };
+        };
+        await loadPage();
+        routes["GET /api/settings"] = () => ({httpStatus: 503, error: "unavailable"});
+        poll();
+        await flush();
+        out.failed = read();
+
+        const delayed = held();
+        routes["GET /api/settings"] = () => delayed.promise;
+        limit = 65;
+        used = 60;
+        poll();
+        await flush();
+        out.waiting = read();
+        delayed.release(settings(35));
+        await flush();
+        out.conflicting = read();
+        out.formValue = byId("settings-list").querySelector("input").value;
+        """,
+    )
+    assert out["failed"]["warn"] and out["failed"]["credits"]
+    assert out["failed"]["stop"] == "stop_at 45%"
+    assert out["failed"]["guide"] == "stop Claude 7D 45%"
+    assert "(stop at 45%)" in out["failed"]["caption"]
+    assert out["waiting"]["stop"] == "stop_at 65%" and not out["waiting"]["warn"]
+    assert out["waiting"]["guide"] == "stop Claude 7D 65%" and out["waiting"]["last"] == 60
+    assert "(stop at 65%)" in out["waiting"]["caption"]
+    assert out["formValue"] == "35" and out["conflicting"] == out["waiting"]
+
+
+def test_settings_poll_preserves_focused_and_dirty_fields_while_schedule_rolls_over(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        let day = 2;
+        routes["GET /api/settings"] = () => ({settings: [
+          {key: "providers.claude.stop_at.five_hour", type: "percent", value: 35, source: "config"},
+          {key: "providers.claude.max_concurrent", type: "int", value: 2, source: "config"},
+          {key: "providers.claude.stop_at.seven_day", type: "percent", value: day * 13, source: "config",
+            schedule: {label: `13%/day, day ${day} of 7`, effective: day * 13, max: 99}},
+        ]});
+        await loadPage();
+        const box = byId("settings-list");
+        const [focused, draft] = box.querySelectorAll("input");
+        focused.focus();
+        draft.value = "4";
+        day = 3;
+        poll();
+        await flush();
+        const inputs = box.querySelectorAll("input");
+        out.focus = inputs[0] === document.activeElement;
+        out.draft = inputs[1].value;
+        out.schedule = inputs[2].getAttribute("placeholder");
+        out.note = box.textContent;
+        """,
+    )
+    assert out["focus"] and out["draft"] == "4"
+    assert out["schedule"] == "39" and "day 3 of 7" in out["note"]
+
+
+def test_rejected_stop_is_restored_before_settings_reload_and_superseding_poll(tmp_path: Path) -> None:
+    out = run_page(
+        tmp_path,
+        """
+        const row = {key: "providers.claude.stop_at.seven_day", type: "percent", value: 35, source: "config"};
+        const read = () => byId("settings-list").querySelector("input");
+        routes["GET /api/settings"] = () => ({settings: [row]});
+        routes["PATCH /api/settings"] = () => ({httpStatus: 400, error: "above 0 required"});
+        await loadPage();
+        const delayed = held();
+        routes["GET /api/settings"] = () => delayed.promise;
+        read().value = "0";
+        await read().fire("change");
+        await flush();
+        out.pending = read().value;
+        routes["GET /api/settings"] = () => ({settings: [row]});
+        poll();
+        await flush();
+        out.polled = read().value;
+        delayed.release({settings: [{...row, value: 15}]});
+        await flush();
+        out.final = read().value;
+        """,
+    )
+    assert out == {"pending": "35", "polled": "35", "final": "35"}

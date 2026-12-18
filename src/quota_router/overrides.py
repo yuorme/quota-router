@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 
 from ._checks import finite_number
 from ._lock import locked
-from .policy import PROVIDER_NAMES, ProviderPolicy
+from .model import ProviderReport, Status
+from .policy import PROVIDER_NAMES, WEEK_DAYS, DailySchedule, ProviderPolicy
 
 OVERRIDES_VERSION = 1
 OVERRIDES_FILE = "overrides.json"
@@ -193,6 +195,41 @@ def set_override(
     return old, value
 
 
+def _schedule_for_key(key: str, cfg: object) -> DailySchedule | None:
+    parts = _split(key)
+    if len(parts) == 4 and parts[0] == "providers" and parts[2] == "stop_at":
+        policy: ProviderPolicy = cfg.providers.get(parts[1], ProviderPolicy())
+        return policy.schedule_for(parts[3])
+    return None
+
+
+def schedule_dict(
+    provider: str,
+    window: str,
+    schedule: DailySchedule,
+    reports: Mapping[str, ProviderReport] | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """Serialize a DailySchedule with today's effective limit and day when a fresh reading is available."""
+    effective: float | None = None
+    day: int | None = None
+    if reports is not None and now is not None:
+        report = reports.get(provider)
+        if report is not None and report.status is Status.OK:
+            w = next((w for w in report.windows if w.name == window), None)
+            if w is not None and w.resets_at is not None and w.resets_at > now:
+                effective, day = schedule.effective_at(w.resets_at, now)
+    return {
+        "per_day": schedule.per_day,
+        "max": schedule.max,
+        "pace_target": schedule.pace_target,
+        "effective": effective,
+        "day": day,
+        "days": WEEK_DAYS,
+        "label": schedule.describe(day),
+    }
+
+
 def effective_value(key: str, cfg: object) -> object:
     """The value a key has in the effective config (after overrides)."""
     if key == "claude.probe":
@@ -205,6 +242,8 @@ def effective_value(key: str, cfg: object) -> object:
     if field == "max_concurrent":
         return policy.max_concurrent
     if field == "stop_at":
+        if policy.schedule_for(parts[3]) is not None:
+            return None
         return policy.stop_for(parts[3])
     if field == "orchestrator_floor":
         return policy.orchestrator_floor.reserve if policy.orchestrator_floor else None
@@ -216,10 +255,23 @@ def in_config(key: str, raw: dict) -> bool:
     return parts[-1] in _table(raw, *parts[:-1])
 
 
-def settings(raw: dict, values: dict[str, object], cfg: object) -> list[dict]:
+def settings(
+    raw: dict,
+    values: dict[str, object],
+    cfg: object,
+    *,
+    reports: Mapping[str, ProviderReport] | None = None,
+    now: datetime | None = None,
+) -> list[dict]:
     """Every editable key with its effective value, its source and its type."""
     out = []
     for key, kind in editable_keys(raw).items():
         source = "override" if key in values else ("config" if in_config(key, raw) else "default")
-        out.append({"key": key, "value": effective_value(key, cfg), "source": source, "type": kind})
+        schedule = _schedule_for_key(key, cfg)
+        if schedule is not None:
+            parts = _split(key)
+            info = schedule_dict(parts[1], parts[3], schedule, reports, now)
+            out.append({"key": key, "value": info["effective"], "source": source, "type": kind, "schedule": info})
+        else:
+            out.append({"key": key, "value": effective_value(key, cfg), "source": source, "type": kind})
     return out

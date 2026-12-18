@@ -316,7 +316,7 @@ Add a `[providers.<name>]` table to `~/.config/quota-router/config.toml` for eac
 
 ```toml
 [providers.claude]
-stop_at = { five_hour = 90 }                   # new jobs blocked at or above these
+stop_at = { five_hour = 90, seven_day = { per_day = 13, max = 99 } }  # fixed number, or daily schedule on Claude seven_day
 orchestrator = true                            # the orchestrator runs on this provider
 orchestrator_floor = { window = "five_hour", reserve = 20 }   # jobs stop at 100 - 20 = 80%
 allow_credits = false                          # the default
@@ -325,11 +325,36 @@ max_concurrent = 2                             # running jobs, from the job log
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above it blocks new jobs until it resets; above 100 disables the gate (only useful with `allow_credits`). A window you set here must be in the reading, or the provider holds; defaults apply only to windows present |
+| `stop_at` | 95 for `five_hour`, 99 for `weekly` and `seven_day`, 100 for any other window | a window at or above its current limit blocks new jobs. A fixed limit above 100 disables the gate (only useful with `allow_credits`). A window you set here must be in the reading, or the provider holds. Defaults apply only to windows present. `providers.claude.stop_at.seven_day` also accepts a daily schedule `{ per_day = N, max = M }` (`0 < per_day <= 100`, `0 < max <= 100`, default `max = 99`). The table form is a configuration error anywhere else |
 | `orchestrator` | `false` | marks the provider the orchestrator runs on; at most one provider |
 | `orchestrator_floor` | none | needs `orchestrator = true`; jobs wait once `window` is at or above `100 - reserve`; `0 <= reserve < 100` |
 | `allow_credits` | `false` | `true` lifts the credit veto |
 | `max_concurrent` | none | jobs that may run at once on the provider |
+
+**Daily-step schedule (`providers.claude.stop_at.seven_day`).** When `seven_day` is a table
+`{ per_day = 13, max = 99 }`, today's effective limit is `min(max, per_day × day)`, where `day` is the 1-based day
+of the 7-day window counted from `window_start = resets_at − 7 days`: `day = floor((now − window_start) / 24h) + 1`,
+clamped to `1..7`. It steps once per 24 hours so day 1 allows `per_day` (not 0), and caps at `max`.
+
+Worked example (`per_day = 13, max = 99`):
+
+| Day | Elapsed from `resets_at − 7d` | Effective `stop_at` | `wait_until` when reached |
+| --- | --- | --- | --- |
+| 1 | 0h – <24h | 13% | day 2 boundary (`window_start + 1d`) |
+| 2 | 24h – <48h | 26% | day 3 boundary (`window_start + 2d`) |
+| 3 | 48h – <72h | 39% | day 4 boundary (`window_start + 3d`) |
+| 4 | 72h – <96h | 52% | day 5 boundary (`window_start + 4d`) |
+| 5 | 96h – <120h | 65% | day 6 boundary (`window_start + 5d`) |
+| 6 | 120h – <144h | 78% | day 7 boundary (`window_start + 6d`) |
+| 7 | 144h – <168h | 91% | `resets_at` |
+
+At 80% usage on day 2, the planner reports “limit rises to 39% at …” and sets `wait_until` to the start of
+day 3. Recheck then. At the same usage, the candidate still waits because 80% exceeds 39%.
+
+If `per_day × day` reaches `max` before day 7 (for example `per_day = 20, max = 99` on day 5), the limit does not
+rise on later days, so `wait_until` is `resets_at`. A missing, stale or past `resets_at` holds as usual — never
+guesses a day. `status`, `plan --json` (`considered[].stop_at`) and the dashboard show today's effective limit and
+the schedule; an override in `overrides.json` or the dashboard replaces the schedule with a fixed number until cleared.
 
 Numbers must be finite: `nan` and `inf` are configuration errors (exit 2), as everywhere in the config.
 
@@ -402,9 +427,11 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
      `is_using_overage = true`).
    - **hold** unless `allow_credits`, for Codex when `ordinary_usage_allowed` is missing or null: Codex runs
      only when the vendor says included usage is allowed.
-   - **wait** until a window resets: any window at or above its `stop_at`, or the `orchestrator_floor` window at
-     or above `100 - reserve`. With several blocking windows, the latest of their resets (the first time every
-     one has cleared). A blocking window with no reset time is a **hold**.
+   - **wait** when any window reaches its `stop_at` (today's effective limit for a daily schedule) or the
+     `orchestrator_floor` window reaches `100 - reserve`. Recheck fixed stops and floors at `resets_at`.
+     Recheck a daily schedule when its limit next rises, or at `resets_at` on day 7 or once capped at `max`.
+     With several blocking windows, `wait_until` is the latest of their next check times. A blocking window
+     without a reset time, or any scheduled window without a reset time, causes a **hold**.
    - **wait** with no time when `max_concurrent` jobs are running (re-plan when one ends), even if a window
      also blocks: the running job can outlast the reset. The reset times stay in the reasons.
    - otherwise the candidate can run now.
@@ -437,7 +464,7 @@ For example, 80% remaining reaches a 20% stop, and 33.4% used reaches the floor 
 3. If none can run now: **hold** if any candidate holds; otherwise **wait** until the earliest `wait_until` among
    the waiting candidates (no time if any of them waits for a running job to end); otherwise every candidate was
    vetoed: **veto**. A role whose candidates are all excluded is a **hold**. A role without
-   `allow_wait = true` turns a `wait` into a **hold** whose reason gives the earliest start.
+   `allow_wait = true` turns a `wait` into a **hold** whose reason says when to re-plan.
 
 **Worked example.** Suppose Codex, Gemini and Claude all have tier 1, in that order, with no pace data.
 Codex's weekly window is 55% used and resets in 45 hours, so its deadline scores 45 / 45 = 1.0 point per hour.
@@ -501,7 +528,9 @@ deadline score (`per_hour`) and the quota expiring by that `deadline` (`at_risk`
 `pace` is `null` or contains the candidate's `state` (`hot`, `cold` or `on_pace`) and each paced window
 (as in [`advise --json`](#quota-router-advise)). It is shown for any candidate with an `ok` reading, but only
 runnable candidates within a tier compete on pace. A hot start includes the optional `confidence_note` on
-its window even when a gate blocks the candidate.
+its window even when a gate blocks the candidate. When a daily-step `stop_at` schedule is active for a candidate,
+`considered[].stop_at` reports each scheduled window's `effective` limit, `per_day`, `max`, `day`, `days` and
+`label` (omitted when `stop_at` is a plain number).
 
 Schema versions of the `plan` document: version 2 replaced version 1's `urgency.budget` (the weekly remainder
 plus 100 per counted free reset) with `urgency.at_risk` (the quota expiring unused by the highest-scoring
@@ -528,7 +557,8 @@ can end a week before a drop in usage is recorded. A corrected reset time also s
 
 - `projected` = the live used% + slope × hours until the reset, but never below the live used% (usage never
   falls within a window, so a window already at its target is never cold);
-- `target` = the window's `stop_at` (or `100 - reserve` when the orchestrator floor on that window is lower),
+- `target` = the window's `stop_at` (for a daily-step schedule, its end-of-window limit `min(max, per_day × 7)`,
+  such as 91% for `per_day = 13, max = 99`; or `100 - reserve` when the orchestrator floor on that window is lower),
   plus 100 for each free reset expiring after now and before that reset (weekly windows only, counted as
   urgency counts them);
 - **hot** when `projected >= target + margin`: "reached ~X h early", the hours before the reset at which the
@@ -727,7 +757,9 @@ is never rewritten:
 ```
 
 Editable keys: `claude.probe`, and per provider `allow_credits`, `stop_at.<window>`, `max_concurrent` and, where
-`config.toml` sets an `orchestrator_floor`, `orchestrator_floor.reserve`. Each override is checked exactly like
+`config.toml` sets an `orchestrator_floor`, `orchestrator_floor.reserve`. Setting `providers.claude.stop_at.seven_day`
+in `overrides.json` (or from the Settings card) sets a fixed number that replaces a daily schedule; clearing the
+override restores the schedule. Each override is checked exactly like
 the same value in `config.toml`; an invalid file, an unknown key or a bad value is a configuration error (exit 2)
 naming the file and the key. `status` lists the values that are overridden. Every change from the page, every
 free-reset change and every ledger change is recorded in the `audit` table. Free-reset changes, from the CLI or the
@@ -772,7 +804,14 @@ All under `/api/`, JSON in and out, errors as `{"error": "..."}` with a 4xx or 5
 the `X-QR-Token` check returns 403 with an additional `"code": "invalid_page_token"` field.
 
 `POST /api/refresh` returns 429 if a refresh is running. `GET /api/status?after_refresh=1` waits for it to
-finish before reading the store. Plain `GET /api/status` reads immediately. Other endpoints include
+finish before reading the store. Plain `GET /api/status` reads immediately.
+
+Both responses include each provider's effective `allow_credits` and each window's `stop_at` and
+`stop_at_reached`, using the current config and overrides. Scheduled windows also include
+`stop_at_schedule` with the schedule label and day. When the day is unknown, `stop_at` is `null` and
+`stop_at_reached` is false. Now and History use these status fields independently of the Settings form.
+
+Other endpoints include
 `GET /api/history?range=5h|24h|7d|30d`, `GET /api/resets`, `POST /api/free-resets`,
 `POST /api/free-resets/use`, `GET|PATCH /api/settings`, `GET /api/audit?limit=`, `GET|POST /api/ledger`,
 `GET|PATCH|DELETE /api/ledger/<id>`, `GET /api/ledger/rollup?repo=`. Static files are served from `/` (index.html)

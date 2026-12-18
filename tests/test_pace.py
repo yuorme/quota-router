@@ -11,7 +11,7 @@ from quota_router.config import ConfigError, PaceSettings, parse_config
 from quota_router.free_resets import FreeReset
 from quota_router.model import ProviderReport, Status, Window
 from quota_router.pace import PaceState
-from quota_router.policy import Floor, ProviderPolicy
+from quota_router.policy import DailySchedule, Floor, ProviderPolicy
 from quota_router.store import Point
 
 SETTINGS = PaceSettings()
@@ -171,6 +171,37 @@ def test_target_is_the_lower_of_stop_at_and_the_orchestrator_floor():
     pts = readings(20, 2, 3, window="five_hour")
     p = assess_one(pts, report(20, 3, window="five_hour"), {"claude": policy}).pace
     assert p.target == 80
+
+
+@pytest.mark.parametrize(
+    ("schedule", "expected_target"),
+    [
+        (DailySchedule(per_day=13, max=99), 91.0),
+        (DailySchedule(per_day=15, max=99), 99.0),
+        (DailySchedule(per_day=13, max=80), 80.0),
+    ],
+)
+def test_pace_target_uses_daily_schedule_end_of_window(schedule, expected_target):
+    policy = ProviderPolicy(stop_at={"seven_day": schedule})
+    p = assess_one(readings(40, 72, 96), report(40, 96), {"claude": policy}).pace
+    assert p.target == expected_target
+
+
+def test_pace_target_for_daily_schedule_classifies_hot_cold_and_free_resets():
+    policy = ProviderPolicy(stop_at={"seven_day": DailySchedule(per_day=13, max=99)})
+    # Exact 1 pt/h: 48% + 58h = 106% == 91 + 15 -> HOT against 91 (would be ON_PACE against 99).
+    pts, rep = exact(48, 58)
+    hot = assess_one(pts, rep, {"claude": policy}).pace
+    assert (hot.target, hot.projected, hot.state) == (91.0, 106.0, PaceState.HOT)
+    # Exact 1 pt/h: 48% + 28h = 76% == 91 - 15 -> COLD against 91 (15 pts unused).
+    pts, rep = exact(48, 28)
+    cold = assess_one(pts, rep, {"claude": policy}).pace
+    assert (cold.target, cold.projected, cold.state, cold.points_unused) == (91.0, 76.0, PaceState.COLD, 15.0)
+    # Free reset adds 100 on top of the 91 end-of-window target -> 191.
+    with_free = assess_one(
+        readings(10, 96, 72), report(10, 72), {"claude": policy}, free=[FreeReset("claude", h(24))]
+    ).pace
+    assert (with_free.target, with_free.free_resets, with_free.state) == (191.0, 1, PaceState.COLD)
 
 
 def test_free_resets_count_only_for_weekly_windows_and_before_the_reset():

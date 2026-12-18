@@ -41,9 +41,9 @@ from ..free_resets import (
     use_free_reset,
 )
 from ..model import SCHEMA_VERSION, ProviderReport, finalize, iso, report_to_dict, unknown
-from ..overrides import OverrideError, set_override, settings, validate
+from ..overrides import OverrideError, schedule_dict, set_override, settings, validate
 from ..planner import plan_to_dict
-from ..policy import PROVIDER_NAMES
+from ..policy import PROVIDER_NAMES, SCHEDULE_PROVIDER, SCHEDULE_WINDOW, DailySchedule, ProviderPolicy, reached
 from ..project import load_project
 from ..sensors import Sensor, collect_at
 from ..sensors._proc import write_private_file
@@ -108,6 +108,10 @@ def _shown(dt: datetime) -> str | None:
     return iso(dt.replace(microsecond=0))
 
 
+def _has_schedules(cfg: Config) -> bool:
+    return any(isinstance(v, DailySchedule) for p in cfg.providers.values() for v in p.stop_at.values())
+
+
 @dataclass
 class App:
     """Everything a request needs. `sensors`, `clock`, `paths` and `db_path` are seams for tests."""
@@ -143,6 +147,18 @@ class App:
         providers = []
         for r in reports:
             doc = report_to_dict(r)
+            policy = cfg.providers.get(r.provider, ProviderPolicy())
+            doc["allow_credits"] = policy.allow_credits
+            for w, w_doc in zip(r.windows, doc["windows"], strict=True):
+                schedule = policy.schedule_for(w.name)
+                if schedule is None:
+                    limit = policy.stop_for(w.name)
+                else:
+                    info = schedule_dict(r.provider, w.name, schedule, {r.provider: r}, now)
+                    w_doc["stop_at_schedule"] = info
+                    limit = info["effective"]
+                w_doc["stop_at"] = limit
+                w_doc["stop_at_reached"] = limit is not None and reached(w.used_percent, limit)
             at = recorded.get(r.provider)
             doc["recorded_at"] = None if at is None else _shown(at)
             providers.append(doc)
@@ -327,10 +343,25 @@ class App:
 
     # --- settings and audit ----------------------------------------------------------------------------
 
+    def _schedule_context(
+        self, cfg: Config, raw: dict | None = None
+    ) -> tuple[dict[str, ProviderReport] | None, datetime | None]:
+        has = _has_schedules(cfg) or (raw is not None and _has_schedules(parse_config(raw)))
+        if not has:
+            return None, None
+        now = self.clock()
+        try:
+            reports, _ = self.recorded_reports(cfg, now)
+        except Exception:
+            # History only enriches the display and audit. The override file is independent of it.
+            return None, None
+        return {r.provider: r for r in reports}, now
+
     def get_settings(self, query: dict) -> dict:
         layers = self.layers()
+        reports, now = self._schedule_context(layers.config)
         return {
-            "settings": settings(layers.raw, layers.overrides, layers.config),
+            "settings": settings(layers.raw, layers.overrides, layers.config, reports=reports, now=now),
             "overrides_path": str(layers.overrides_path),
         }
 
@@ -343,17 +374,24 @@ class App:
         raw, path = layers.raw, str(layers.overrides_path)
         if key not in {s["key"] for s in settings(raw, layers.overrides, layers.config)}:
             raise ApiError(400, f"{key}: not an editable key")
+        reports, now = None, None
+        if key == f"providers.{SCHEDULE_PROVIDER}.stop_at.{SCHEDULE_WINDOW}":
+            reports, now = self._schedule_context(layers.config, raw)
 
         def setting(values: dict) -> dict:
             cfg = validate(raw, values, parse_config, path) if values else parse_config(raw)
-            return next(s for s in settings(raw, values, cfg) if s["key"] == key)
+            return next(s for s in settings(raw, values, cfg, reports=reports, now=now) if s["key"] == key)
 
         def then(old_values: dict, new_values: dict) -> dict:
             # Runs under the overrides lock, after the write: old and new are this update's own.
             before, after = setting(old_values), setting(new_values)
             action = "settings.set" if body["value"] is not None else "settings.clear"
             old = {"value": before["value"], "source": before["source"]}
+            if "schedule" in before:
+                old["schedule"] = before["schedule"]
             new = {"value": after["value"], "source": after["source"]}
+            if "schedule" in after:
+                new["schedule"] = after["schedule"]
             return self.with_audit(after, action, key, old, new)
 
         try:

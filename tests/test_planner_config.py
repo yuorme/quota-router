@@ -4,7 +4,7 @@ import pytest
 
 from quota_router import sensors
 from quota_router.config import ConfigError, load_config, parse_config
-from quota_router.policy import PROVIDER_NAMES, Floor, ProviderPolicy, parse_providers
+from quota_router.policy import PROVIDER_NAMES, DailySchedule, Floor, ProviderPolicy, parse_providers
 from quota_router.project import PROJECT_FILE, Candidate, ProjectError, find_project, load_project, parse_project
 
 EXAMPLES = Path(__file__).parent.parent / "examples"
@@ -83,6 +83,78 @@ def test_zero_reserve_is_allowed():
     floor = {"window": "w", "reserve": 0}
     policy = parse_providers({"claude": {"orchestrator": True, "orchestrator_floor": floor}})
     assert policy["claude"].orchestrator_floor == Floor("w", 0)
+
+
+def test_claude_seven_day_daily_schedule_parses():
+    policy = parse_providers({"claude": {"stop_at": {"five_hour": 90, "seven_day": {"per_day": 13, "max": 99}}}})
+    claude = policy["claude"]
+    assert claude.stop_at["five_hour"] == 90.0
+    assert claude.stop_at["seven_day"] == DailySchedule(per_day=13.0, max=99.0)
+    assert claude.schedule_for("seven_day") == DailySchedule(per_day=13.0, max=99.0)
+    assert claude.schedule_for("five_hour") is None
+    assert claude.stop_for("seven_day") == 91.0
+
+    default_max = parse_providers({"claude": {"stop_at": {"seven_day": {"per_day": 13}}}})["claude"]
+    assert default_max.stop_at["seven_day"] == DailySchedule(per_day=13.0, max=99.0)
+
+    at_100 = parse_providers({"claude": {"stop_at": {"seven_day": {"per_day": 100, "max": 100}}}})["claude"]
+    assert at_100.stop_at["seven_day"] == DailySchedule(per_day=100.0, max=100.0)
+    assert at_100.stop_for("seven_day") == 100.0
+
+
+@pytest.mark.parametrize(
+    ("data", "needle"),
+    [
+        (
+            {"claude": {"stop_at": {"five_hour": {"per_day": 13, "max": 99}}}},
+            "only providers.claude.stop_at.seven_day",
+        ),
+        (
+            {"codex": {"stop_at": {"weekly": {"per_day": 13, "max": 99}}}},
+            "only providers.claude.stop_at.seven_day",
+        ),
+        (
+            {"codex": {"stop_at": {"seven_day": {"per_day": 13, "max": 99}}}},
+            "only providers.claude.stop_at.seven_day",
+        ),
+        (
+            {"gemini": {"stop_at": {"weekly": {"per_day": 13, "max": 99}}}},
+            "only providers.claude.stop_at.seven_day",
+        ),
+        ({"claude": {"stop_at": {"seven_day": {}}}}, "missing per_day"),
+        ({"claude": {"stop_at": {"seven_day": {"max": 99}}}}, "missing per_day"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "extra": 1}}}}, "unknown key.*extra"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 0, "max": 99}}}}, "per_day.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": -5, "max": 99}}}}, "per_day.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 100.1}}}}, "per_day.*at most 100"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 1000, "max": 99}}}}, "per_day.*at most 100"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": True, "max": 99}}}}, "per_day.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": float("nan"), "max": 99}}}}, "per_day.*finite"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": float("inf"), "max": 99}}}}, "per_day.*finite"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": 0}}}}, "max.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": -1}}}}, "max.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": 100.1}}}}, "max.*at most 100"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": 101}}}}, "max.*at most 100"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": True}}}}, "max.*above 0"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": float("nan")}}}}, "max.*finite"),
+        ({"claude": {"stop_at": {"seven_day": {"per_day": 13, "max": float("inf")}}}}, "max.*finite"),
+    ],
+)
+def test_invalid_daily_schedule_policy(data, needle):
+    with pytest.raises(ValueError, match=needle):
+        parse_providers(data)
+
+
+def test_daily_schedule_toml_loads_and_errors(tmp_path):
+    ok = tmp_path / "ok.toml"
+    ok.write_text("[providers.claude]\nstop_at = { seven_day = { per_day = 13, max = 99 } }\n")
+    cfg = load_config(ok)
+    assert cfg.providers["claude"].stop_at["seven_day"] == DailySchedule(13.0, 99.0)
+
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[providers.codex]\nstop_at = { weekly = { per_day = 13, max = 99 } }\n")
+    with pytest.raises(ConfigError, match=r"bad.toml: providers.codex.stop_at.weekly"):
+        load_config(bad)
 
 
 def test_provider_policy_errors_are_config_errors(tmp_path):

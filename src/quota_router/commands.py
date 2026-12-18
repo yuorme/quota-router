@@ -39,6 +39,7 @@ from .planner import (
     plan_to_dict,
     report_groups,
 )
+from .policy import DailySchedule, fmt_pct
 from .project import PROJECT_FILE, Project, ProjectError, Role, find_project, load_project
 from .sensors import PROVIDERS, Sensor, collect_at
 
@@ -348,6 +349,31 @@ def _fr(r: FreeReset) -> dict:
     return {"provider": r.provider, "expires_at": iso(r.expires_at), "note": r.note}
 
 
+def format_stop_schedules(reports: list[ProviderReport], cfg: Config, now: datetime) -> list[str]:
+    """Show the effective limit and schedule for any provider with a daily stop_at schedule."""
+    lines = []
+    for r in reports:
+        policy = cfg.providers.get(r.provider)
+        if policy is None:
+            continue
+        for window_name, entry in policy.stop_at.items():
+            if not isinstance(entry, DailySchedule):
+                continue
+            w = next((w for w in r.windows if w.name == window_name), None)
+            if r.status is Status.OK and w is not None and w.resets_at is not None and w.resets_at > now:
+                limit, day = entry.effective_at(w.resets_at, now)
+                lines.append(
+                    f"stop_at: {r.provider} {window_name} = {fmt_pct(limit)} "
+                    f"({entry.describe(day)}, max {fmt_pct(entry.max)})"
+                )
+            else:
+                why = f"reading is {r.status}" if r.status is not Status.OK else "no fresh reset time"
+                lines.append(
+                    f"stop_at: {r.provider} {window_name} = {entry.describe()} (effective limit unknown: {why})"
+                )
+    return lines
+
+
 def status_extras(
     reports: list[ProviderReport],
     cfg: Config,
@@ -356,10 +382,10 @@ def status_extras(
     project_path: Path | None,
     all_providers: bool,
 ) -> list[str]:
-    """Free-reset lines, the pace line of each provider and, inside a project, each role's candidates with their
-    current decision."""
+    """Scheduled stop_at lines, free-reset lines, the pace line of each provider and, inside a project, each
+    role's candidates with their current decision."""
     free = load_free_resets(paths.free_resets)
-    lines = format_free_resets(free, now)
+    lines = format_stop_schedules(reports, cfg, now) + format_free_resets(free, now)
     assessed, note = pacing.collect(paths.db, reports, cfg.providers, free, cfg.pace, now)
     if cfg.pace.enabled:
         lines += format_pace(reports, assessed, note)
