@@ -55,15 +55,17 @@ function settingRow(s, commit, bothWeekKeys) {
     });
     control.append(el("label", { class: "check", attrs: { for: id } }, input));
   } else {
+    const inputAttrs = {
+      type: "number",
+      id,
+      value: s.value ?? "",
+      min: "0",
+      step: s.type === "int" ? "1" : "any",
+      inputmode: s.type === "int" ? "numeric" : "decimal",
+    };
+    if (s.schedule?.label) inputAttrs.placeholder = s.schedule.label;
     const input = el("input", {
-      attrs: {
-        type: "number",
-        id,
-        value: s.value ?? "",
-        min: "0",
-        step: s.type === "int" ? "1" : "any",
-        inputmode: s.type === "int" ? "numeric" : "decimal",
-      },
+      attrs: inputAttrs,
       on: {
         change: (ev) => {
           const parsed = parseNumber(ev.target.value.trim(), s.type);
@@ -81,6 +83,13 @@ function settingRow(s, commit, bothWeekKeys) {
     control.append(el("span", { class: "setting-unit", text: s.type === "percent" ? "%" : "", attrs: { "aria-hidden": "true" } }));
   }
   const meta = el("div", { class: "setting-meta" }, sourceBadge(s.source), el("code", { text: displayKey }));
+  if (s.schedule) {
+    const sc = s.schedule;
+    const note = sc.effective !== null && sc.effective !== undefined
+      ? `schedule: ${sc.label}, max ${sc.max}%`
+      : `schedule: ${sc.label} (day unknown)`;
+    meta.append(el("span", { class: "setting-schedule", text: note }));
+  }
   if (s.source === "override") {
     meta.append(
       el("button", {

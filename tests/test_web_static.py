@@ -1711,3 +1711,100 @@ def test_settings_validation_and_colliding_7d_labels(tmp_path: Path) -> None:
     assert out["meta"][:2] == ["Codex 7D stop threshold (weekly)", "Codex 7D stop threshold (seven_day)"]
     assert out["resets"][:2] == [f"Reset {name} to config" for name in out["meta"][:2]]
     assert out["patch"] == ["providers.codex.stop_at.seven_day", None]
+
+
+def test_daily_schedule_in_now_settings_and_audit(tmp_path: Path) -> None:
+    schedule = {
+        "per_day": 13.0,
+        "max": 99.0,
+        "pace_target": 91.0,
+        "effective": 26.0,
+        "day": 2,
+        "days": 7,
+        "label": "13%/day, day 2 of 7",
+    }
+    out = run_page(
+        tmp_path,
+        f"""
+        const sched = {json.dumps(schedule)};
+        routes["GET /api/status"] = () => ({{
+          now: NOW,
+          schema_version: 1,
+          providers: [{{
+            provider: "claude",
+            status: "ok",
+            windows: [{{
+              name: "seven_day",
+              group: null,
+              used_percent: 30,
+              resets_at: "2026-12-16T07:00:00Z",
+              stop_at_schedule: sched,
+            }}],
+            details: {{}},
+          }}],
+          plans: [],
+        }});
+        routes["GET /api/settings"] = () => ({{
+          settings: [{{
+            key: "providers.claude.stop_at.seven_day",
+            value: 26,
+            source: "config",
+            type: "percent",
+            schedule: sched,
+          }}],
+        }});
+        routes["PATCH /api/settings"] = (init) => {{
+          const {{key, value}} = JSON.parse(init.body);
+          out.patch = [key, value];
+          return {{key, value, source: "override", type: "percent"}};
+        }};
+        await loadPage();
+        const nowBox = byId("now-providers");
+        const nowSpans = nowBox.querySelectorAll("span");
+        const tick = nowSpans.find((e) => e.classList.contains("bar-stop"));
+        out.tick = tick?.getAttribute("title") ?? null;
+        out.tickLeft = tick?.style.left ?? null;
+        out.stopText = nowSpans.find((e) => e.classList.contains("window-stop"))?.textContent ?? null;
+        out.badges = nowSpans.filter((e) => e.classList.contains("badge")).map((e) => e.textContent);
+        const setBox = byId("settings-list");
+        const input = setBox.querySelector("input");
+        out.inputVal = input.value;
+        out.scheduleNote =
+          setBox.querySelectorAll("span").find((e) => e.classList.contains("setting-schedule"))?.textContent
+          ?? null;
+        input.value = "50";
+        await input.fire("change");
+        await flush();
+        """,
+    )
+    assert out["tick"] == "stop_at 26% (13%/day, day 2 of 7)"
+    assert out["tickLeft"] == "26%"
+    assert out["stopText"] == " · stop 26% (13%/day, day 2 of 7)"
+    assert "at stop_at" in out["badges"]
+    assert out["inputVal"] == "26"
+    assert out["scheduleNote"] == "schedule: 13%/day, day 2 of 7, max 99%"
+    assert out["patch"] == ["providers.claude.stop_at.seven_day", 50]
+
+    # Pure JS checks: stopAt with unknown effective schedule returns null, and auditWhat formats schedule diffs.
+    pure = run_node(
+        tmp_path,
+        f"""
+        const {{ stopAt }} = await import("{(JS / "now.js").as_uri()}");
+        const unknown = {{
+          settings: [{{
+            key: "providers.claude.stop_at.seven_day",
+            value: null,
+            schedule: {{effective: null, label: "13%/day, max 99%"}},
+          }}],
+        }};
+        out.unknownStop = stopAt(unknown, "claude", "seven_day");
+        out.audit = audit.auditWhat({{
+          action: "settings.set",
+          target: "providers.claude.stop_at.seven_day",
+          old_json: JSON.stringify({{value: 26, source: "config", schedule: {json.dumps(schedule)}}}),
+          new_json: JSON.stringify({{value: 50, source: "override"}}),
+        }});
+        """,
+    )
+    assert pure["unknownStop"] is None
+    assert pure["audit"] == "settings · Claude 7D stop threshold: 26% (13%/day, day 2 of 7) → 50"

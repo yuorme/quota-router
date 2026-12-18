@@ -22,15 +22,43 @@ import {
 
 const DEFAULT_STOP = { five_hour: 95, weekly: 99, seven_day: 99 };
 
+function settingEntry(settings, key) {
+  return settings?.settings?.find((x) => x.key === key);
+}
+
 export function settingValue(settings, key) {
-  const s = settings?.settings?.find((x) => x.key === key);
+  const s = settingEntry(settings, key);
   return s ? s.value : undefined;
 }
 
 export function stopAt(settings, provider, window) {
-  const v = settingValue(settings, `providers.${provider}.stop_at.${window}`);
+  const s = settingEntry(settings, `providers.${provider}.stop_at.${window}`);
+  if (s?.schedule) {
+    const eff = s.schedule.effective;
+    return typeof eff === "number" && Number.isFinite(eff) ? eff : null;
+  }
+  const v = s ? s.value : undefined;
   if (typeof v === "number" && Number.isFinite(v)) return v;
   return Object.hasOwn(DEFAULT_STOP, window) ? DEFAULT_STOP[window] : 100;
+}
+
+export function stopInfo(settings, provider, window, w = null) {
+  if (w?.stop_at_schedule) {
+    const eff = w.stop_at_schedule.effective;
+    return {
+      stop: typeof eff === "number" && Number.isFinite(eff) ? eff : null,
+      schedule: w.stop_at_schedule,
+    };
+  }
+  const s = settingEntry(settings, `providers.${provider}.stop_at.${window}`);
+  if (s?.schedule) {
+    const eff = s.schedule.effective;
+    return {
+      stop: typeof eff === "number" && Number.isFinite(eff) ? eff : null,
+      schedule: s.schedule,
+    };
+  }
+  return { stop: stopAt(settings, provider, window), schedule: null };
 }
 
 function allowCredits(settings, provider) {
@@ -51,7 +79,7 @@ function creditVetoReasons(p) {
 
 function windowRow(p, w, settings) {
   const used = Number(w.used_percent);
-  const stop = stopAt(settings, p.provider, w.name);
+  const { stop, schedule } = stopInfo(settings, p.provider, w.name, w);
   const fill = el("span", { class: "bar-fill" });
   fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
   const bar = el(
@@ -68,21 +96,34 @@ function windowRow(p, w, settings) {
     },
     fill,
   );
-  if (stop <= 100) {
-    const tick = el("span", { class: "bar-stop", attrs: { title: `stop_at ${pct(stop)}` } });
+  if (stop !== null && stop <= 100) {
+    const title = schedule ? `stop_at ${pct(stop)} (${schedule.label})` : `stop_at ${pct(stop)}`;
+    const tick = el("span", { class: "bar-stop", attrs: { title } });
     tick.style.left = `${stop}%`;
     bar.append(tick);
   }
   const resetText = w.resets_at
     ? `resets ${countdown(w.resets_at)} · ${localTime(w.resets_at)}`
     : "no reset time reported";
+  const resetEl = el("span", { class: "window-reset", attrs: { "data-reset": w.resets_at ?? "" }, text: resetText });
+  const sub = schedule
+    ? el(
+        "span",
+        { class: "window-meta" },
+        resetEl,
+        el("span", {
+          class: "window-stop",
+          text: ` · stop ${stop !== null ? `${pct(stop)} (${schedule.label})` : schedule.label}`,
+        }),
+      )
+    : resetEl;
   return el(
     "div",
     { class: "window-row" },
     el("span", { class: "window-label", text: windowLabel(w.name) }),
     bar,
     el("span", { class: "window-pct num", text: pct(used) }),
-    el("span", { class: "window-reset", attrs: { "data-reset": w.resets_at ?? "" }, text: resetText }),
+    sub,
   );
 }
 
@@ -104,7 +145,12 @@ function providerBlock(p, settings) {
     } else {
       head.append(el("span", { class: "badge badge-critical", text: "veto", attrs: { title: veto.join("; ") } }));
     }
-  } else if ((p.windows ?? []).some((w) => Number(w.used_percent) >= stopAt(settings, p.provider, w.name))) {
+  } else if (
+    (p.windows ?? []).some((w) => {
+      const { stop } = stopInfo(settings, p.provider, w.name, w);
+      return stop !== null && Number(w.used_percent) >= stop;
+    })
+  ) {
     head.append(badge("at stop_at", "warn"));
   }
 

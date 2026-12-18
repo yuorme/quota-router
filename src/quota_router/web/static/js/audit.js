@@ -17,6 +17,10 @@ export function decode(v) {
 }
 
 function scalar(v) {
+  if (v && typeof v === "object" && !Array.isArray(v) && "schedule" in v && v.schedule) {
+    const sc = v.schedule;
+    return sc.effective !== null && sc.effective !== undefined ? `${sc.effective}% (${sc.label})` : sc.label;
+  }
   if (v && typeof v === "object" && !Array.isArray(v) && "value" in v) v = v.value; // settings rows
   if (v === null || v === undefined) return "unset";
   if (typeof v === "object") return "…";

@@ -1110,3 +1110,84 @@ def test_chunked_with_content_length_is_refused(client, te):
 def test_json_object_bodies_are_accepted(client):
     assert client.request("POST", "/api/refresh", {})[0] == 200
     assert client.request("POST", "/api/refresh", raw=b" {} ", ctype="application/json; charset=utf-8")[0] == 200
+
+
+def test_daily_schedule_in_status_settings_and_override(env, client):
+    cfg_path = env / "config.toml"
+    cfg_path.write_text(
+        cfg_path.read_text().replace(
+            "[providers.claude]\n", "[providers.claude]\nstop_at = { seven_day = { per_day = 13, max = 99 } }\n"
+        )
+    )
+
+    # Before any recorded snapshot: schedule is reported with unknown effective limit / day.
+    status, _, doc = client.get("/api/settings")
+    assert status == 200
+    by = {s["key"]: s for s in doc["settings"]}
+    s7 = by["providers.claude.stop_at.seven_day"]
+    assert s7["source"] == "config" and s7["value"] is None
+    assert s7["schedule"] == {
+        "per_day": 13.0,
+        "max": 99.0,
+        "pace_target": 91.0,
+        "effective": None,
+        "day": None,
+        "days": 7,
+        "label": "13%/day, max 99%",
+    }
+
+    # Record a Claude reading on day 2 (resets in 5d 12h) with 30% used (>= 26% day-2 limit).
+    def claude_day2(cfg, now):
+        windows = (
+            Window("five_hour", 10.0, now + timedelta(hours=3), "file:test", now),
+            Window("seven_day", 30.0, now + timedelta(days=5, hours=12), "file:test", now),
+        )
+        return ProviderReport("claude", Status.OK, "file:test", observed_at=now, windows=windows)
+
+    client.app.sensors = {**SENSORS, "claude": claude_day2}
+    assert client.request("POST", "/api/refresh", {})[0] == 200
+
+    # /api/status attaches stop_at_schedule on seven_day only.
+    _, _, st = client.get("/api/status")
+    claude_windows = {w["name"]: w for w in by_name(st, "claude")["windows"]}
+    assert "stop_at_schedule" not in claude_windows["five_hour"]
+    assert claude_windows["seven_day"]["stop_at_schedule"] == {
+        "per_day": 13.0,
+        "max": 99.0,
+        "pace_target": 91.0,
+        "effective": 26.0,
+        "day": 2,
+        "days": 7,
+        "label": "13%/day, day 2 of 7",
+    }
+
+    # /api/settings reports today's effective limit and schedule.
+    _, _, doc = client.get("/api/settings")
+    s7 = {s["key"]: s for s in doc["settings"]}["providers.claude.stop_at.seven_day"]
+    assert s7["value"] == 26.0 and s7["source"] == "config" and s7["schedule"]["day"] == 2
+
+    # PATCH sets a fixed number that replaces the schedule.
+    status, _, updated = client.request(
+        "PATCH", "/api/settings", {"key": "providers.claude.stop_at.seven_day", "value": 50}
+    )
+    assert status == 200
+    assert updated == {
+        "key": "providers.claude.stop_at.seven_day",
+        "value": 50.0,
+        "source": "override",
+        "type": "percent",
+    }
+    _, _, st2 = client.get("/api/status")
+    assert "stop_at_schedule" not in {w["name"]: w for w in by_name(st2, "claude")["windows"]}["seven_day"]
+
+    # Audit recorded the schedule before and the fixed number after.
+    _, _, audit = client.get("/api/audit?limit=5")
+    assert json.loads(audit["entries"][0]["old_json"])["schedule"]["day"] == 2
+    assert json.loads(audit["entries"][0]["new_json"]) == {"value": 50.0, "source": "override"}
+
+    # Clearing the override restores the schedule.
+    status, _, cleared = client.request(
+        "PATCH", "/api/settings", {"key": "providers.claude.stop_at.seven_day", "value": None}
+    )
+    assert status == 200 and cleared["source"] == "config" and cleared["value"] == 26.0
+    assert cleared["schedule"]["label"] == "13%/day, day 2 of 7"

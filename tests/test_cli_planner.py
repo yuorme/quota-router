@@ -562,3 +562,68 @@ def test_single_pool_reading_still_needs_a_group(capsys, paths, tmp_path):
     )
     code, out = run(capsys, ["plan", "--role", "c"], paths, {**LIVE, "gemini": gemini_other_pool_only})
     assert code == 2 and "roles.c.candidates[0].group is required" in out.err and "has 1 group(s)" in out.err
+
+
+def test_status_and_plan_json_show_daily_schedule_and_override_replaces_it(capsys, paths, tmp_path):
+    (tmp_path / "config.toml").write_text(
+        "[providers.claude]\nstop_at = { seven_day = { per_day = 13, max = 99 } }\n"
+    )
+    (tmp_path / ".quota-router.toml").write_text(
+        '[roles.c]\nallow_wait = true\ncandidates = [{ provider = "claude", model = "opus", effort = "high" }]\n'
+    )
+
+    def claude_day2(used: float):
+        def sensor(cfg, now):
+            windows = (
+                Window("five_hour", 10.0, now + timedelta(hours=3), "file:test", now),
+                Window("seven_day", used, now + timedelta(days=5, hours=12), "file:test", now),
+            )
+            return ProviderReport("claude", Status.OK, "file:test", observed_at=now, windows=windows)
+
+        return sensor
+
+    # Status shows effective limit and schedule on day 2 (26%).
+    code, out = run(
+        capsys, ["--config", "config.toml", "status", "--provider", "claude"], paths, {"claude": claude_day2(20.0)}
+    )
+    assert code == 0
+    assert "stop_at: claude seven_day = 26% (13%/day, day 2 of 7, max 99%)" in out.out
+
+    # Status with stale reading shows schedule without guessing a day.
+    code, out = run(
+        capsys, ["--config", "config.toml", "status", "--provider", "claude"], paths, {"claude": claude_stale}
+    )
+    assert code == 3
+    assert "stop_at: claude seven_day = 13%/day, max 99% (effective limit unknown: reading is stale)" in out.out
+
+    # Plan JSON shows effective limit & schedule when runnable (20% < 26%) and when waiting (30% >= 26%).
+    code, doc = plan_json(capsys, ["--role", "c"], paths, {"claude": claude_day2(20.0)})
+    assert code == 0 and doc["decision"] == "run"
+    assert doc["considered"][0]["stop_at"] == {
+        "seven_day": {
+            "effective": 26.0,
+            "per_day": 13.0,
+            "max": 99.0,
+            "day": 2,
+            "days": 7,
+            "label": "13%/day, day 2 of 7",
+        }
+    }
+    code, doc = plan_json(capsys, ["--role", "c"], paths, {"claude": claude_day2(30.0)})
+    assert code == 4 and doc["decision"] == "wait"
+    assert doc["wait_until"] == "2026-12-11T07:03:24Z"  # day 3 boundary (+12h), before reset (+5d 12h)
+    assert "stop_at 26% (13%/day, day 2 of 7) until 2026-12-11T07:03:24Z" in doc["considered"][0]["reasons"][0]
+
+    # Override replaces the schedule with a fixed 50% limit.
+    (tmp_path / "overrides.json").write_text(
+        json.dumps({"version": 1, "values": {"providers.claude.stop_at.seven_day": 50}})
+    )
+    code, out = run(
+        capsys, ["--config", "config.toml", "status", "--provider", "claude"], paths, {"claude": claude_day2(30.0)}
+    )
+    assert code == 0
+    assert "stop_at: claude seven_day" not in out.out
+    assert "override: providers.claude.stop_at.seven_day = 50 (overrides.json)" in out.out
+    code, doc = plan_json(capsys, ["--role", "c"], paths, {"claude": claude_day2(30.0)})
+    assert code == 0 and doc["decision"] == "run"
+    assert "stop_at" not in doc["considered"][0]

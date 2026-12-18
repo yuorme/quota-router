@@ -279,7 +279,9 @@ input[type="checkbox"] {
 }
 .window-label { grid-area: label; font-size: 0.9rem; color: var(--ink-2); align-self: start; padding-top: 1px; }
 .window-pct { grid-area: pct; font-weight: 700; }
-.window-reset { grid-area: reset; font-size: 0.8rem; color: var(--muted); }
+.window-reset, .window-meta { grid-area: reset; font-size: 0.8rem; color: var(--muted); }
+.window-stop { color: var(--ink-2); }
+.setting-schedule { font-size: 0.8rem; color: var(--ink-2); }
 .bar {
   grid-area: bar;
   position: relative;

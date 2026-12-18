@@ -245,10 +245,12 @@ function overlayPlugin(list, settings, domain, upcoming) {
           // stop_at guides: dashed horizontal lines in muted ink; nearby stops share a label.
           const ink = cssVar("--ink-2");
           const guides = stopLabels(
-            list.map((s) => ({
-              stop: stopAt(settings, s.provider, s.window),
-              name: `${providerName(s.provider)} ${windowLabel(s.window)}`,
-            })),
+            list
+              .map((s) => ({
+                stop: stopAt(settings, s.provider, s.window),
+                name: `${providerName(s.provider)} ${windowLabel(s.window)}`,
+              }))
+              .filter((g) => g.stop !== null),
             height / dpr / 100,
           );
           for (const stop of guides.lines) {
@@ -451,7 +453,7 @@ function caption(list, upcoming, range, settings) {
     const last = s.points.at(-1);
     const stop = stopAt(settings, s.provider, s.window);
     parts.push(`${seriesName(s)} last read ${pct(last[1])} at ${localDateTime(last[0])}` +
-      (stop <= 100 ? ` (stop at ${stop}%)` : ""));
+      (stop !== null && stop <= 100 ? ` (stop at ${stop}%)` : ""));
     if (s.projection) {
       const hrs = Number(s.projection.basis_hours);
       parts.push(
