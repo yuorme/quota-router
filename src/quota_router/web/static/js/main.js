@@ -4,20 +4,21 @@ import { api } from "./api.js";
 import { localDateTime, localTime, reportError, syncClock, toast } from "./fmt.js";
 import { initHistory, renderHistory } from "./history.js";
 import { initLedger, renderLedger } from "./ledger.js";
-import { renderNow, statusWindow, tickCountdowns } from "./now.js";
+import { renderNow, tickCountdowns } from "./now.js";
 import { initResets, renderResets } from "./resets.js";
 import { makeCommit, renderAudit, renderSettings } from "./settings.js";
 
 // `updating`: plan inputs changed (a setting, a free reset, a refresh) and a fresh status hasn't arrived yet.
-const state = { status: null, settings: null, history: null, range: "7d", updating: false };
+const state = { status: null, history: null, range: "7d", updating: false };
 // Each status load takes a number; only the latest one applies, so an older poll can't overwrite newer plans.
 let statusSeq = 0;
 let historySeq = 0;
+let settingsSeq = 0;
 // Status reads triggered by edits must also wait for another tab's refresh.
 let refreshPhase = null;
 
 function drawNow() {
-  if (state.status) renderNow(state.status, state.settings, state.updating);
+  if (state.status) renderNow(state.status, state.updating);
 }
 
 function setUpdated() {
@@ -32,7 +33,7 @@ function applyStatus(status, settles = true) {
   state.status = status;
   if (settles) state.updating = false;
   syncClock(status.now);
-  if (state.history) renderHistory(state.history, state.settings, status);
+  if (state.history) renderHistory(state.history, status);
   setUpdated();
   drawNow();
 }
@@ -49,12 +50,11 @@ async function loadStatus() {
     document.getElementById("updated").textContent = "Status unavailable";
     reportError(e, "Status");
   }
-  // Wait for any collection first. Settings also work when the history database is unavailable.
   if (mine !== statusSeq) return;
-  await loadSettings(mine, status);
-  if (mine !== statusSeq || !status) return;
-  applyStatus(status, settles);
-  return true;
+  if (status) applyStatus(status, settles);
+  // Start after any in-progress collection, but never wait for the form to render.
+  loadSettings();
+  return Boolean(status);
 }
 
 // A saved setting or free-reset change alters what the planner decides: stop showing the old decisions at once
@@ -73,7 +73,7 @@ async function loadHistory() {
     if (mine !== historySeq) return;
     syncClock(history.now);
     state.history = { ...history, range };
-    renderHistory(state.history, state.settings, state.status);
+    renderHistory(state.history, state.status);
   } catch (e) {
     if (mine === historySeq) reportError(e, "History");
   }
@@ -95,28 +95,13 @@ async function loadAudit() {
   }
 }
 
-async function loadSettings(mine, status) {
+async function loadSettings() {
+  const mine = ++settingsSeq;
   try {
     const data = await api.settings();
-    if (mine !== statusSeq) return;
-    // Resolve the scheduled row from the same snapshot as Now, even across a day boundary.
-    for (const row of data.settings ?? []) {
-      if (!row.schedule) continue;
-      const [, provider, , name] = row.key.split(".");
-      const schedule = statusWindow(status, provider, name)?.stop_at_schedule;
-      if (schedule) {
-        row.schedule = schedule;
-        row.value = schedule.effective;
-      }
-    }
-    // Leave an edit in progress alone on unchanged polls. A rejected edit needs its input reset.
-    if (!status || JSON.stringify(data) !== JSON.stringify(state.settings)) renderSettings(data, commit);
-    state.settings = data;
+    if (mine === settingsSeq) renderSettings(data, commit);
   } catch (e) {
-    if (mine !== statusSeq) return;
-    state.settings = null;
-    document.getElementById("settings-list").textContent = "Settings unavailable";
-    reportError(e, "Settings");
+    if (mine === settingsSeq) reportError(e, "Settings");
   }
 }
 
@@ -129,7 +114,12 @@ async function loadLedger() {
   }
 }
 
-const commit = makeCommit((saved) => Promise.all([loadAudit(), saved ? planInputsChanged() : loadSettings(statusSeq)]));
+const commit = makeCommit((saved) => {
+  ++settingsSeq; // Discard any form read started before the PATCH completed.
+  loadAudit();
+  if (saved) planInputsChanged();
+  else loadSettings();
+});
 
 async function refresh() {
   const btn = document.getElementById("refresh-btn");

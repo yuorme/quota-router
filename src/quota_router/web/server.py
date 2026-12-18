@@ -43,7 +43,7 @@ from ..free_resets import (
 from ..model import SCHEMA_VERSION, ProviderReport, finalize, iso, report_to_dict, unknown
 from ..overrides import OverrideError, schedule_dict, set_override, settings, validate
 from ..planner import plan_to_dict
-from ..policy import PROVIDER_NAMES, SCHEDULE_PROVIDER, SCHEDULE_WINDOW, DailySchedule
+from ..policy import PROVIDER_NAMES, SCHEDULE_PROVIDER, SCHEDULE_WINDOW, DailySchedule, ProviderPolicy, reached
 from ..project import load_project
 from ..sensors import Sensor, collect_at
 from ..sensors._proc import write_private_file
@@ -147,14 +147,18 @@ class App:
         providers = []
         for r in reports:
             doc = report_to_dict(r)
-            policy = cfg.providers.get(r.provider)
-            if policy is not None:
-                for w, w_doc in zip(r.windows, doc["windows"], strict=True):
-                    schedule = policy.schedule_for(w.name)
-                    if schedule is not None:
-                        w_doc["stop_at_schedule"] = schedule_dict(
-                            r.provider, w.name, schedule, {r.provider: r}, now
-                        )
+            policy = cfg.providers.get(r.provider, ProviderPolicy())
+            doc["allow_credits"] = policy.allow_credits
+            for w, w_doc in zip(r.windows, doc["windows"], strict=True):
+                schedule = policy.schedule_for(w.name)
+                if schedule is None:
+                    limit = policy.stop_for(w.name)
+                else:
+                    info = schedule_dict(r.provider, w.name, schedule, {r.provider: r}, now)
+                    w_doc["stop_at_schedule"] = info
+                    limit = info["effective"]
+                w_doc["stop_at"] = limit
+                w_doc["stop_at_reached"] = limit is not None and reached(w.used_percent, limit)
             at = recorded.get(r.provider)
             doc["recorded_at"] = None if at is None else _shown(at)
             providers.append(doc)

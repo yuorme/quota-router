@@ -45,7 +45,7 @@ const LABEL_ROWS = 4;
 let main = null;
 let credits = null;
 let observer = null;
-let current = { data: null, range: "7d", key: ALL, settings: null, status: null };
+let current = { data: null, range: "7d", key: ALL, status: null };
 
 function seriesColor(s) {
   return providerColor(s.provider, s.group);
@@ -142,7 +142,7 @@ function tooltipPlugin(upcoming) {
   };
 }
 
-function overlayPlugin(list, settings, domain, upcoming) {
+function overlayPlugin(list, domain, upcoming) {
   return {
     hooks: {
       // The future (after now) on a faint band under the series.
@@ -247,7 +247,7 @@ function overlayPlugin(list, settings, domain, upcoming) {
           const guides = stopLabels(
             list
               .map((s) => ({
-                stop: stopAt(settings, s.provider, s.window, current.status),
+                stop: s.stop,
                 name: `${providerName(s.provider)} ${windowLabel(s.window)}`,
               }))
               .filter((g) => g.stop !== null),
@@ -311,7 +311,7 @@ function tickLabel(t, domain, step) {
 const dayFmt = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric" });
 const hourFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric" });
 
-function buildMain(node, list, range, settings, domain, upcoming) {
+function buildMain(node, list, range, domain, upcoming) {
   const span = RANGE_SECONDS[range] ?? RANGE_SECONDS["7d"];
   const aligned = list.length ? alignSeries(list) : [[domain.min, domain.max]];
   const series = [
@@ -368,7 +368,7 @@ function buildMain(node, list, range, settings, domain, upcoming) {
     ],
     legend: { show: true, live: true },
     cursor: { drag: { x: false, y: false }, points: { size: 8 } },
-    plugins: [overlayPlugin(list, settings, domain, upcoming), tooltipPlugin(upcoming)],
+    plugins: [overlayPlugin(list, domain, upcoming), tooltipPlugin(upcoming)],
   };
   return new window.uPlot(opts, aligned, node);
 }
@@ -443,7 +443,7 @@ function renderSelectors(all) {
   }
 }
 
-function caption(list, upcoming, range, settings) {
+function caption(list, upcoming, range) {
   const shortRange = range === "5h" || range === "24h";
   const parts = [shortRange
     ? `* The time scale changes at the solid now line. The left shows the past ${range} and the right shows the next 7 days`
@@ -451,7 +451,7 @@ function caption(list, upcoming, range, settings) {
   if (!list.length) parts.push("No readings in this range yet");
   for (const s of list) {
     const last = s.points.at(-1);
-    const stop = stopAt(settings, s.provider, s.window, current.status);
+    const stop = s.stop;
     parts.push(`${seriesName(s)} last read ${pct(last[1])} at ${localDateTime(last[0])}` +
       (stop !== null && stop <= 100 ? ` (stop at ${stop}%)` : ""));
     if (s.projection) {
@@ -491,7 +491,12 @@ function draw() {
     b.setAttribute("aria-checked", String(b.dataset.range === current.range));
   }
   const upcoming = resets.filter((r) => current.key === ALL || seriesKey(r) === current.key);
-  const list = selectSeries(all, current.key).map((s) => {
+  const list = selectSeries(all, current.key).map((series) => {
+    const report = status?.providers?.find((p) => p.provider === series.provider);
+    const reading = report?.windows?.find(
+      (w) => w.name === series.window && (w.group ?? null) === (series.group ?? null),
+    );
+    const s = { ...series, stop: stopAt(reading) };
     // A new status may arrive before the matching history response.
     if (!s.projection) return s;
     const start = parseTime(s.projection.from[0]) / 1000;
@@ -508,8 +513,8 @@ function draw() {
     const pool = list[0] ?? upcoming[0];
     const name = current.key === ALL ? "All quotas" : sourceName(pool.provider, pool.group);
     chartNode.setAttribute("aria-label", `${name}: usage over the last ${current.range} and resets over the next 7 days`);
-    main = buildMain(chartNode, list, current.range, current.settings, domain, upcoming);
-    cap.textContent = caption(list, upcoming, current.range, current.settings);
+    main = buildMain(chartNode, list, current.range, domain, upcoming);
+    cap.textContent = caption(list, upcoming, current.range);
   }
 
   const cr = (data.credits ?? []).find((c) => c.provider === "codex" && (c.points ?? []).length);
@@ -544,10 +549,9 @@ export function initHistory(onRange) {
   return current.range;
 }
 
-export function renderHistory(data, settings, status) {
+export function renderHistory(data, status) {
   current.data = data;
   current.range = data.range;
-  current.settings = settings;
   current.status = status;
   draw();
 }

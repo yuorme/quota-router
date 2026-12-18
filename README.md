@@ -804,7 +804,14 @@ All under `/api/`, JSON in and out, errors as `{"error": "..."}` with a 4xx or 5
 the `X-QR-Token` check returns 403 with an additional `"code": "invalid_page_token"` field.
 
 `POST /api/refresh` returns 429 if a refresh is running. `GET /api/status?after_refresh=1` waits for it to
-finish before reading the store. Plain `GET /api/status` reads immediately. Other endpoints include
+finish before reading the store. Plain `GET /api/status` reads immediately.
+
+Both responses include each provider's effective `allow_credits` and each window's `stop_at` and
+`stop_at_reached`, using the current config and overrides. Scheduled windows also include
+`stop_at_schedule` with the schedule label and day. When the day is unknown, `stop_at` is `null` and
+`stop_at_reached` is false. Now and History use these status fields independently of the Settings form.
+
+Other endpoints include
 `GET /api/history?range=5h|24h|7d|30d`, `GET /api/resets`, `POST /api/free-resets`,
 `POST /api/free-resets/use`, `GET|PATCH /api/settings`, `GET /api/audit?limit=`, `GET|POST /api/ledger`,
 `GET|PATCH|DELETE /api/ledger/<id>`, `GET /api/ledger/rollup?repo=`. Static files are served from `/` (index.html)

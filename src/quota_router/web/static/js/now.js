@@ -20,41 +20,8 @@ import {
   windowLabel,
 } from "./fmt.js";
 
-const DEFAULT_STOP = { five_hour: 95, weekly: 99, seven_day: 99 };
-
-function settingEntry(settings, key) {
-  return settings?.settings?.find((x) => x.key === key);
-}
-
-export function settingValue(settings, key) {
-  const s = settingEntry(settings, key);
-  return s ? s.value : undefined;
-}
-
-export function statusWindow(status, provider, name) {
-  const report = status?.providers?.find((p) => p.provider === provider);
-  return report?.windows?.find((w) => w.name === name);
-}
-
-export function stopInfo(settings, provider, window, w = null) {
-  const s = settingEntry(settings, `providers.${provider}.stop_at.${window}`);
-  // A window without a schedule can mean a fixed override replaced it since the last render.
-  const schedule = w ? w.stop_at_schedule : s?.schedule;
-  if (schedule) {
-    const eff = schedule.effective;
-    return { stop: Number.isFinite(eff) ? eff : null, schedule };
-  }
-  if (s?.schedule) return { stop: null, schedule: null };
-  const fallback = Object.hasOwn(DEFAULT_STOP, window) ? DEFAULT_STOP[window] : 100;
-  return { stop: Number.isFinite(s?.value) ? s.value : fallback, schedule: null };
-}
-
-export function stopAt(settings, provider, window, status) {
-  return stopInfo(settings, provider, window, statusWindow(status, provider, window)).stop;
-}
-
-function allowCredits(settings, provider) {
-  return settingValue(settings, `providers.${provider}.allow_credits`) === true;
+export function stopAt(w) {
+  return Number.isFinite(w?.stop_at) ? w.stop_at : null;
 }
 
 function creditVetoReasons(p) {
@@ -69,9 +36,10 @@ function creditVetoReasons(p) {
   return reasons;
 }
 
-function windowRow(p, w, settings) {
+function windowRow(p, w) {
   const used = Number(w.used_percent);
-  const { stop, schedule } = stopInfo(settings, p.provider, w.name, w);
+  const stop = stopAt(w);
+  const schedule = w.stop_at_schedule;
   const fill = el("span", { class: "bar-fill" });
   fill.style.width = `${Math.max(0, Math.min(100, used))}%`;
   const bar = el(
@@ -119,7 +87,7 @@ function windowRow(p, w, settings) {
   );
 }
 
-function providerBlock(p, settings) {
+function providerBlock(p) {
   const head = el(
     "div",
     { class: "provider-head" },
@@ -132,23 +100,18 @@ function providerBlock(p, settings) {
   }
   const veto = creditVetoReasons(p);
   if (veto.length) {
-    if (allowCredits(settings, p.provider)) {
+    if (p.allow_credits === true) {
       head.append(el("span", { class: "badge", text: "on credits", attrs: { title: veto.join("; ") } }));
     } else {
       head.append(el("span", { class: "badge badge-critical", text: "veto", attrs: { title: veto.join("; ") } }));
     }
-  } else if (
-    (p.windows ?? []).some((w) => {
-      const { stop } = stopInfo(settings, p.provider, w.name, w);
-      return stop !== null && Number(w.used_percent) >= stop;
-    })
-  ) {
+  } else if ((p.windows ?? []).some((w) => w.stop_at_reached === true)) {
     head.append(badge("at stop_at", "warn"));
   }
 
   const block = el("article", { class: "provider", attrs: { "aria-label": providerName(p.provider) } }, head);
   if (p.reason) block.append(el("p", { class: "provider-reason", text: providerReasonLabel(p.reason) }));
-  if (veto.length && !allowCredits(settings, p.provider)) {
+  if (veto.length && p.allow_credits !== true) {
     block.append(el("p", { class: "provider-reason", text: `Veto: ${veto.join("; ")}.` }));
   }
   if (p.credits) {
@@ -179,7 +142,7 @@ function providerBlock(p, settings) {
     if (showPools && g.name) {
       block.append(el("p", { class: "pool-name" }, swatch(p.provider, g.name), groupName(p.provider, g.name)));
     }
-    for (const w of g.windows) block.append(windowRow(p, w, settings));
+    for (const w of g.windows) block.append(windowRow(p, w));
   }
   if (p.observed_at) {
     block.append(el("p", { class: "small muted", text: `Read ${localDateTime(p.observed_at)} · ${p.source ?? ""}` }));
@@ -241,9 +204,9 @@ function planItem(plan, updating) {
 }
 
 // `updating`: plan inputs changed and a fresh status is on its way, so plans show "updating…", not a decision.
-export function renderNow(status, settings, updating = false) {
+export function renderNow(status, updating = false) {
   const box = document.getElementById("now-providers");
-  box.replaceChildren(...(status.providers ?? []).map((p) => providerBlock(p, settings)));
+  box.replaceChildren(...(status.providers ?? []).map(providerBlock));
   if (!(status.providers ?? []).length) box.append(el("p", { class: "empty", text: "No readings recorded yet." }));
 
   const plansEl = document.getElementById("plans");
