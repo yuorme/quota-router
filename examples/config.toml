@@ -11,7 +11,8 @@ max_age_seconds = 900
 orchestrator = true
 orchestrator_floor = { window = "five_hour", reserve = 20 }
 # stop_at defaults: 95 for five_hour, 99 for weekly and seven_day, 100 for any other window. Set a window here
-# only to change it; a window you set must be in the reading, or jobs hold.
+# only to change it; a window you set must be in the reading, or jobs hold. Claude's seven_day also accepts a
+# daily-step schedule: stop_at = { seven_day = { per_day = 13, max = 99 } }.
 max_concurrent = 2
 
 [providers.codex]
