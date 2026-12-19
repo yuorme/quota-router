@@ -366,6 +366,7 @@ input[type="checkbox"] {
 .segmented button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
 .control-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; }
 #history-windows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#history-windows button:focus-visible { outline: 3px solid currentColor; outline-offset: -5px; }
 
 .chart-fig { margin: 0; }
 .chart { width: 100%; min-height: 240px; }

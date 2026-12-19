@@ -486,6 +486,9 @@ function draw() {
   const creditsNode = document.getElementById("credits-chart");
   chartNode.replaceChildren();
   creditsNode.replaceChildren();
+  for (const b of document.querySelectorAll("#history-windows [data-window]")) {
+    b.setAttribute("aria-pressed", String(Boolean(current.windows[b.dataset.window])));
+  }
   if (!data || !window.uPlot) {
     chartNode.append(el("div", { class: "chart-empty", text: data ? "Chart library failed to load." : "Loading…" }));
     return;
@@ -499,12 +502,10 @@ function draw() {
   for (const b of document.querySelectorAll("#history-ranges [data-range]")) {
     b.setAttribute("aria-checked", String(b.dataset.range === current.range));
   }
-  for (const b of document.querySelectorAll("#history-windows [data-window]")) {
-    b.setAttribute("aria-pressed", String(Boolean(current.windows[b.dataset.window])));
-  }
   const upcoming = resets.filter((r) =>
     (current.key === ALL || seriesKey(r) === current.key) && windowShown(r.window));
-  const list = selectSeries(all, current.key).filter((s) => windowShown(s.window)).map((series) => {
+  const selected = selectSeries(all, current.key);
+  const list = selected.filter((s) => windowShown(s.window)).map((series) => {
     const report = status?.providers?.find((p) => p.provider === series.provider);
     const reading = report?.windows?.find(
       (w) => w.name === series.window && (w.group ?? null) === (series.group ?? null),
@@ -521,7 +522,11 @@ function draw() {
   });
   if (!list.length && !upcoming.length) {
     const none = !current.windows["5h"] && !current.windows["7d"];
-    const text = none ? "Turn on 5H or 7D to show usage." : "No readings in this range yet.";
+    const hidden = none ? "5H and 7D are hidden" : current.windows["5h"] ? "7D is hidden" : "5H is hidden";
+    const text = none || selected.length
+      ? `${hidden}. Turn on a hidden window to show usage.`
+      : "No readings in this range yet.";
+    chartNode.setAttribute("aria-label", text);
     chartNode.append(el("div", { class: "chart-empty", text }));
     cap.textContent = "";
   } else {

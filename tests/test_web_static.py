@@ -1422,6 +1422,7 @@ def test_history_window_toggles_default_to_7d_and_govern_every_pools_lines(tmp_p
           pressed: pressed(),
         }});
         out.none = empty();
+        out.emptyLabel = byId("history-chart").getAttribute("aria-label");
         poll();  // A status poll redraws with the same choice.
         await flush();
         out.polled = empty();
@@ -1470,13 +1471,52 @@ def test_history_window_toggles_default_to_7d_and_govern_every_pools_lines(tmp_p
     assert not any("at reset" in label or "7D" in label for label in five["labels"])
     assert "7D" not in five["caption"] and "Projection" not in five["caption"]
 
+    assert out["emptyLabel"] == out["none"]["text"]
     for view in (out["none"], out["polled"]):
         assert view == {
             "built": False,
-            "text": "Turn on 5H or 7D to show usage.",
+            "text": "5H and 7D are hidden. Turn on a hidden window to show usage.",
             "caption": "",
             "pressed": {"7d": "false", "5h": "false"},
         }
+
+
+def test_history_window_toggles_while_loading_and_when_all_readings_are_hidden(tmp_path: Path) -> None:
+    history = (DEMO / "history-7d.json").read_text(encoding="utf-8")
+    out = run_chart_page(
+        tmp_path,
+        f"""
+        const pending = held();
+        routes["GET /api/history"] = () => pending.promise;
+        await loadPage();
+        await toggleWindow("5h");
+        out.both = pressed();
+        await toggleWindow("7d");
+        out.fiveOnly = pressed();
+        pending.release({history});
+        await flush();
+        const chips = byId("history-providers").childNodes;
+        await chips.find((c) => c.textContent === "Codex").fire("click");
+        const chart = byId("history-chart");
+        out.text = chart.textContent;
+        out.label = chart.getAttribute("aria-label");
+        """,
+    )
+    assert out["both"] == {"7d": "true", "5h": "true"}
+    assert out["fiveOnly"] == {"7d": "false", "5h": "true"}
+    assert out["label"] == out["text"] == "7D is hidden. Turn on a hidden window to show usage."
+
+
+def test_history_window_keyboard_focus_stays_inside_each_button_in_both_themes() -> None:
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    focus = re.search(r"#history-windows button:focus-visible\s*\{([^}]+)\}", css)
+    assert focus
+    assert "outline: 3px solid currentColor;" in focus[1]
+    assert "outline-offset: -5px;" in focus[1]
+    for block in css.split("@media (prefers-color-scheme: dark)", 1):
+        tokens = dict(re.findall(r"(--[\w-]+): (#[0-9a-fA-F]{6});", block))
+        assert _contrast(tokens["--ink"], tokens["--surface"]) >= 3
+        assert _contrast(tokens["--accent-ink"], tokens["--accent"]) >= 3
 
 
 def test_history_window_toggles_are_text_buttons_with_7d_pressed() -> None:
