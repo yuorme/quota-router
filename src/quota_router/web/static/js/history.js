@@ -45,10 +45,18 @@ const LABEL_ROWS = 4;
 let main = null;
 let credits = null;
 let observer = null;
-let current = { data: null, range: "7d", key: ALL, status: null };
+let current = { data: null, range: "7d", key: ALL, status: null, windows: { "5h": false, "7d": true } };
 
+// The 7D toggle governs the weekly windows and the 5H toggle the five-hour one. Any other window has no toggle.
+function windowShown(w) {
+  if (isLongWindow(w)) return current.windows["7d"];
+  if (w === "five_hour") return current.windows["5h"];
+  return true;
+}
+
+// A five-hour window draws in a lighter shade of its pool's hue; the 7D lines keep the pool color.
 function seriesColor(s) {
-  return providerColor(s.provider, s.group);
+  return providerColor(s.provider, s.group, s.window === "five_hour");
 }
 
 function seriesName(s) {
@@ -134,7 +142,8 @@ function tooltipPlugin(upcoming) {
           const hits = x >= 0 ? upcoming.filter((r) => Math.abs(u.valToPos(r.t, "x") - x) <= 8) : [];
           tip.hidden = !hits.length;
           if (!hits.length) return;
-          tip.replaceChildren(...hits.map((r) => el("div", {}, swatch(r.provider, r.group), resetText(r))));
+          tip.replaceChildren(...hits.map((r) =>
+            el("div", {}, swatch(r.provider, r.group, r.window === "five_hour"), resetText(r))));
           tip.style.left = `${Math.max(0, Math.min(x + 6, u.over.clientWidth - tip.offsetWidth))}px`;
         },
       ],
@@ -234,7 +243,7 @@ function overlayPlugin(list, domain, upcoming) {
             ctx.fillRect(b.left, y, b.right - b.left, h);
             // The color chip sits on the side nearest the line.
             const flipped = b.right <= u.valToPos(r.t, "x", true);
-            ctx.fillStyle = providerColor(r.provider, r.group);
+            ctx.fillStyle = seriesColor(r);
             ctx.fillRect(flipped ? b.right - 9 * dpr : b.left + 3 * dpr, y + 3 * dpr, 6 * dpr, h - 6 * dpr);
             ctx.fillStyle = cssVar("--ink-2");
             ctx.textAlign = "left";
@@ -477,6 +486,9 @@ function draw() {
   const creditsNode = document.getElementById("credits-chart");
   chartNode.replaceChildren();
   creditsNode.replaceChildren();
+  for (const b of document.querySelectorAll("#history-windows [data-window]")) {
+    b.setAttribute("aria-pressed", String(Boolean(current.windows[b.dataset.window])));
+  }
   if (!data || !window.uPlot) {
     chartNode.append(el("div", { class: "chart-empty", text: data ? "Chart library failed to load." : "Loading…" }));
     return;
@@ -490,8 +502,10 @@ function draw() {
   for (const b of document.querySelectorAll("#history-ranges [data-range]")) {
     b.setAttribute("aria-checked", String(b.dataset.range === current.range));
   }
-  const upcoming = resets.filter((r) => current.key === ALL || seriesKey(r) === current.key);
-  const list = selectSeries(all, current.key).map((series) => {
+  const upcoming = resets.filter((r) =>
+    (current.key === ALL || seriesKey(r) === current.key) && windowShown(r.window));
+  const selected = selectSeries(all, current.key);
+  const list = selected.filter((s) => windowShown(s.window)).map((series) => {
     const report = status?.providers?.find((p) => p.provider === series.provider);
     const reading = report?.windows?.find(
       (w) => w.name === series.window && (w.group ?? null) === (series.group ?? null),
@@ -507,7 +521,13 @@ function draw() {
     return start < end && matches ? s : { ...s, projection: null };
   });
   if (!list.length && !upcoming.length) {
-    chartNode.append(el("div", { class: "chart-empty", text: "No readings in this range yet." }));
+    const none = !current.windows["5h"] && !current.windows["7d"];
+    const hidden = none ? "5H and 7D are hidden" : current.windows["5h"] ? "7D is hidden" : "5H is hidden";
+    const text = none || selected.length
+      ? `${hidden}. Turn on a hidden window to show usage.`
+      : "No readings in this range yet.";
+    chartNode.setAttribute("aria-label", text);
+    chartNode.append(el("div", { class: "chart-empty", text }));
     cap.textContent = "";
   } else {
     const pool = list[0] ?? upcoming[0];
@@ -538,6 +558,14 @@ function resize() {
 export function initHistory(onRange) {
   for (const b of document.querySelectorAll("#history-ranges [data-range]")) {
     b.addEventListener("click", () => onRange(b.dataset.range));
+  }
+  for (const b of document.querySelectorAll("#history-windows [data-window]")) {
+    b.addEventListener("click", () => {
+      const w = b.dataset.window;
+      if (!Object.hasOwn(current.windows, w)) return;
+      current.windows[w] = !current.windows[w];
+      draw();
+    });
   }
   let pending = 0;
   observer = new ResizeObserver(() => {

@@ -558,7 +558,7 @@ def test_antigravity_pools_have_dashboard_names_only(tmp_path: Path) -> None:
     assert out["colorTokens"] == ["--c-other", "--c-gemini"]
     css = (STATIC / "app.css").read_text(encoding="utf-8")
     assert css.count("--c-agy-claude:") == 2  # light and dark
-    assert ".p-agy-claude { --pc: var(--c-agy-claude); }" in css
+    assert ".p-agy-claude { --pc: var(--c-agy-claude); --pc-5h: var(--c-agy-claude-5h); }" in css
 
 
 # --- the whole page (main.js and its sections) on a small fake DOM, with fetch answered per route ------------
@@ -1245,6 +1245,17 @@ globalThis.uPlot = class {
   setSize() {}
 };
 const usagePlot = () => plots.findLast((p) => p.node === byId("history-chart"));
+// The window toggles, as index.html has them: 7D on, 5H off until the page says otherwise.
+const windowButtons = Object.fromEntries(["7d", "5h"].map((w) => {
+  const button = new FakeElement("button");
+  button.setAttribute("data-window", w);
+  button.dataset.window = w;
+  byId("history-windows").append(button);
+  return [w, button];
+}));
+const toggleWindow = (w) => windowButtons[w].fire("click");
+const pressed = () => Object.fromEntries(
+  Object.entries(windowButtons).map(([w, b]) => [w, b.getAttribute("aria-pressed")]));
 const rangeButton = (range) => {
   const button = new FakeElement("button");
   button.setAttribute("data-range", range);
@@ -1293,9 +1304,11 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
         const data = {history};
         routes["GET /api/history"] = () => data;
         await loadPage();
+        out.defaultLabels = usagePlot().opts.series.slice(1).map((s) => s.label);
+        await toggleWindow("5h");  // #52: 5H starts hidden; the checks below cover every window.
         const chips = byId("history-providers").childNodes;
         out.chips = chips.map((c) => [c.textContent, c.getAttribute("aria-checked")]);
-        const main = plots.find((p) => p.opts.series[1].label !== "Balance");
+        const main = usagePlot();
         const now = Date.parse(data.now) / 1000;
         const x = main.opts.scales.x;
         out.range = x.range().map((t) => t - now);
@@ -1307,6 +1320,7 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
         const {{ paths, labels, u: {{ bbox }} }} = canvas(main, 1000);
         out.stopLabels = labels.filter((label) => label.startsWith("stop ")).join(" ");
         out.shortStroke = main.opts.series.find((s) => s.label === "AGY-Claude 5H").stroke;
+        out.longStroke = main.opts.series.find((s) => s.label === "AGY-Claude 7D").stroke;
         const lines = paths.filter((p) => p.path.length === 2 && p.path[0][0] === p.path[1][0])
           .map((p) => ({{ px: p.path[0][0], color: p.color, dashed: p.dash.length > 0 }}));
         const nowPx = x.fwd(now) * bbox.width;
@@ -1329,6 +1343,7 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
         ["AGY-Gemini", "false"],
         ["AGY-Claude", "false"],
     ]
+    assert out["defaultLabels"] == ["Claude 7D", "Codex 7D", "AGY-Gemini 7D", "AGY-Claude 7D"]
     assert out["range"] == [-7 * 86400, 7 * 86400]
     assert out["labels"] == [
         "Claude 7D",
@@ -1340,14 +1355,15 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
         "AGY-Claude 5H",
     ]
     assert out["ariaLabel"] == "All quotas: usage over the last 7d and resets over the next 7 days"
-    assert out["shortStroke"] == "#47418c"  # opaque 5H trace in the light-theme pool color
+    assert out["shortStroke"] == "#665fb5"  # opaque 5H trace in the pool's lighter light-theme shade (#52)
+    assert out["longStroke"] == "#47418c"  # the 7D trace keeps the pool color
     assert all(name in out["stopLabels"] for name in ("Claude 7D", "Codex 7D", "AGY 5H"))
     assert out["nowLine"] == [["#0b0b0b", False]]  # "now" is marked by a solid ink line
-    # Each window's reported reset: seconds after now, its series' color, dashed.
+    # Each window's reported reset: seconds after now, its series' color (5H in the lighter shade), dashed.
     assert out["future"] == [
-        [4200, "#47418c", True],  # AGY-Claude 5H, 21:10
-        [7200, "#eb6834", True],  # Claude 5H, 22:00
-        [13250, "#2a78d6", True],  # AGY-Gemini 5H, 23:40:50
+        [4200, "#665fb5", True],  # AGY-Claude 5H, 21:10
+        [7200, "#f19875", True],  # Claude 5H, 22:00
+        [13250, "#669ee2", True],  # AGY-Gemini 5H, 23:40:50
         [159413, "#1baf7a", True],  # Codex weekly
         [195000, "#47418c", True],  # AGY-Claude weekly
         [219600, "#eb6834", True],  # Claude 7D
@@ -1356,6 +1372,201 @@ def test_history_chart_shows_all_quotas_now_and_reset_lines_in_series_colors(tmp
     assert "AGY-Gemini 7D last read 40%" in out["caption"] and "AGY-Claude 5H last read 6%" in out["caption"]
     assert "Gemini Models" not in out["caption"] and "Dashed vertical lines mark the resets" in out["caption"]
     assert out["narrowed"] == ["7D", "5H"] and out["narrowedChecked"] == ["AGY-Claude"]
+
+
+def test_history_window_toggles_default_to_7d_and_govern_every_pools_lines(tmp_path: Path) -> None:
+    # #52: 7D on and 5H off by default for every pool. Each toggle shows or hides its windows' traces, reset lines,
+    # projections, stop guides and caption lines, and the legend (uPlot's, from the series) follows.
+    history = (DEMO / "history-7d.json").read_text(encoding="utf-8")
+    out = run_chart_page(
+        tmp_path,
+        f"""
+        routes["GET /api/status"] = () => ({json.dumps(load("status.json"))});
+        const data = {history};
+        routes["GET /api/history"] = () => data;
+        await loadPage();
+        const now = Date.parse(data.now) / 1000;
+        const read = () => {{
+          const plot = usagePlot();
+          const x = plot.opts.scales.x;
+          const {{ paths, labels, hooks, u }} = canvas(plot, 1000);
+          const nowPx = x.fwd(now) * 1000;
+          const resets = paths.filter((p) => p.dash.length && p.path.length === 2 && p.path[0][0] === p.path[1][0]
+            && p.path[0][0] > nowPx + 1e-6).map((p) => [Math.round(x.bwd(p.path[0][0] / 1000)) - now, p.color]);
+          // Hover the AGY-Claude 5H reset (21:10) and read the tooltip swatches' classes.
+          hooks("ready");
+          u.cursor.left = x.fwd(now + 4200) * 1000;
+          hooks("setCursor");
+          const tip = u.over.childNodes[0];
+          return {{
+            pressed: pressed(),
+            series: plot.opts.series.slice(1).map((s) => [s.label, s.stroke]),
+            resets,
+            labels,
+            tip: tip.hidden ? [] : tip.childNodes.map((row) => [row.childNodes[0].className, row.textContent]),
+            caption: byId("history-caption").textContent,
+          }};
+        }};
+        out.initial = read();
+        await toggleWindow("5h");
+        out.both = read();
+        await toggleWindow("7d");
+        out.fiveOnly = read();
+        const usagePlots = () => plots.filter((p) => p.node === byId("history-chart")).length;
+        const built = usagePlots();
+        await toggleWindow("5h");
+        const empty = () => ({{
+          built: usagePlots() > built,
+          text: byId("history-chart").textContent,
+          caption: byId("history-caption").textContent,
+          pressed: pressed(),
+        }});
+        out.none = empty();
+        out.emptyLabel = byId("history-chart").getAttribute("aria-label");
+        poll();  // A status poll redraws with the same choice.
+        await flush();
+        out.polled = empty();
+        """,
+    )
+    initial, both, five = out["initial"], out["both"], out["fiveOnly"]
+    long_resets = [[159413, "#1baf7a"], [195000, "#47418c"], [219600, "#eb6834"], [297650, "#2a78d6"]]
+    short_resets = [[4200, "#665fb5"], [7200, "#f19875"], [13250, "#669ee2"]]
+
+    assert initial["pressed"] == {"7d": "true", "5h": "false"}
+    assert initial["series"] == [
+        ["Claude 7D", "#eb6834"],
+        ["Codex 7D", "#1baf7a"],
+        ["AGY-Gemini 7D", "#2a78d6"],
+        ["AGY-Claude 7D", "#47418c"],
+    ]
+    assert initial["resets"] == long_resets and initial["tip"] == []
+    assert "74% at reset" in initial["labels"]  # Claude 7D's projection
+    assert not any("5H" in label for label in initial["labels"])  # no 5H reset label or stop guide
+    assert "5H" not in initial["caption"] and "Projection (display only)" in initial["caption"]
+
+    assert both["pressed"] == {"7d": "true", "5h": "true"}
+    assert both["series"] == [
+        ["Claude 7D", "#eb6834"],
+        ["Claude 5H", "#f19875"],
+        ["Codex 7D", "#1baf7a"],
+        ["AGY-Gemini 7D", "#2a78d6"],
+        ["AGY-Gemini 5H", "#669ee2"],
+        ["AGY-Claude 7D", "#47418c"],
+        ["AGY-Claude 5H", "#665fb5"],
+    ]
+    assert sorted(both["resets"]) == sorted(long_resets + short_resets)
+    # The three 5H resets sit within the hover radius at this width; each swatch takes its pool's 5H shade.
+    assert [row[0] for row in both["tip"]] == [
+        "swatch p-agy-claude swatch-5h",
+        "swatch p-claude swatch-5h",
+        "swatch p-gemini swatch-5h",
+    ]
+    names = ["AGY-Claude 5H ", "Claude 5H ", "AGY-Gemini 5H "]
+    assert [row[1].startswith(name) for row, name in zip(both["tip"], names, strict=True)] == [True] * 3
+    assert "AGY-Claude 5H last read 6%" in both["caption"] and "AGY-Claude 7D last read 66%" in both["caption"]
+
+    assert five["pressed"] == {"7d": "false", "5h": "true"}
+    assert five["series"] == [["Claude 5H", "#f19875"], ["AGY-Gemini 5H", "#669ee2"], ["AGY-Claude 5H", "#665fb5"]]
+    assert five["resets"] == short_resets
+    assert not any("at reset" in label or "7D" in label for label in five["labels"])
+    assert "7D" not in five["caption"] and "Projection" not in five["caption"]
+
+    assert out["emptyLabel"] == out["none"]["text"]
+    for view in (out["none"], out["polled"]):
+        assert view == {
+            "built": False,
+            "text": "5H and 7D are hidden. Turn on a hidden window to show usage.",
+            "caption": "",
+            "pressed": {"7d": "false", "5h": "false"},
+        }
+
+
+def test_history_window_toggles_while_loading_and_when_all_readings_are_hidden(tmp_path: Path) -> None:
+    history = (DEMO / "history-7d.json").read_text(encoding="utf-8")
+    out = run_chart_page(
+        tmp_path,
+        f"""
+        const pending = held();
+        routes["GET /api/history"] = () => pending.promise;
+        await loadPage();
+        await toggleWindow("5h");
+        out.both = pressed();
+        await toggleWindow("7d");
+        out.fiveOnly = pressed();
+        pending.release({history});
+        await flush();
+        const chips = byId("history-providers").childNodes;
+        await chips.find((c) => c.textContent === "Codex").fire("click");
+        const chart = byId("history-chart");
+        out.text = chart.textContent;
+        out.label = chart.getAttribute("aria-label");
+        """,
+    )
+    assert out["both"] == {"7d": "true", "5h": "true"}
+    assert out["fiveOnly"] == {"7d": "false", "5h": "true"}
+    assert out["label"] == out["text"] == "7D is hidden. Turn on a hidden window to show usage."
+
+
+def test_history_window_keyboard_focus_stays_inside_each_button_in_both_themes() -> None:
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    focus = re.search(r"#history-windows button:focus-visible\s*\{([^}]+)\}", css)
+    assert focus
+    assert "outline: 3px solid currentColor;" in focus[1]
+    assert "outline-offset: -5px;" in focus[1]
+    for block in css.split("@media (prefers-color-scheme: dark)", 1):
+        tokens = dict(re.findall(r"(--[\w-]+): (#[0-9a-fA-F]{6});", block))
+        assert _contrast(tokens["--ink"], tokens["--surface"]) >= 3
+        assert _contrast(tokens["--accent-ink"], tokens["--accent"]) >= 3
+
+
+def test_history_window_toggles_are_text_buttons_with_7d_pressed() -> None:
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    group = re.search(r'<div class="segmented" id="history-windows" role="group"[^>]*>(.*?)</div>', html, re.S)
+    assert group, "window toggle group"
+    button = r'<button type="button" data-window="(\w+)" aria-pressed="(\w+)">([^<]+)</button>'
+    buttons = re.findall(button, group[1])
+    assert buttons == [("7d", "true", "7D"), ("5h", "false", "5H")]
+
+
+def _hex_rgb(color: str) -> tuple[float, float, float]:
+    return tuple(int(color[i : i + 2], 16) / 255 for i in (1, 3, 5))
+
+
+def _contrast(a: str, b: str) -> float:
+    def luminance(color: str) -> float:
+        lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in _hex_rgb(color)]
+        return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def test_five_hour_shades_are_lighter_same_hue_and_readable_in_both_themes() -> None:
+    # #52: each pool's 5H line is a lighter shade of its 7D hue, distinct from it and readable on the card, in both
+    # themes; the 7D (pool) colors are unchanged.
+    import colorsys
+
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    light, rest = css.split("@media (prefers-color-scheme: dark)", 1)
+    dark = rest.split("\n}\n", 1)[0]
+    pools = {
+        "light": {"claude": "#eb6834", "codex": "#1baf7a", "gemini": "#2a78d6", "agy-claude": "#47418c"},
+        "dark": {"claude": "#d95926", "codex": "#199e70", "gemini": "#3987e5", "agy-claude": "#86b6ef"},
+    }
+    for theme, block in (("light", light), ("dark", dark)):
+        tokens = dict(re.findall(r"(--[\w-]+): (#[0-9a-fA-F]{6});", block))
+        surface = tokens["--surface"]
+        for key in ("claude", "codex", "gemini", "agy-claude", "other"):
+            base, short = tokens[f"--c-{key}"], tokens[f"--c-{key}-5h"]
+            if key in pools[theme]:
+                assert base == pools[theme][key], (theme, key)
+            h0, l0, _ = colorsys.rgb_to_hls(*_hex_rgb(base))
+            h1, l1, _ = colorsys.rgb_to_hls(*_hex_rgb(short))
+            hue_gap = abs(h1 - h0) * 360
+            assert min(hue_gap, 360 - hue_gap) < 3, (theme, key)  # same hue, up to hex rounding
+            assert l1 >= l0 + 0.06, (theme, key)  # lighter
+            assert _contrast(short, base) >= 1.3, (theme, key)  # tells apart from the 7D line
+            assert _contrast(short, surface) >= 2.0, (theme, key)  # still reads against the card
 
 
 def test_history_staggered_samples_preserve_real_gaps(tmp_path: Path) -> None:
@@ -1400,6 +1611,7 @@ def test_history_resets_follow_latest_windows_outside_lookback(tmp_path: Path) -
           {provider: "claude", window: "five_hour", points: [[NOW, 9]], current_reset: "2026-12-10T22:00:00Z"},
         ]});
         await loadPage();
+        await toggleWindow("5h");
         await short.fire("click");
         await flush();
         const caption = () => byId("history-caption").textContent;
@@ -1431,6 +1643,7 @@ def test_history_poll_advances_now_and_replaces_reset_markers(tmp_path: Path) ->
         routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
           points: [[NOW, 10]], current_reset: "2026-12-10T21:00:00Z"}]});
         await loadPage();
+        await toggleWindow("5h");
         function times() {
           const plot = usagePlot();
           const {paths} = canvas(plot);
@@ -1462,6 +1675,7 @@ def test_history_projection_crosses_now_at_time_interpolated_usage(tmp_path: Pat
         routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
           points: [from], current_reset: to[0], projection: {from, to, basis_hours: 1}}]});
         await loadPage();
+        await toggleWindow("5h");
         await short.fire("click");
         await flush();
         const plot = usagePlot();
@@ -1492,6 +1706,7 @@ def test_history_coincident_and_nearby_resets_share_tooltip_and_interleave_color
           .map((w) => ({...w, window: w.name, points: [[NOW,w.used_percent]], current_reset: w.resets_at}));
         routes["GET /api/history"] = () => ({now: NOW, series});
         await loadPage();
+        await toggleWindow("5h");
         const plot = usagePlot();
         const {paths, hooks, u} = canvas(plot);
         const x = u.valToPos(Date.parse(deadline)/1000, "x");
@@ -1504,7 +1719,8 @@ def test_history_coincident_and_nearby_resets_share_tooltip_and_interleave_color
         """,
     )
     marks = out["marks"]
-    assert [p[0] for p in marks] == ["#2a78d6", "#47418c", "#eb6834"]
+    # Five-hour resets draw in each pool's lighter 5H shade (#52).
+    assert [p[0] for p in marks] == ["#669ee2", "#665fb5", "#f19875"]
     assert marks[0][1] == marks[1][1] == 0 and 0 < marks[2][1] < 1
     # Check the painted dash phases at their true coordinates, including at least one exclusive pixel per stroke.
     phases = [{y for y in range(100) if (y + offset) % sum(dash) < dash[0]} for _, _, dash, offset in marks]
@@ -1565,6 +1781,7 @@ def test_fractional_reset_keeps_projection_only_for_matching_history_second(tmp_
         routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
           points: [from], projection: {from, to, basis_hours: 1}}]});
         await loadPage();
+        await toggleWindow("5h");
         const shown = () => ({
           line: canvas(usagePlot()).paths.some((p) => p.path[0][1] === 80 && p.path.at(-1)[1] === 20),
           caption: byId("history-caption").textContent.includes("reaches 80% at its reset"),
@@ -1592,6 +1809,7 @@ def test_new_history_after_failed_status_poll_advances_chart_time(tmp_path: Path
         routes["GET /api/history"] = () => ({now: at, series: [{provider: "claude",
           window: "five_hour", points: [[at, 10]]}]});
         await loadPage();
+        await toggleWindow("5h");
         routes["GET /api/status"] = () => ({httpStatus: 503, error: "unavailable"});
         at = "2026-12-10T22:00:00Z";
         poll();
@@ -1618,6 +1836,7 @@ def test_history_omits_projection_when_endpoints_serialize_to_same_second(tmp_pa
         routes["GET /api/history"] = () => ({now: NOW, series: [{provider: "claude", window: "five_hour",
           points: [from], projection: {from, to, basis_hours: 1}}]});
         await loadPage();
+        await toggleWindow("5h");
         const {paths, labels} = canvas(usagePlot());
         out.finite = paths.every((p) => p.path.every((point) => point.every(Number.isFinite)));
         out.labels = labels;

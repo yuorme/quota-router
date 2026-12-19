@@ -46,11 +46,17 @@
     </div>
     <div class="controls">
       <div class="chips" id="history-providers" role="radiogroup" aria-label="Quotas"></div>
-      <div class="segmented" id="history-ranges" role="radiogroup" aria-label="Past range">
-        <button type="button" role="radio" data-range="5h" aria-checked="false">5h</button>
-        <button type="button" role="radio" data-range="24h" aria-checked="false">24h</button>
-        <button type="button" role="radio" data-range="7d" aria-checked="true">7d</button>
-        <button type="button" role="radio" data-range="30d" aria-checked="false">30d</button>
+      <div class="control-row">
+        <div class="segmented" id="history-ranges" role="radiogroup" aria-label="Past range">
+          <button type="button" role="radio" data-range="5h" aria-checked="false">5h</button>
+          <button type="button" role="radio" data-range="24h" aria-checked="false">24h</button>
+          <button type="button" role="radio" data-range="7d" aria-checked="true">7d</button>
+          <button type="button" role="radio" data-range="30d" aria-checked="false">30d</button>
+        </div>
+        <div class="segmented" id="history-windows" role="group" aria-label="Windows shown">
+          <button type="button" data-window="7d" aria-pressed="true">7D</button>
+          <button type="button" data-window="5h" aria-pressed="false">5H</button>
+        </div>
       </div>
     </div>
     <figure class="chart-fig">

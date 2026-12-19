@@ -676,7 +676,9 @@ replaced atomically through a private temporary file. A duplicate key in the inv
 
 A local page with five cards: **Now** (every window's usage, reset countdown, credits and each role's current
 plan), **Usage history** (every quota on one chart by default, narrowable to one pool, with observed resets, a
-projection, a "now" line and the next 7 days' window resets as dashed lines in each series' color), **Free resets**
+projection, a "now" line and the next 7 days' window resets as dashed lines in each series' color; 7D and 5H
+toggles show each window kind for every pool, 7D on and 5H off by default, and 5H lines use a lighter shade of
+the pool's color), **Free resets**
 (the inventory and its add and use forms), **Settings** (the editable overrides and their audit trail) and **Cost
 ledger** (per-PR cost, rounds and blockers). The page shows Antigravity (`gemini`) as AGY and its pools as
 AGY-Gemini (`Gemini Models`) and AGY-Claude (`Claude and GPT models`); ids, the JSON API, the CLI and stored data

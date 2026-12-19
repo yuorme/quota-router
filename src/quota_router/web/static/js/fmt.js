@@ -81,9 +81,11 @@ export function providerClass(p, group = null) {
   return `p-${colorKey(p, group)}`;
 }
 
-export function providerColor(p, group = null) {
+// `light` picks the pool's lighter shade of the same hue (five-hour windows), falling back to the pool color.
+export function providerColor(p, group = null, light = false) {
   const css = getComputedStyle(document.documentElement);
-  const v = css.getPropertyValue(`--c-${colorKey(p, group)}`).trim();
+  const key = colorKey(p, group);
+  const v = (light && css.getPropertyValue(`--c-${key}-5h`).trim()) || css.getPropertyValue(`--c-${key}`).trim();
   return v || "#6250d6";
 }
 
@@ -241,8 +243,9 @@ export function badge(text, tone) {
   return el("span", { class: `badge${tone ? ` badge-${tone}` : ""}`, text });
 }
 
-export function swatch(provider, group = null) {
-  return el("span", { class: `swatch ${providerClass(provider, group)}`, attrs: { "aria-hidden": "true" } });
+export function swatch(provider, group = null, light = false) {
+  const cls = `swatch ${providerClass(provider, group)}${light ? " swatch-5h" : ""}`;
+  return el("span", { class: cls, attrs: { "aria-hidden": "true" } });
 }
 
 const STATUS_TONE = { ok: "good", stale: "warn", unknown: "critical" };
