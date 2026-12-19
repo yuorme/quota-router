@@ -21,6 +21,12 @@
   --c-gemini: #2a78d6;
   --c-agy-claude: #47418c;
   --c-other: #6250d6;
+  /* Five-hour lines: a lighter shade of the same hue, at least 2:1 against --surface. */
+  --c-claude-5h: #f19875;
+  --c-codex-5h: #1fcc8e;
+  --c-gemini-5h: #669ee2;
+  --c-agy-claude-5h: #665fb5;
+  --c-other-5h: #968ae4;
 
   /* Status: always shown with a text label, never color alone. */
   --good: #0a7d0a;
@@ -60,6 +66,12 @@
     --c-gemini: #3987e5;
     --c-agy-claude: #86b6ef;
     --c-other: #9085e9;
+    /* AGY-Gemini and AGY-Claude share a hue here, so their shades interleave: 7D, 5H, 7D, 5H. */
+    --c-claude-5h: #e58e6b;
+    --c-codex-5h: #2bdda0;
+    --c-gemini-5h: #5f9eea;
+    --c-agy-claude-5h: #cadff8;
+    --c-other-5h: #cfcaf5;
 
     --good: #5cc75c;
     --good-bg: #173117;
@@ -253,12 +265,13 @@ input[type="checkbox"] {
   flex: none;
   background: var(--c-other);
 }
-.p-claude { --pc: var(--c-claude); }
-.p-codex { --pc: var(--c-codex); }
-.p-gemini { --pc: var(--c-gemini); }
-.p-agy-claude { --pc: var(--c-agy-claude); }
-.p-other { --pc: var(--c-other); }
+.p-claude { --pc: var(--c-claude); --pc-5h: var(--c-claude-5h); }
+.p-codex { --pc: var(--c-codex); --pc-5h: var(--c-codex-5h); }
+.p-gemini { --pc: var(--c-gemini); --pc-5h: var(--c-gemini-5h); }
+.p-agy-claude { --pc: var(--c-agy-claude); --pc-5h: var(--c-agy-claude-5h); }
+.p-other { --pc: var(--c-other); --pc-5h: var(--c-other-5h); }
 .swatch, .bar-fill { background: var(--pc, var(--c-other)); }
+.swatch.swatch-5h { background: var(--pc-5h, var(--pc, var(--c-other))); }
 
 /* Now */
 .providers { display: grid; gap: 14px; }
@@ -349,7 +362,10 @@ input[type="checkbox"] {
   cursor: pointer;
 }
 .segmented button:first-child { border-left: 0; }
-.segmented button[aria-checked="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.segmented button[aria-checked="true"],
+.segmented button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.control-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; }
+#history-windows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
 .chart-fig { margin: 0; }
 .chart { width: 100%; min-height: 240px; }
