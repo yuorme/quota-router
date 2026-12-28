@@ -15,7 +15,8 @@ Claude Code prints a `rate_limit_event` whose `rate_limit_info.unifiedWindows.<f
 - Rate: the decision is made inside a non-blocking `fcntl` lock: the cache and its billing state and the
   attempt record are re-read there, the attempt is recorded before launch, and the next attempt waits
   `probe_min_interval_seconds` (`--refresh`: FORCE_FLOOR_SECONDS). A held lock, an unreadable or future attempt
-  record, or an attempt that can't be recorded means no probe.
+  record, or an attempt that can't be recorded means no probe. A sign-in failure is added to the attempt record
+  (as a fixed code with the environment fingerprint) so calls skipped by the cooldown can still name it.
 
 Assumptions (from Claude Code 2.1.326 stream-json output on 2026-12-10), enforced so changes show as unknown:
 - every stdout line is a JSON object; the stream ends with a `result` whose `is_error` is false;
@@ -48,6 +49,9 @@ KNOWN_MINUTES = {"five_hour": 300, "seven_day": 10080}
 CACHE_VERSION = 2
 FORCE_FLOOR_SECONDS = 60
 HINT = "run `claude -p hi` to see details"
+SIGNIN_REASON = "Claude sign-in expired or missing; run `claude auth login`"
+# Fixed failure codes kept in the attempt record, and the reasons they stand for.
+FAILURE_REASONS = {"signin": SIGNIN_REASON}
 ENV_ALLOWLIST = (
     "PATH",
     "HOME",
@@ -191,10 +195,31 @@ def parse_stream(stdout: bytes, *, now: datetime, max_age_seconds: float) -> tup
     return report, (event if report.status is not Status.UNKNOWN else None)
 
 
+def signin_failed(stdout: bytes) -> bool:
+    """True only for a well-formed stream that ends in an error result and has an `assistant` message whose
+    structured `error` code is exactly `authentication_failed`. No vendor text is read."""
+    messages = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            msg = loads(line)
+        except ParseError:
+            return False
+        if not isinstance(msg, dict):
+            return False
+        messages.append(msg)
+    if not messages or messages[-1].get("type") != "result" or messages[-1].get("is_error") is not True:
+        return False
+    return any(m.get("type") == "assistant" and m.get("error") == "authentication_failed" for m in messages)
+
+
 def parse_run(run: RunResult, *, now: datetime, max_age_seconds: float) -> tuple[ProviderReport, dict | None]:
     """Only a clean exit with a complete stream counts. Reasons carry the exit code, never Claude's output."""
     if run.error:
         return unknown(PROVIDER, SOURCE, f"claude probe {run.error}; {HINT}"), None
+    if signin_failed(run.stdout):
+        return unknown(PROVIDER, SOURCE, SIGNIN_REASON), None
     if run.returncode != 0:
         return unknown(PROVIDER, SOURCE, f"claude probe exited {run.returncode}; {HINT}"), None
     return parse_stream(run.stdout, now=now, max_age_seconds=max_age_seconds)
@@ -272,26 +297,29 @@ def save_cache(path: Path, event: dict, observed_at: datetime, fingerprint: str)
         _write_json(path, payload)
 
 
-def _last_attempt(path: Path, now: datetime) -> tuple[datetime | None, str | None]:
-    """(time of the last attempt, None) or (None, why the record can't establish the cooldown)."""
+def _last_attempt(path: Path, now: datetime, fingerprint: str) -> tuple[datetime | None, str | None, str | None]:
+    """(time of the last attempt, None, its recorded failure reason or None) or (None, why the record can't
+    establish the cooldown, None). A failure code that is missing, unknown or from another environment is None."""
     try:
         raw = read_regular_file(path)
     except FileNotFoundError:
-        return None, None
+        return None, None, None
     except OSError:
-        return None, "the attempt record can't be read"
+        return None, "the attempt record can't be read", None
     try:
         data = obj(loads(raw), "attempt")
         value = data.get("attempted_at")
         attempted = epoch_seconds(value, "attempt.attempted_at")
     except ValueError:
-        return None, "the attempt record is malformed"
+        return None, "the attempt record is malformed", None
     if not _not_future(attempted, now):
-        return None, "the attempt record is in the future"
+        return None, "the attempt record is in the future", None
     if type(value) is int:
         # The old writer discarded the fraction, so the attempt may have been at the end of this second.
         attempted += timedelta(seconds=1)
-    return attempted, None
+    code = data.get("failure")
+    failure = FAILURE_REASONS.get(code) if type(code) is str and data.get("fingerprint") == fingerprint else None
+    return attempted, None, failure
 
 
 def _veto(report: ProviderReport, now: datetime) -> str | None:
@@ -373,14 +401,13 @@ def read(
         veto = _veto(cached_report, checked_at)
         if veto:
             return without_probe(cached_report, f"{veto}; a probe would be billed as extra usage")
-        last, problem = _last_attempt(attempt_path, checked_at)
+        last, problem, failure = _last_attempt(attempt_path, checked_at, fingerprint)
         if problem:
             return without_probe(cached_report, f"{problem}; delete {attempt_path.name} to allow probing")
         cooldown = FORCE_FLOOR_SECONDS if force else min_interval_seconds
         if last is not None and (checked_at - last).total_seconds() < cooldown:
-            return without_probe(
-                cached_report, f"last attempt at {last:%H:%M:%S}Z is within the {cooldown:g}s cooldown"
-            )
+            why = f"last attempt at {last:%H:%M:%S}Z is within the {cooldown:g}s cooldown"
+            return without_probe(cached_report, f"{why}; last probe failed: {failure}" if failure else why)
         argv = probe_argv(binary, model)
         cwd = tempfile.gettempdir()
         # Invalidate before launching, while the lock is held. A new reading might supersede the old
@@ -397,6 +424,11 @@ def read(
             return without_probe(cached_report, f"cannot record the probe attempt ({e.strerror})")
         result = (run or run_command)(argv, timeout, cwd=cwd, env=env)
         report, event = parse_run(result, now=checked_at, max_age_seconds=max_age_seconds)
+        codes = [code for code, reason in FAILURE_REASONS.items() if report.reason == reason]
+        if codes:  # same attempt time; if this write fails, the plain record still holds the cooldown
+            with contextlib.suppress(OSError):
+                attempt = {"attempted_at": checked_at.timestamp(), "failure": codes[0], "fingerprint": fingerprint}
+                _write_json(attempt_path, attempt)
         if event is not None:
             save_cache(state_file, event, checked_at, fingerprint)
             return report
