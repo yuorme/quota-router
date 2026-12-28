@@ -155,6 +155,15 @@ An empty `CLAUDE_CONFIG_DIR` shares the unset fingerprint. The first read after 
 empty cache. If a probe fails, the sensor can restore a matching prior reading. If a successful probe cannot
 save its result, later reads wait for a usable reading.
 
+A failed probe's reason gives the exit code and ``run `claude -p hi` to see details``. One case is recognised:
+when the probe's stream is well-formed, ends in an error result, and an `assistant` message carries Claude Code's
+structured code `error: "authentication_failed"`, the reason is
+``Claude sign-in expired or missing; run `claude auth login` ``. Claude's own error text is never shown. The
+attempt record keeps a fixed `signin` code and the environment fingerprint, so calls skipped by the cooldown add
+`last probe failed:` and that reason until a probe succeeds or fails another way. A code recorded under a
+different `CLAUDE_CONFIG_DIR` or `HOME`, an unknown code, or a record without one adds nothing. The code never
+changes the status, the cooldown or the veto.
+
 **Credentials.** The official `claude` CLI handles its own stored login and contacts Anthropic. quota-router
 passes an environment limited to `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`,
 `TMPDIR`, `XDG_*` and `CLAUDE_CONFIG_DIR`. This keeps API keys, auth tokens, base URLs, and Bedrock, Vertex

@@ -1,3 +1,4 @@
+import copy
 import errno
 import json
 import os
@@ -737,3 +738,228 @@ def test_a_malformed_event_makes_the_whole_stream_unknown(tmp_path, events, need
     assert needle in report.reason
     assert not cache_file(tmp_path).exists()  # nothing cached
     assert claude_plan(report).decision is Decision.HOLD
+
+
+# --- expired or missing sign-in ------------------------------------------------------------------------------
+
+# Claude Code 2.1.352 stdout after its stored login expired (exit 1, empty stderr). The capture is abridged: fields
+# were dropped for brevity and none were added.
+SIGNIN_EXPIRED = fixture_bytes("claude", "probe_signin_expired_abridged.jsonl")
+_SIGNIN_LINES = [json.loads(line) for line in SIGNIN_EXPIRED.splitlines()]
+SIGNIN = "Claude sign-in expired or missing; run `claude auth login`"
+EXITED_1 = "claude probe exited 1; run `claude -p hi` to see details"
+PLAIN_SKIP = "no cached probe reading; probe skipped: last attempt at 19:13:17Z is within the 900s cooldown"
+LATER_SKIP = "probe skipped: last attempt at 19:28:17Z is within the 900s cooldown"
+SIGNIN_RUN = RunResult(1, SIGNIN_EXPIRED, b"")
+
+
+def signin_stream(mutate) -> bytes:
+    """The abridged sign-in capture, its parsed lines (0-1 system, 2 assistant, 3 result) changed by `mutate`."""
+    lines = copy.deepcopy(_SIGNIN_LINES)
+    mutate(lines)
+    return b"\n".join(json.dumps(m).encode() for m in lines)
+
+
+def attempt_file(tmp_path):
+    return cache_file(tmp_path).with_suffix(".json.attempt")
+
+
+def current_fingerprint():
+    return claude_probe._fingerprint(claude_probe.probe_env(os.environ))
+
+
+@pytest.mark.parametrize("returncode", [1, 0])
+def test_signin_expired_capture_gets_a_fixed_reason(returncode):
+    report, event = claude_probe.parse_run(
+        RunResult(returncode, SIGNIN_EXPIRED, b""), now=NOW, max_age_seconds=MAX_AGE
+    )
+    assert report.status is Status.UNKNOWN and report.windows == () and event is None
+    assert report.reason == SIGNIN
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        signin_stream(lambda m: m[2].update(error="authentication_failed ")),
+        signin_stream(lambda m: m[2].update(error="AUTHENTICATION_FAILED")),
+        signin_stream(lambda m: m[2].update(error="rate_limit")),
+        signin_stream(lambda m: m[2].update(error=["authentication_failed"])),
+        signin_stream(lambda m: m[2].update(error={"authentication_failed": True})),
+        signin_stream(lambda m: (m[2].pop("error"), m[2]["message"].update(error="authentication_failed"))),
+        signin_stream(lambda m: m[2].update(type="user")),
+        signin_stream(lambda m: (m[3].update(error="authentication_failed"), m.pop(2))),  # code on the result
+        signin_stream(lambda m: m[3].update(is_error=False)),
+        signin_stream(lambda m: m[3].pop("is_error")),
+        signin_stream(lambda m: m.pop()),  # no result
+        signin_stream(lambda m: m.append({"type": "system"})),  # does not end with the result
+        SIGNIN_EXPIRED + b"{not json\n",
+        SIGNIN_EXPIRED + b"[1]\n",
+        SIGNIN_EXPIRED.replace(b'"error":', b'"error":"x","error":'),  # duplicate key
+        SIGNIN_EXPIRED[:-40],  # truncated
+        b"",
+    ],
+)
+def test_unrecognised_or_garbled_failure_keeps_the_exit_reason(stdout):
+    report, _ = claude_probe.parse_run(RunResult(1, stdout, b""), now=NOW, max_age_seconds=MAX_AGE)
+    assert report.status is Status.UNKNOWN and report.reason == EXITED_1
+
+
+def test_signin_failure_without_a_cached_reading(tmp_path):
+    run = FakeRunner(SIGNIN_RUN)
+    first = probe(tmp_path, run)
+    assert first.status is Status.UNKNOWN and first.reason == SIGNIN
+    assert claude_plan(first).decision is Decision.HOLD
+
+    later = NOW + timedelta(seconds=899)
+    skipped = probe(tmp_path, run, now=later)
+    assert len(run.calls) == 1 and skipped.status is Status.UNKNOWN
+    assert skipped.reason == f"{PLAIN_SKIP}; last probe failed: {SIGNIN}"
+    assert claude_plan(skipped, later).decision is Decision.HOLD
+
+    probe(tmp_path, run, now=NOW + timedelta(seconds=900))  # the cooldown is unchanged
+    assert len(run.calls) == 2
+
+
+def test_signin_failure_with_a_stale_cached_reading(tmp_path):
+    probe(tmp_path, FakeRunner(OK_RUN))
+    run = FakeRunner(SIGNIN_RUN)
+    failed_at = NOW + timedelta(minutes=20)
+    stale = probe(tmp_path, run, now=failed_at)
+    assert stale.status is Status.STALE and stale.observed_at == NOW
+    assert stale.reason.endswith(f"; new probe failed: {SIGNIN}")
+
+    for later, force in ((failed_at + timedelta(minutes=5), False), (failed_at + timedelta(seconds=30), True)):
+        skipped = probe(tmp_path, run, now=later, force=force)
+        assert len(run.calls) == 1 and skipped.status is Status.STALE and skipped.observed_at == NOW
+        assert skipped.reason.endswith(f"s cooldown; last probe failed: {SIGNIN}")
+        assert claude_plan(skipped, later).decision is Decision.HOLD
+
+
+def test_signin_reason_clears_after_a_successful_probe(tmp_path):
+    run = FakeRunner(SIGNIN_RUN)
+    probe(tmp_path, run)
+    run.result = RunResult(0, fixture_bytes("claude", "probe_partial_windows.jsonl"), b"")
+    after = NOW + timedelta(seconds=900)
+    assert probe(tmp_path, run, now=after).status is Status.STALE
+    skipped = probe(tmp_path, run, now=after + timedelta(seconds=1))
+    assert len(run.calls) == 2 and skipped.status is Status.STALE
+    assert skipped.reason == f"no fresh seven_day window; {LATER_SKIP}"
+
+
+@pytest.mark.parametrize(
+    "different",
+    [
+        RunResult(1, b"", b""),
+        RunResult(None, b"", b"", "timed out after 60s"),
+        RunResult(1, signin_stream(lambda m: m[2].update(error="rate_limit")), b""),
+    ],
+    ids=["exit", "timeout", "other-code"],
+)
+def test_signin_reason_clears_after_a_different_failure(tmp_path, different):
+    run = FakeRunner(SIGNIN_RUN)
+    probe(tmp_path, run)
+    run.result = different
+    after = NOW + timedelta(seconds=900)
+    assert "sign-in" not in probe(tmp_path, run, now=after).reason
+    skipped = probe(tmp_path, run, now=after + timedelta(seconds=1))
+    assert len(run.calls) == 2 and skipped.reason == f"no cached probe reading; {LATER_SKIP}"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},  # a record written before failure codes existed
+        {"failure": "signin"},  # no fingerprint
+        {"failure": "signin", "fingerprint": 123},
+        {"failure": "signin", "fingerprint": "0" * 64},
+        {"failure": "SIGNIN", "fingerprint": "FP"},
+        {"failure": "authentication_failed", "fingerprint": "FP"},
+        {"failure": "", "fingerprint": "FP"},
+        {"failure": 1, "fingerprint": "FP"},
+        {"failure": True, "fingerprint": "FP"},
+        {"failure": None, "fingerprint": "FP"},
+        {"failure": ["signin"], "fingerprint": "FP"},
+        {"failure": {"signin": 1}, "fingerprint": "FP"},
+    ],
+)
+def test_old_or_unrecognised_failure_codes_behave_as_before(tmp_path, extra):
+    record = {"attempted_at": NOW.timestamp()}
+    record.update({k: current_fingerprint() if v == "FP" else v for k, v in extra.items()})
+    attempt_file(tmp_path).parent.mkdir()
+    attempt_file(tmp_path).write_text(json.dumps(record))
+    run = FakeRunner(OK_RUN)
+    skipped = probe(tmp_path, run, now=NOW + timedelta(seconds=899))
+    assert not run.calls and skipped.status is Status.UNKNOWN and skipped.reason == PLAIN_SKIP
+    assert probe(tmp_path, run, now=NOW + timedelta(seconds=900)).status is Status.OK
+    assert len(run.calls) == 1
+
+
+def test_a_failure_code_does_not_rescue_an_unusable_attempt_record(tmp_path):
+    future = (NOW + timedelta(hours=1)).timestamp()
+    attempt_file(tmp_path).parent.mkdir()
+    attempt_file(tmp_path).write_text(
+        json.dumps({"attempted_at": future, "failure": "signin", "fingerprint": current_fingerprint()})
+    )
+    run = FakeRunner(OK_RUN)
+    r = probe(tmp_path, run)
+    assert not run.calls and "in the future" in r.reason and "sign-in" not in r.reason
+
+
+@pytest.mark.parametrize(("key", "value"), [("CLAUDE_CONFIG_DIR", "./other-profile"), ("HOME", "/elsewhere")])
+def test_signin_failure_is_not_reported_for_another_environment(tmp_path, monkeypatch, key, value):
+    run = FakeRunner(SIGNIN_RUN)
+    assert probe(tmp_path, run).reason == SIGNIN
+    original = os.environ.get(key)
+
+    monkeypatch.setenv(key, value)
+    other = probe(tmp_path, run, now=NOW + timedelta(seconds=1))
+    assert len(run.calls) == 1 and other.reason == PLAIN_SKIP
+
+    if original is None:
+        monkeypatch.delenv(key)
+    else:
+        monkeypatch.setenv(key, original)
+    back = probe(tmp_path, run, now=NOW + timedelta(seconds=2))
+    assert len(run.calls) == 1 and back.reason == f"{PLAIN_SKIP}; last probe failed: {SIGNIN}"
+
+
+def test_signin_reason_and_record_carry_no_vendor_text(tmp_path):
+    def secret(m):
+        m[2]["message"]["content"][0]["text"] = "sk-SECRET-123 owner@example.com"
+        m[3]["result"] = "sk-SECRET-123 owner@example.com"
+
+    run = FakeRunner(RunResult(1, signin_stream(secret), b"sk-SECRET-stderr"))
+    first = probe(tmp_path, run)
+    again = probe(tmp_path, run, now=NOW + timedelta(seconds=1))
+    assert first.reason == SIGNIN and again.reason.endswith(SIGNIN)
+    record = attempt_file(tmp_path).read_text()
+    for text in (first.reason, again.reason, record):
+        assert "SECRET" not in text and "example" not in text and "authentication_failed" not in text
+    assert set(json.loads(record)) == {"attempted_at", "failure", "fingerprint"}
+
+
+class Crash(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("where", ["run", "failure-record"])
+def test_a_crash_before_the_failure_is_recorded_keeps_the_cooldown(tmp_path, monkeypatch, where):
+    real_write = claude_probe._write_json
+
+    def write(path, payload):
+        if "failure" in payload:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return real_write(path, payload)
+
+    def crashing_run(argv, timeout, *, cwd=None, env=None):
+        raise Crash
+
+    if where == "run":
+        with pytest.raises(Crash):
+            probe(tmp_path, crashing_run)
+    else:
+        monkeypatch.setattr(claude_probe, "_write_json", write)
+        assert probe(tmp_path, FakeRunner(SIGNIN_RUN)).reason == SIGNIN
+    run = FakeRunner(OK_RUN)
+    skipped = probe(tmp_path, run, now=NOW + timedelta(seconds=1))
+    assert not run.calls and skipped.reason == PLAIN_SKIP
